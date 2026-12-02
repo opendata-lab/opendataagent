@@ -31,14 +31,14 @@
 
 | 维度 | 决策 |
 | :--- | :--- |
-| 唯一真相 | 每会话一条 MySQL 只追加日志 `da_agent_session_entry`（线性 `seq`）；卡片、决定、取消、终态均为 Pi custom entry；消息列表、历史与附件直接从日志派生（`entry_id = message_id`）。 |
-| 表模型（参照服务端通行模式） | `da_agent_task` 瘦身为精简运行记录（`task_id`/`topic_id`/`task_status`/`request_key`/时间戳/`error_json`），仅在受理/发卡/答卡/终态与日志同事务更新；`da_agent_message` 退役；用户反馈迁至 Python 独占表 `da_agent_message_feedback`。 |
+| 唯一真相 | 每会话一条 MySQL 只追加日志 `da_agent_session_entry`（线性 `seq`）；卡片、决定、取消、终态均为 Pi custom entry；消息列表、历史与附件直接从日志派生，公开 `message_id` 为受理时分配的全局 ID（非 Pi 8 位短 ID）。 |
+| 表模型（参照服务端通行模式） | `da_agent_task` 瘦身为精简运行记录（`task_id`/`topic_id`/`task_status`/`request_key`/时间戳/`error_json`），仅在受理/起跑/发卡/答卡/终态与日志同事务更新；`da_agent_message` 退役；用户反馈迁至 Python 独占表 `da_agent_message_feedback`。 |
 | 单写者与常驻循环 | Node 单实例、每活跃会话一个常驻循环，以 `expected_seq` 乐观锁防重叠写；旧实例确认退出是新实例启动及孤儿沙箱清理的前置条件。 |
 | 卡片与写工具防重 | 热路径内存 `await`，冷路径从日志重建并用同一段工具代码应用决定；同批后续调用均标“未执行”。写工具严格按 `决定 → 授权复验并提交 tool_dispatch_started → 执行 → 结果`；有开始无结果 = “执行被中断，结果未知”，绝不重放。 |
-| 通信与 `RunSpec` | Python 是唯一对外入口并 `httpx` 转发 SSE（不用 Nginx `auth_request`）；Node 仅内网可达，**在每次起跑/冷恢复/超时结算时向 Python 内部接口拉取新鲜 `RunSpec`**（现解凭据与复验授权），日志只存非秘密引用。内部协议带版本号。 |
+| 通信与 `RunSpec` | Python 是唯一对外入口并 `httpx` 转发 SSE（不用 Nginx `auth_request`）；Node 仅内网可达，**起跑/冷恢复/超时结算统一由单一路径向 Python 拉取新鲜 `RunSpec`**（现解凭据与复验授权，首包不重复传 `RunSpec`），日志只存非秘密引用。内部协议带版本号。 |
 | 超时策略 | 有人值守单一总上限 **1 天（86400s）**，从**最近一次用户输入（发消息或答卡）起算**；无人值守 **1800s**；模型流空闲用 `fetch` 包装进入 Pi 重试。 |
 | 删减与保留 | 去 Redis；删消息队列与定时任务（含前端无用封装）；保留前端 `#45` 客户端队列；保留经验总结（单一触发者）。公开取消终态维持 `suspended`（`task_status.py:17-32`），`waiting_input`/`waiting_permission` 状态名保留。 |
-| 切换与回退 | 停准入 → 停旧协调器 → 排空/终止未终态任务（挂起卡片一律终止不走超时）→ 备份 → 建表 → 迁移（含 `da_agent_sdk_record` 与反馈）并校验 → 删源表 → 启新。回退恢复该备份。 |
+| 切换与回退 | 停写 → 停旧协调器 → 终止非终态任务/卡 → 备份 → 建表 → 复制校验 → 闭写启新并冒烟 → 显式删源表 → 放量；回退恢复该备份。 |
 
 ## 3. 目标拓扑
 
@@ -101,13 +101,14 @@
    - 冷路径先向 Python 拉取新鲜 `RunSpec` 并复验授权，从日志加载并用与热路径同一段工具代码补齐批次并推进 `committed_leaf_id`。
    - **Pi 1.4.0 源码核实**：`AgentSession` 公开方法仅有 `prompt()` / `sendCustomMessage()` / `sendUserMessage()`，**无公开 `continue()`**（`agent-session.d.ts:553,574,585`）；自动重试、自动压缩与收尾在私有 `_startRun()` / `_handlePostAgentRun()` 循环中（`agent-session.js:1423-1473,1531-1565`），而直接调 `session.agent.continue()`（`agent.js:254-276`）虽可从尾条 `toolResult` 继续，却会绕开 `_handlePostAgentRun()`。`sendCustomMessage(..., { triggerTurn: true })`（`agent-session.js:1844-1871`）是进入 `_startRun()` 的公开入口。**PR-8 第 1 步**须在真实 Pi 1.4.0 单测中比对并定型冷续跑入口（`sendCustomMessage` 续跑 vs 复用 `_handlePostAgentRun` 等价封装），确保冷续跑同样具备重试、压缩与收尾能力。
 
-### 4.4 启动收敛（无日志扫描）与 `RunSpec` 重建
+### 4.4 启动收敛（无日志扫描）与 `RunSpec` 拉取
 
 1. 在确认旧 Node 实例已退出后，清理残留的 `oda.managed=true` 孤儿沙箱容器。
 2. 仅按 `da_agent_topic(session_status, wait_deadline_at)` 索引查三类会话（不扫日志表）：
-   - `accepted`：向 Python 拉取新鲜 `RunSpec` 并起跑；
-   - `running`：读尾部日志——若存在已提交 `da.card_decided` 且无 `da.tool_dispatch_started` → 走冷恢复（拉取 `RunSpec` 后续跑）；若存在 `da.tool_dispatch_started` 无结果 → 先记录“执行被中断，结果未知”再收敛为 `suspended`（`run_interrupted`）；其余直接收敛为 `suspended`（`run_interrupted`）；
+   - `accepted`：向 Python 拉取 `RunSpec`，首次执行前同事务原子推进 `accepted → running` 并写 `da_agent_task.started_at`（对齐 `topic_task_store.py:1696-1721`）；
+   - `running`：按当前 `task_id` 折叠日志——**决定“已消费”的定义为该决定对应 `tool_call_id` 及同批其余调用的 `toolResult` 均已提交落库**。① 若存在已提交但**未消费**的 `da.card_decided`（含提问/计划/写审批）：若写工具已有 `da.tool_dispatch_started` 无结果则先记“执行被中断，结果未知”，否则拉取 `RunSpec` 走冷恢复补齐批次并续跑；② 若决定**已消费**或无未消费决定：若存在未闭合 `da.tool_dispatch_started` 先记“执行被中断，结果未知”，统一收敛为 `suspended`（`run_interrupted`），绝不重复应用已消费决定；
    - `waiting_input` / `waiting_permission` 且 `wait_deadline_at IS NOT NULL`：已过期则拉取 `RunSpec` 按 `interaction_policy` 结算并冷续跑，未过期则重建内存定时器；无截止的保持等待。
+3. **`RunSpec` 拉取失败收敛**：连接失败、超时或 `5xx`（如 Python 尚未启动就绪）保持待执行状态并在当前运行总预算内按指数退避重试；返回 `403`/`404` 或预算耗尽则写入明确 `da.run_terminal` 终态。
 
 ### 4.5 超时模型与模型流空闲看门狗
 
@@ -121,29 +122,29 @@
 ### 5.1 MySQL 表结构
 
 **1. `da_agent_session_entry`（新表，唯一真相）**
-列：`id` (BIGINT PK)、`topic_id` (FK `ON DELETE CASCADE`)、`seq` (BIGINT NOT NULL)、`task_id` (VARCHAR(64) NULL)、`entry_kind` (`pi`|`custom`)、`entry_type` (VARCHAR(64))、`entry_id` (VARCHAR(64)，即对外 `message_id`)、`parent_id` (VARCHAR(64) NULL)、`idempotency_key` (VARCHAR(128) NULL)、`card_request_id` (VARCHAR(128) NULL)、`payload_json` (LONGTEXT)、`created_at` (TIMESTAMP(3))。
-索引：`UNIQUE (topic_id, seq)`、`UNIQUE (topic_id, idempotency_key)`、`UNIQUE (topic_id, card_request_id)`、`KEY (task_id, seq)`、`KEY (topic_id, entry_id)`。
+列：`id` (BIGINT PK)、`topic_id` (FK `ON DELETE CASCADE`)、`seq` (BIGINT NOT NULL)、`task_id` (VARCHAR(64) NULL)、`message_id` (VARCHAR(64) NULL，全局唯一公开消息 ID)、`entry_kind` (`pi`|`custom`)、`entry_type` (VARCHAR(64))、`entry_id` (VARCHAR(64)，Pi 会话内树节点 ID)、`parent_id` (VARCHAR(64) NULL)、`idempotency_key` (VARCHAR(128) NULL)、`card_request_id` (VARCHAR(128) NULL)、`payload_json` (LONGTEXT)、`created_at` (TIMESTAMP(3))。
+索引：`UNIQUE (topic_id, seq)`、`UNIQUE (topic_id, idempotency_key)`、`UNIQUE (topic_id, card_request_id)`、`KEY (task_id, seq)`、`KEY (message_id)`。
 
 **平台自定义条目（`entry_kind = 'custom'`，不进模型上下文）**：
-- `da.task_accepted`：`task_id`、`prompt`、`user_message_id`、`assistant_message_id`、`agent_id`、`provider_id`、`model`、`system_prompt_sha256`、`interactive`、`source`、`workspace_baseline`（附件 diff 基线；**不含任何凭据**）。
-- `da.card_requested` / `da.card_decided` / `da.tool_dispatch_started` / `da.ui_tool_result`（折叠前完整图表/表格结果）/ `da.run_retrying`（含 `discard_turn_id`）/ `da.run_cancel_requested` / `da.run_terminal`（`status` 为 `finished`/`error`/`suspended`，含 `final_content`、`usage`、`attachments`、`error`）/ `da.legacy_sdk_record`（仅存量历史一次性迁移用，承载原 `task_id`、顺序与公开游标）。
+- `da.task_accepted`：`task_id`、`prompt`、`user_message_id`、`assistant_message_id`、`agent_id`、`agent_snapshot_json`（或引用）、`provider_id`、`model`、`system_prompt_sha256`、`timeout_seconds`/`sql_*_timeout_seconds`、`interactive`、`source`、`workspace_baseline`（附件 diff 基线；**不含任何凭据**；存量旧任务删列前逐任务回填于此）。
+- `da.card_requested` / `da.card_decided` / `da.tool_dispatch_started` / `da.ui_tool_result`（折叠前完整图表/表格结果）/ `da.run_retrying`（含 `discard_turn_id`）/ `da.run_cancel_requested` / `da.run_terminal`（`status` 为 `finished`/`error`/`suspended`，含 `assistant_message_id`、`final_content`、`usage`、`attachments`、`error`）/ `da.legacy_sdk_record`（存量一次性迁移用，承载原 `task_id`、顺序与原公开 `legacy_cursor`）。
 
 **2. `da_agent_topic` 会话行同事务投影列**
 新增 `session_status`（`idle`/`accepted`/`running`/`waiting_input`/`waiting_permission`）、`last_seq`（乐观锁列）、`committed_leaf_id`、`wait_deadline_at`（UTC）及索引 `idx_topic_session_status_deadline (session_status, wait_deadline_at)`；保留 `current_task_id`、`current_task_status`（`agent_draft_service.py:171,239` 等使用）与 `approved_tools_json`。
 
 **3. `da_agent_task`（瘦身为精简运行记录）**
-- **保留列**：`task_id` (PK)、`topic_id` (FK)、`task_status`、`request_key`（跨 Topic 唯一索引，支撑 Remote MCP 幂等，`20261119_000038_remote_mcp.py:22-23`）、`cancel_requested_at`、`started_at`、`finished_at`、`error_json`、`created_at`、`updated_at`。仅由 Node 在受理、发卡、答卡、终态四处与日志同事务更新。
-- **删除列（已逐列核实当前表结构）**：PR-6 删 `source_queue_id`、`source_schedule_id`、`source_schedule_log_id` 及对应 3 个索引；PR-9 删 `heartbeat_at`、`prompt`、`provider_id`、`model_name`、`agent_id`、`agent_snapshot_json`、`timeout_seconds`、`sql_read_timeout_seconds`、`sql_write_timeout_seconds`、`interactive`、`system_prompt_sha256`（`debug_enabled`/`last_event_seq`/`from_task_id`/`database_hint` 已由 `000046`/`000048` 删除）。公开 `TaskStatusResponse`（`models/schemas.py:660-675`）中 `prompt`/`provider_id`/`model`/`agent_id` 从日志 `da.task_accepted` 读取，`heartbeat_at` 返回 `null`。
+- **保留列**：`task_id` (PK)、`topic_id` (FK)、`task_status`、`request_key`（跨 Topic 唯一索引，支撑 Remote MCP 幂等，`20261119_000038_remote_mcp.py:22-23`）、`cancel_requested_at`、`started_at`、`finished_at`、`error_json`、`created_at`、`updated_at`。仅由 Node 在受理、起跑（`accepted→running` + `started_at`）、发卡、答卡、终态同事务更新。
+- **删除列（已逐列核实当前表结构）**：PR-6 删 `source_queue_id`、`source_schedule_id`、`source_schedule_log_id` 及对应 3 个索引；PR-9 删 `heartbeat_at`、`prompt`、`provider_id`、`model_name`、`agent_id`、`agent_snapshot_json`、`timeout_seconds`、`sql_read_timeout_seconds`、`sql_write_timeout_seconds`、`interactive`、`system_prompt_sha256`（`debug_enabled`/`last_event_seq`/`from_task_id`/`database_hint` 已由 `000046`/`000048` 删除）。删列前已逐任务回填至 `da.task_accepted`；公开 `TaskStatusResponse`（`models/schemas.py:660-675`、`topic_task_store.py:1519-1527`）与管理端系统提示查询（`topic_task_store.py:1669-1674`）统一从 `da.task_accepted` 读取，`heartbeat_at` 返回 `null`。
 
 **4. `da_agent_message` 退役 & `da_agent_message_feedback` 新建（Python 独占）**
-- 退役 `da_agent_message`：用户与助手消息直接由 `da_agent_session_entry` 按 `(topic_id, seq)` 聚合派生（剔除 `da.run_retrying` 废弃回合、不裸渲染中间 `assistant` 消息），`entry_id = message_id`，存量迁移原样保留旧 `message_id`。
-- 新建 Python 独占表 `da_agent_message_feedback`：`message_id` (VARCHAR(64) PK)、`topic_id` (VARCHAR(64) NOT NULL)、`feedback` (VARCHAR(16) NOT NULL)、`feedback_at` (DATETIME NULL)、`updated_at` (DATETIME NOT NULL)，索引 `(topic_id)`、`(feedback_at)`。切换时一次性迁入存量非空反馈。
+- 退役 `da_agent_message`：Pi 默认 `generateId` 仅生成 8 位十六进制且只在单会话内去重（已核实 Pi 1.4.0 `session-manager.js:20-28`），**不作为全局消息 ID**。公开 `message_id` 在受理时分配全局唯一 ID（`user_message_id` 与 `assistant_message_id`，沿用现有规则）写入日志条目 `message_id` 列，存量迁移原样保留旧 `message_id`。消息列表按 `(topic_id, seq)` **先筛选可见用户/助手消息（剔除历史 `show_in_ui=0` 行、内部自定义条目与重试废弃回合）再计数分页**，保留原排序、归属校验与清空反馈语义（`topic_task_store.py:1024-1046,1385-1411`）。
+- 新建 Python 独占表 `da_agent_message_feedback`：`message_id` (VARCHAR(64) PK，对应上述全局 `message_id`)、`topic_id` (VARCHAR(64) NOT NULL)、`feedback` (VARCHAR(16) NOT NULL)、`feedback_at` (DATETIME NULL)、`updated_at` (DATETIME NOT NULL)，索引 `(topic_id)`、`(feedback_at)`。切换时一次性迁入存量非空反馈。
 
 ### 5.2 SSE 契约与独立可续传游标
 
-- **游标方案**：采用无状态单调游标 `cursor = entry_seq * 1000 + sub_index`（每条日志最多 1000 派生事件，无需额外自增事件表，重启后完全确定；迁移的 `da.legacy_sdk_record` 按原顺序编号，历史回放与分页一致）。
-- **正确回放边界（修复单位对齐）**：订阅实时通道、捕获已提交上界 `snapshot_seq = topic.last_seq` 与未完成块快照 `open_blocks` 在同一同步事件循环边界内完成。回放时**先按 `seq <= snapshot_seq` 查询日志行**，将每行投影为派生事件后**再按 `cursor > after_id` 过滤**，随后输出无游标的按块替换快照（复用现有 `content.delta` 带 `text` 字段的替换格式，`pi_event_writer.py:185-207`、`reducer.js:124-132`），再接实时队列。
-- **终态闭合与重连**：游标追过日志中 `da.run_terminal` 对应事件后关闭 SSE；若客户端以已达到或超过终态游标的 `after_id` 重连，识别任务已终态且无未送达事件后立即正常关闭。每 10s 无输出发 `: ping\n\n`。
+- **统一游标规则（SSE 与分页同源）**：迁移出的 `da.legacy_sdk_record` 保留原始公开游标 `legacy_cursor`；新事件采用 `cursor = cursor_base + entry_seq * 1000 + sub_index`，其中 `cursor_base` 取该任务最大迁移游标（新任务为 `0`；且迁移前所有旧任务均已终止不再追加），从而保证新旧游标严格递增、永不重叠碰撞，无需额外事件计数表。
+- **正确回放边界**：订阅实时通道、捕获已提交上界 `snapshot_seq = topic.last_seq` 与未完成块快照 `open_blocks` 在同一同步事件循环边界内完成。回放时**先按 `seq <= snapshot_seq` 查询日志行**，投影游标后**再按 `cursor > after_id` 过滤**，随后输出无游标的按块替换快照（复用现有 `content.delta` 带 `text` 字段格式，`pi_event_writer.py:185-207`、`reducer.js:124-132`），再接实时队列。
+- **终态闭合与重连**：游标追过日志中 `da.run_terminal` 对应事件后关闭 SSE；客户端以已达到或超过终态游标（含非零旧 `after_id`）重连时正常立即关闭。每 10s 无输出发 `: ping\n\n`。
 
 ### 5.3 Node ↔ Python 内网 HTTP 契约（带协议版本）
 
@@ -152,14 +153,14 @@
 | 方向与接口 | 用途 | 关键输入 / 输出 |
 | :--- | :--- | :--- |
 | **Python → Node** `GET /internal/v1/health` | 探针 | `200`：`{ status, protocol_version, docker_ok, active_actors, warm_sandboxes }` |
-| **Python → Node** `POST /internal/v1/sessions/{topic_id}/messages` | 受理并起跑（不传 `busy_policy`） | 入：`task_id`/`idempotency_key`/`request_key`/`prompt`/`interactive` + 初始 `RunSpec`；出：`200`（受理/幂等命中）或 `409`（忙碌） |
+| **Python → Node** `POST /internal/v1/sessions/{topic_id}/messages` | 受理任务（不传 `busy_policy`，不重复传 `RunSpec`） | 入：`task_id`/`idempotency_key`/`request_key`/`prompt`/`interactive`/`user_message_id`/`assistant_message_id`/`agent_id`/`provider_id`/`model`/`system_prompt_sha256`/`workspace_baseline`；出：`200`（受理/幂等命中）或 `409`（忙碌） |
 | **Python → Node** `POST /internal/v1/sessions/{topic_id}/decisions` | 答卡/审批 | 入：`task_id`/`request_id`/`kind`/`decision` 或 `answers`/`note`/`remember`；出：`200`（生效决定，幂等）或 `409` |
 | **Python → Node** `POST /internal/v1/sessions/{topic_id}/cancel` | 取消任务 | 入：`task_id`/`reason`；出：`200` |
 | **Python → Node** `GET /internal/v1/tasks/{task_id}/stream?after_id=` | SSE 实时流（Python `httpx` 透传） | `text/event-stream` |
-| **Python → Node** `GET /internal/v1/tasks/{task_id}/events?after_id=&limit=` | 分页事件（与 SSE 同源派生） | `200`：`{ task_status, next_after_id, has_more, records }` |
+| **Python → Node** `GET /internal/v1/tasks/{task_id}/events?after_id=&limit=` | 分页事件（与 SSE 同源派生与游标） | `200`：`{ task_status, next_after_id, has_more, records }` |
 | **Python → Node** `DELETE /internal/v1/sessions/{topic_id}` | 删会话前停写清资源 | `200`（关闭准入、取消在飞、销毁 actor 与温沙箱） |
 | **Python → Node** `POST /internal/v1/mcp/probe` | 管理端 MCP 探测 | 入：MCP 配置；出：`200`（工具与注解） |
-| **Node → Python** `GET /internal/v1/tasks/{task_id}/run-spec` | 起跑/冷恢复/超时结算拉取新鲜 `RunSpec` | 出：`200`（已复验执行授权的最新模型+凭据、系统提示、技能、MCP、权限模式、预算、`runtime_env`）或 `403/404` |
+| **Node → Python** `GET /internal/v1/tasks/{task_id}/run-spec` | **唯一 `RunSpec` 入口**（首跑/冷恢复/超时结算） | 出：`200`（已复验执行授权的最新模型+凭据、系统提示、技能、MCP、权限模式、预算、`runtime_env`）、`403/404`（终止）或 `5xx`/超时（预算内退避重试） |
 
 ## 6. 写入归属矩阵
 
@@ -167,7 +168,7 @@
 | :--- | :--- | :--- | :--- |
 | `da_agent_session_entry` | **Node** | Node、Python（日志派生读与迁移） | `expected_seq` 乐观锁 |
 | `da_agent_topic` 运行列（`session_status`/`last_seq`/`committed_leaf_id`/`wait_deadline_at`/`current_task_*`/`approved_tools_json`） | **Node** | Node、Python | 与日志追加同事务 |
-| `da_agent_task`（精简运行记录） | **Node** | Node、Python | 仅受理/发卡/答卡/终态同事务更新 |
+| `da_agent_task`（精简运行记录） | **Node** | Node、Python | 仅受理/起跑/发卡/答卡/终态同事务更新 |
 | `da_agent_topic` 业务列（建删会话/`title`/`permission_mode`） | **Python** | Python、Node | 删会话前须先调 Node `DELETE /internal/v1/sessions/{id}` 确认停写 |
 | `da_agent_message_feedback`、`da_system_prompt` 及全部业务表（用户/角色/智能体/Skill/MCP/知识/设置/评测） | **Python** | Python | Node 零写业务表；经验总结单一触发，终态后由 Python 收集候选 |
 | Schema 迁移（Alembic） | **Python** | — | 统一由 `dataagent-backend/alembic` 管理 |
@@ -188,18 +189,16 @@
 
 ## 9. 切换、一次性迁移与回退顺序（严格按序）
 
-1. **停全部提交入口**：维护窗口关闭对外写请求与定时/经验总结触发入口。
-2. **停旧协调与恢复循环**：停止旧 `dataagent-backend`（确保零旧协调器、零恢复/超时自动批准循环存活）。
-3. **排空或终止未终态任务**：对所有非终态任务（含 `waiting`/`running`/`waiting_input`/`waiting_permission`）**一律置为 `suspended` 终止，绝不触发旧版超时自动批准**（`interaction_policy.py:79-84`、`task_coordinator.py:497-507`）。
-4. **全量备份 MySQL**：执行 `scripts/backup-db.sh`（**备份在终止挂起卡片之后拍摄**，回退将还原到已终止卡片的状态；如需保留终止前现场可额外先留一份只读快照）。
-5. **建新表与新列**：执行建表迁移（新建 `da_agent_session_entry`、`da_agent_message_feedback` 与 `da_agent_topic` 新列；**此步绝不删除源表**）。
-6. **一次性复制与校验**：
-   - 将 `da_agent_session_checkpoint`（`header_json` + `entries_json`）、`da_agent_sdk_record`（保留原 `task_id`、顺序与公开游标，存为 `da.legacy_sdk_record`）与 `da_agent_message`（原样保留旧 `message_id`）迁入 `da_agent_session_entry`；
-   - 将 `da_agent_message` 非空反馈迁入 `da_agent_message_feedback`；
-   - 自动核对条目总数、所有非空 `committed_leaf_id` 可达性，并用 **4 类样本**（含图表输出、已答卡片、失败/重试轮、无快照主题）核验任务状态、事件回放、消息与反馈 API 等价，**不保留对旧表的读回退**。
-7. **删源表与死列**：校验通过后执行删表迁移，drop `da_agent_session_checkpoint`、`da_agent_sdk_record`、`da_agent_message` 及 `da_agent_task` 冗余列。
-8. **启新并放量**：确认旧实例与 `redis` 已停，启动单实例新版 `dataagent-runtime` + `dataagent-backend`，核对 `/internal/v1/health` 与协议版本后恢复流量。
-9. **回退**：停新服务 → `scripts/restore-db.sh` 恢复第 4 步备份 → 启动旧版镜像与 Redis（升级后新增对话会丢失）。
+1. **停写**：维护窗口关闭对外写请求、Remote MCP 写入与每日总结触发入口。
+2. **停旧协调器**：停止旧 `dataagent-backend`（确保零旧协调器、零恢复/超时自动批准循环存活）。
+3. **终止非终态任务与卡片**：将所有非终态任务（含 `waiting`/`running`/`waiting_input`/`waiting_permission`）**一律置为 `suspended` 终止，绝不触发旧版超时自动批准**（`interaction_policy.py:79-84`、`task_coordinator.py:497-507`）。
+4. **全量备份 MySQL**：执行 `scripts/backup-db.sh`（**备份在终止挂起卡片之后拍摄**，作为回退基线）。
+5. **显式建新表与新列**：运行 PR-7 建表 Alembic 修订（新建 `da_agent_session_entry`、`da_agent_message_feedback` 与 `da_agent_topic` 新列；**绝不删除源表**；容器启动脚本不再自动跑 `alembic upgrade head`，见 `docker-entrypoint.sh:21-27` 改造）。
+6. **一次性复制与数据校验**：运行迁移脚本——① 逐任务从 `da_agent_task` 回填元数据（`prompt`/模型/助手/`system_prompt_sha256`/预算等）到 `da.task_accepted`；② 搬迁 `da_agent_session_checkpoint`、`da_agent_sdk_record`（保原 `task_id`/顺序/`legacy_cursor`）与 `da_agent_message`（保原 `message_id` 与可见标记）至 `da_agent_session_entry`；③ 迁非空反馈至 `da_agent_message_feedback`；核对条目总数与所有非空 `committed_leaf_id` 可达性。
+7. **闭写启新并冒烟**：保持外部写流量关闭，确认旧后端与 `redis` 已停，启动单实例新版 `dataagent-runtime` + `dataagent-backend`（核对健康检查与协议版本）；**用新版 API 实测 4 类迁移样本**（图表、已答卡片、失败/重试轮、无快照主题，含**非零旧 `after_id` 续传**、旧任务详情与管理端系统提示查询）**+ 1 轮真实新请求**（不留旧表读回退）。
+8. **显式删源表与死列**：冒烟通过后，由运维/切换命令**显式执行** PR-9 删表修订，drop `da_agent_session_checkpoint`、`da_agent_sdk_record`、`da_agent_message` 及 `da_agent_task` 冗余列。
+9. **放开外部流量**。
+10. **回退**：停新服务 → `scripts/restore-db.sh` 恢复第 4 步备份 → 启动旧版镜像与 Redis（升级后新增对话会丢失）。
 
 ## 10. 取舍、已知代价与待核实项
 
