@@ -6,9 +6,9 @@
 
 ### 运行时重构：单会话只追加日志与常驻循环
 
-- **现状**（2026-12-01）：设计与实施计划已定稿，暂未开工。当前运行链路采用 SA-05 短命执行段与多份状态存储（Pi 内存、8 MiB 全量快照 `da_agent_session_checkpoint`、任务/事件/消息多表双写与 Redis 租约），每张卡片都销毁子进程并全量重写历史。
-- **要做**：先合入 5 个独立修复小 PR（前端 SSE 心跳/无字节超时/EOF 5xx 容错、Nginx 独立 SSE 路由与后端 `to_thread`、沙箱命令超时仅杀进程组与 `--init`、模型流空闲 `fetch` 包装与 `timeoutMs` 透传、经验总结显式 `interactive=False`）；再按计划将运行链路重构为「每会话一条 MySQL 只追加日志 `da_agent_session_entry` + Node 常驻会话循环 + Python 唯一对外入口与 SSE 转发」，移除 Redis 与未启用的消息队列/定时任务，完成一次性存量历史迁移与 `AGENTS.md` 更新。
-- **来源**：2026-12-01 架构方向评审（`~/.agents/handoffs/2026-12-01-dataagent-session-actor-review/`）。[设计](design/2026-11-28-session-first-runtime-architecture-design.md) · [计划](plans/2026-11-28-session-first-runtime-architecture-plan.md)
+- **现状**（2026-12-01）：设计与实施计划待评审，暂不实施。当前运行链路采用 SA-05 短命执行段与多份状态存储（Pi 内存、8 MiB 全量快照 `da_agent_session_checkpoint`、任务/事件/消息多表双写与 Redis 租约），成功挂起并提交的卡片都会销毁子进程并全量重写历史。
+- **要做**：评审定稿后，先合入 5 个基于现行拓扑的独立修复小 PR（前端 SSE 心跳/无字节超时/EOF 5xx 容错、Nginx 独立 SSE 路由与后端 `to_thread` 及 `AGENTS.md:69`、沙箱命令超时仅杀进程组与 `--init`、模型流空闲 `fetch` 包装与 `timeoutMs` 透传、经验总结显式 `interactive=False`）；再按计划重构为「每会话一条 MySQL 只追加日志 `da_agent_session_entry` + 精简 `da_agent_task` + 独立反馈表 + Node 常驻循环 + Python 唯一对外入口与 SSE 转发」，移除 Redis、消息队列与定时任务，一次性迁移存量日志/事件/反馈并退役旧表。
+- **来源**：2026-12-01 架构方向评审与复审（`~/.agents/handoffs/2026-12-01-dataagent-session-actor-review/`）。[设计](design/2026-11-28-session-first-runtime-architecture-design.md) · [计划](plans/2026-11-28-session-first-runtime-architecture-plan.md)
 
 ### 独立登录 Widget 的统一账号与续聊
 
@@ -46,9 +46,8 @@
 
 ### 多实例部署时的流式文字直推
 
-- **现状**（2026-11-13）：`content.delta` 只在执行任务的进程内直推给 SSE，不落库（[设计](design/2026-11-13-content-delta-live-stream-design.md)）。当前部署是单容器单 `uvicorn` 进程，满足要求。
-- **缺口**：若后端扩成多实例，打到非执行实例的 SSE 只能轮询 MySQL 持久事件，看不到逐字打字（工具、完成等结果不受影响）。
-- **要做**：扩容前，按任务把 SSE 路由到持有租约的实例，或把 `core/live_events.py` 换成跨实例通道（如 Redis）；writer、存储与前端不需改动。来源：PR #37 评审，2026-11-13。
+- **现状**（2026-12-01 更新）：`content.delta` 目前只在执行任务的进程内直推给 SSE，不落库（[设计](design/2026-11-13-content-delta-live-stream-design.md)）。按新版单会话日志与常驻运行时设计，SSE 实时流由唯一 Node 写者实例产生，Python 侧无论单实例还是扩成多实例，均通过 `httpx` 转发到同一个 Node 写者，不再需要 Redis 跨实例广播或租约路由。
+- **要做**：随[运行时重构设计](design/2026-11-28-session-first-runtime-architecture-design.md)与[实施计划](plans/2026-11-28-session-first-runtime-architecture-plan.md)完成切换验收后移入「已完成」（注明所有 Python 实例均转发到唯一 Node 写者）。来源：PR #37 评审（2026-11-13）；2026-12-01 PR #100 复审更新。
 
 ### 定时消息（会话定时任务）功能完善
 
@@ -60,7 +59,7 @@
 
 - **现状**（2026-12-01 核实）：`core/experience.py:643-653,678-725` 按会话标题 `digest_exists(title)` 判重，而标题包含助手名称（助手改名后会失效）；检查、建主题、上传与提交分步执行，建主题后崩溃会导致下轮误跳过；此外任务终态后若 Python 宕机，可能漏调 `collect_candidates` 导入候选知识。
 - **要做**：改为按 `(target_agent_id, business_date)` 持久去重并允许对已建未提交主题补投；在终态记录可重读的候选处理依据，由 Python 按 `task_id` 幂等补导候选产物。
-- **来源**：2026-12-01 运行时架构复审 `codex-v2 #8`（`~/.agents/handoffs/2026-12-01-dataagent-session-actor-review/codex-v2/result.md`）。[设计](design/2026-11-28-session-first-runtime-architecture-design.md#21-范围边界)
+- **来源**：2026-12-01 运行时架构复审 `codex-v2 #8`（`~/.agents/handoffs/2026-12-01-dataagent-session-actor-review/codex-v2/result.md`）。[设计](design/2026-11-28-session-first-runtime-architecture-design.md#2-范围与固定决策)
 
 ### 知识运行前检索与钩子注入（知识修订的后续）
 
@@ -168,7 +167,7 @@
 
 ## 评测
 
-- **评测 runner 缺少显式无人值守提交选项**（2026-12-01 核实）：三个评测 runner（`tools/dataagent-evals/builtin/run.py:1264`、`deepeval/run.py:1186`、`opik/run.py:1256`）均直接调用公开 `POST /api/v1/nl2sql/tasks/deliver-message` 后轮询事件，后端无法仅凭路由区分其与交互聊天，默认按 `interactive=True`（有人值守）执行，遇提问或写操作会挂起等卡。要做：为已鉴权的评测 runner 增加显式无人值守提交选项（传 `interactive=False` 及显式超时预算），并保持其消费的任务状态与 `/sdk-events` 分页契约不变。来源：2026-12-01 运行时架构复审 `codex-v2 #9`（`~/.agents/handoffs/2026-12-01-dataagent-session-actor-review/codex-v2/result.md`）。[设计](design/2026-11-28-session-first-runtime-architecture-design.md#21-范围边界)
+- **评测 runner 缺少显式无人值守提交选项**（2026-12-01 核实）：三个评测 runner（`tools/dataagent-evals/builtin/run.py:1264`、`deepeval/run.py:1186`、`opik/run.py:1256`）均直接调用公开 `POST /api/v1/nl2sql/tasks/deliver-message` 后轮询事件，后端无法仅凭路由区分其与交互聊天，默认按 `interactive=True`（有人值守）执行，遇提问或写操作会挂起等卡。要做：为已鉴权的评测 runner 增加显式无人值守提交选项（传 `interactive=False` 及显式超时预算），并保持其消费的任务状态与 `/sdk-events` 分页契约不变。来源：2026-12-01 运行时架构复审 `codex-v2 #9`（`~/.agents/handoffs/2026-12-01-dataagent-session-actor-review/codex-v2/result.md`）。[设计](design/2026-11-28-session-first-runtime-architecture-design.md#2-范围与固定决策)
 - **参考 SQL 无处执行**（2026-10-27 拆分复核，codex 审查发现）：三个评测器（builtin / deepeval / opik）的 `expected_result.reference_query` 仍 POST `/api/v1/nl2sql/query/execute`，该接口随平台直连代理一起删除，带参考 SQL 的用例会以 `reference_sql_failed` 失败。需要决定参考结果的来源：数据集里预先存放期望行，或由评测侧显式配置一个外部只读查询入口；然后同步改三个评测器、`dataset/schema-v2.json`、README、示例与测试。
 - **评测时间历史混合数据与脚本硬编码 +8**（2026-11-26，全栈时区统一缩减项）：`eval_dataset.updated_at` 与 `eval_run.started_at` 历史行存在 UTC 与数据库本地时区混合写入（本次 `20261127_000045` 迁移按设计不做启发式猜测改写）；同时 `tools/dataagent-evals/{builtin,deepeval,opik}/run.py` 的相对日期校验仍硬编码 `+08:00`，且 `deepeval`/`opik` 上报摘要尚未携带带偏移的 `started_at`。要做：将三个评测脚本改为读取 `expected_time.timezone` / `DATAAGENT_TIMEZONE` 并统一上报 RFC 3339 `Z` 的 `started_at`；如需清理存量评测时间，按具体批次人工核对后一次性修正。来源：[设计](design/2026-11-26-timezone-unification-design.md#47-评测) · [计划](plans/2026-11-26-timezone-unification-plan.md)。
 

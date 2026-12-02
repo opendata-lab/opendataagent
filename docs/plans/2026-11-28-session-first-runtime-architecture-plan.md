@@ -1,178 +1,98 @@
 # DataAgent 单会话只追加日志与常驻循环运行时实施计划
 
-日期：2026-12-01
+日期：2026-12-01（经复审修订：独立修复收敛至现行拓扑、补齐消息读者改造、修正切换与删入口顺序）
+状态：待评审，暂不实施
 关联设计：[2026-11-28-session-first-runtime-architecture-design.md](../design/2026-11-28-session-first-runtime-architecture-design.md)
-影响范围：`dataagent-frontend/`、`dataagent-backend/`、`dataagent-runtime-pi/`、`deploy/`、`AGENTS.md`、`docs/`
+影响范围：`dataagent-frontend/`、`dataagent-backend/`、`dataagent-runtime-pi/`、`deploy/`、`.github/workflows/`、`AGENTS.md`、`docs/`
 
 ## 1. 总体顺序与环境前提
 
-按两阶段推进，每个任务对应一个可独立评审与验证的 PR：
-- **阶段 A（PR-1 ～ PR-5）**：5 个独立修复，无架构前置依赖，可先行合入并各自独立回退。
-- **阶段 B（PR-6 ～ PR-10）**：删队列/定时任务 → 日志表 Schema 与迁移脚本 → Node 常驻运行时 → Python 控制面切流与去 Redis → `AGENTS.md` 与部署文档收口。
-
-**本地环境前提**（遵循 `AGENTS.md`）：Node 使用 `.nvmrc`（`. "$HOME/.nvm/nvm.sh" && nvm use`）；Python 使用 `dataagent-backend/.venv-py313`；本地 Docker MySQL `dataagent-mysql`（`127.0.0.1:3326`，`dataagent` 库）；构建 `oda-sandbox:latest`。阶段 A 仍按现行拓扑（含本地 Redis）验收；PR-9 完成后不再需要 Redis。
+- **阶段 A（PR-1 ～ PR-5）**：5 个独立修复小 PR，**全部基于现行拓扑验证与回退**，可先行合入。
+- **阶段 B（PR-6 ～ PR-9）**：删队列/定时任务 → 建表与迁移工具 → Node 常驻运行时（不删旧入口）→ Python 控制面切流 + 删旧入口 + 镜像/部署/`AGENTS.md` 一步收口。
+- **环境前提**（遵循 `AGENTS.md`）：Node 用 `.nvmrc`（`. "$HOME/.nvm/nvm.sh" && nvm use`）；Python 用 `dataagent-backend/.venv-py313`；本地 Docker MySQL `127.0.0.1:3326`（`dataagent` 库）；构建 `oda-sandbox:latest`。阶段 A 仍用本地 Redis；PR-9 完成后不再需要 Redis。
 
 ---
 
-## 2. 阶段 A：独立修复（先行，各自单独 PR）
+## 2. 阶段 A：独立修复（现行拓扑可独立验证与回退）
 
 ### PR-1：前端 SSE 心跳、无字节超时与 EOF 5xx 容错
-- **涉及文件**：
-  - `dataagent-frontend/src/api/nl2sql.js`（`parseSseChunk`、`streamSdkEvents`）
-  - `dataagent-frontend/src/views/intelligence/nl2sqlTransport.js`（`streamEvents`）
-  - `dataagent-frontend/packages/agent-conversation/src/core/useConversation.js`（`subscribe`、`poll`）
-  - 对应前端 Vitest 单测
-- **实施要点**：
-  1. `parseSseChunk` 与读取循环在收到任意字节或 `:` 注释行（`: ping`）时重置空闲计时并回调 `onHeartbeat`；
-  2. `streamSdkEvents` 对 `reader.read()` 加 **35s 无字节超时**，超时抛 `StreamInterrupted`；
-  3. `nl2sqlTransport.js` 向上 yield `{ type: 'heartbeat' }`，流 EOF 后 `getTask` 遇网络错误或 5xx 包装为 `StreamInterrupted`，绝不误标失败；
-  4. `useConversation.js` 收到 `'event'` 或 `'heartbeat'` 时重置重连计数 `attempt = 0`，`poll()` 恢复升回 SSE 时复用 `resumeAfterSeq`。
-- **验证**：`nvm use`，运行对应 Vitest 单测与前端构建；本地起服务模拟 `: ping`、断流与 EOF 502 验证自动续传。
-- **回退**：直接 `git revert` 本 PR。
+- **文件**：`dataagent-frontend/src/api/nl2sql.js`、`dataagent-frontend/src/views/intelligence/nl2sqlTransport.js`、`dataagent-frontend/packages/agent-conversation/src/core/useConversation.js` 及单测。
+- **任务**：`parseSseChunk` 与读取循环收到字节或 `:` 心跳行重置空闲计时并回调 `onHeartbeat`；`streamSdkEvents` 加 35s 无字节超时抛 `StreamInterrupted`；`useConversation.js` 收到事件或心跳重置 `attempt = 0`；流 EOF 后 `getTask` 遇网络错误/5xx 包装为 `StreamInterrupted` 不误标失败。
+- **验证**：`nvm use` + Vitest 单测与前端构建；本地模拟 `: ping`、断流与 EOF 502 确认自动续传。**回退**：`git revert`。
 
-### PR-2：Nginx 独立 SSE 路由与后端 SSE 去阻塞
-- **涉及文件**：
-  - `deploy/docker/nginx/default.conf.example`、`deploy/README.md`
-  - `dataagent-backend/api/routes.py`（`api_stream_sdk_events`、`_stream_sdk_events`）
-  - `dataagent-frontend/packages/agent-conversation/docs/bff-protocol.md`
-  - 后端 SSE 单测
-- **实施要点**：
-  1. Nginx 新增精确 SSE 路由 `location ~ ^/api/v1/nl2sql/tasks/[^/]+/sdk-events/stream$`（`proxy_buffering off`、`X-Accel-Buffering no`、`proxy_read_timeout 120s`、`proxy_send_timeout 60s`），普通 `/api/v1/nl2sql/` 恢复 60s；同步 `deploy/README.md` 与 `bff-protocol.md` 现场配置说明；
-  2. `api_stream_sdk_events` 与 `_stream_sdk_events` 中全部同步鉴权、归属校验与 MySQL 查询（`get_task`、`_sdk_rows_upto`、`list_sdk_records`）移入 `asyncio.to_thread(...)`。
-- **验证**：运行后端 SSE `pytest`；本地经 Nginx 冒烟确认 10s `: ping` 准时送达、普通 REST 保持 60s。
-- **回退**：`git revert` 并还原 Nginx 配置。
+### PR-2：Nginx 独立 SSE 路由、后端 SSE `to_thread` 与 `AGENTS.md:69` 同步
+- **文件**：`deploy/docker/nginx/default.conf.example`、`deploy/README.md`、`dataagent-backend/api/routes.py`、`dataagent-frontend/packages/agent-conversation/docs/bff-protocol.md`、`AGENTS.md`（仅更新 L69 反代超时规则）及 SSE 测试。
+- **任务**：Nginx 拆分精确 SSE `location ~ ^/api/v1/nl2sql/tasks/[^/]+/sdk-events/stream$`（关缓冲、`proxy_read_timeout 120s`、`proxy_send_timeout 60s`），普通 `/api/v1/nl2sql/` 恢复 60s；后端 `api_stream_sdk_events` 与 `_stream_sdk_events` 的同步鉴权、归属查询与 MySQL 查询移入 `asyncio.to_thread`；同步改 `AGENTS.md:69`（反代超时不再要求大于后端总超时，改靠心跳与重连）。
+- **验证**：后端 SSE `pytest` + 本地经 Nginx 冒烟核对 10s `: ping` 与 60s REST。**回退**：`git revert` 并还原 Nginx 配置。
 
-### PR-3：沙箱命令超时仅杀进程组与 `--init` 防僵尸
-- **涉及文件**：
-  - `dataagent-runtime-pi/src/sandbox/docker-sandbox-manager.ts`
-  - `dataagent-runtime-pi/src/sandbox/sandbox-tools.ts`
-  - `dataagent-runtime-pi/src/kernel/cell.ts`
-  - `dataagent-runtime-pi/test/` 沙箱单测
-- **实施要点**：
-  1. 容器启动加 `--init`，防止孤儿孙进程耗尽 `--pids-limit`；
-  2. 分离“单条命令超时”与“任务取消”（取消同时覆盖容器启动阶段）；
-  3. 容器内通过进程组包装器（`start_new_session=True`）启动命令，超时仅 `os.killpg`（SIGTERM → 宽限期 → SIGKILL），并校验进程清理完成后才复用容器（清理失败才强删）；
-  4. 单条命令超时返回 `isError: true` 工具结果（提示可能留有部分写入），不置 `segment_failed`、不销毁容器；明确处理容器 `sleep` 到期、挂载指纹变化与可联网配置（`networkEnabled`/`networkMode`）。
-- **验证**：`nvm use && npm test`（真实 Docker 沙箱用例：超时仅杀进程组、跨进程组后代清理验证、启动期取消、连续执行复用同容器、僵尸进程数不增长）。
-- **回退**：`git revert` 本 PR。
+### PR-3：沙箱命令超时仅杀进程组与 `--init` 防僵尸（现行拓扑）
+- **文件**：`dataagent-runtime-pi/src/sandbox/docker-sandbox-manager.ts`、`src/sandbox/sandbox-tools.ts`、`src/kernel/cell.ts` 及沙箱单测。
+- **任务**：容器启动加 `--init`；分离单条命令超时与任务取消（含容器启动期取消）；容器内用 Python 进程组包装器（`start_new_session=True` + `os.killpg`）终止超时命令，确认清理成功才复用容器（否则强删）；单条超时返回错误结果但不置 `segment_failed`、不毁容器。（温沙箱指纹与跨轮复用留到 PR-8。）
+- **验证**：`nvm use && npm test`（真实 Docker：进程组清理、启动期取消、同段后续命令复用容器、僵尸进程不累积）。**回退**：`git revert`。
 
-### PR-4：模型流空闲超时 `fetch` 包装与 `timeoutMs` 透传
-- **涉及文件**：
-  - `dataagent-runtime-pi/src/providers/stream-fn-resolver.ts`
-  - `dataagent-runtime-pi/src/kernel/sdk-session.ts`
-  - `dataagent-runtime-pi/test/` 新增流空闲与重试测试（迁入此前原型验证脚本 `exp.mjs` 覆盖点）
-- **实施要点**：
-  1. 为 Pi provider 注入自定义 `fetch` 包装，监控响应体 `ReadableStream` 连续 N 秒（默认 180s）无数据即中止底层请求并抛可重试超时错误，同时把 `timeoutMs` 透传覆盖响应头前超时；
-  2. 区分外层用户取消（立即中止不重试）与流空闲超时（进入 Pi 现有 10 次退避重试），明确 provider SDK 与 `AgentSession` 应用层重试预算。
-- **验证**：`nvm use && npm test`，覆盖：无响应头超时、响应体中途停顿、经 `AgentSession` 重试恢复、重试耗尽报错、取消中止，以及后续冷续跑路径复用 `AgentSession` 重试。
-- **回退**：`git revert` 本 PR。
+### PR-4：模型流空闲超时 `fetch` 包装与 `timeoutMs` 透传（现行拓扑）
+- **文件**：`dataagent-runtime-pi/src/providers/stream-fn-resolver.ts`、`src/kernel/sdk-session.ts` 及新增测试（迁入 `exp.mjs` 覆盖场景）。
+- **任务**：传自定义 `fetch` 包装监控响应体连续 N 秒（默认 180s）无数据即中止并抛可重试超时错误，同时透传 `timeoutMs` 覆盖首包前超时；区分用户取消与空闲超时；明确 provider SDK 与 `AgentSession` 重试预算。（冷续跑重试验收留到 PR-8。）
+- **验证**：`nvm use && npm test`（无响应头、响应体停顿、经 `AgentSession` 重试恢复、重试耗尽、取消）。**回退**：`git revert`。
 
 ### PR-5：经验总结显式传 `interactive=False`
-- **涉及文件**：
-  - `dataagent-backend/core/experience.py`（L698-704）
-  - `dataagent-backend/core/task_coordinator.py`（若 PR-6 尚未合入，同步补 L611-619）
-  - 对应 `pytest` 用例
-- **实施要点**：`_start_digest` 调用 `submit_message_task` 时显式传 `interactive=False`，确保每日总结无人值守、不弹卡片且拒绝需审批写操作。
-- **验证**：定向 `pytest` 验证提交参数与非交互行为。
-- **回退**：`git revert` 本 PR。
+- **文件**：`dataagent-backend/core/experience.py`（L698-704）及定向 `pytest`。
+- **任务**：仅修改 `_start_digest` 显式传 `interactive=False`（不改即将删除的定时任务分支）。
+- **验证**：`pytest` 断言经验总结以非交互模式提交。**回退**：`git revert`。
 
 ---
 
 ## 3. 阶段 B：单会话只追加日志与常驻运行时重构
 
 ### PR-6：删除消息队列与定时任务
-- **涉及文件**：
-  - `dataagent-backend/api/routes.py`（删 `queue_router`/`schedule_router` 与 8 个路由）
-  - `dataagent-backend/core/task_coordinator.py`（删 `_schedule_loop`、`_fire_schedule`、schedule 锁）
-  - `dataagent-backend/core/topic_task_store.py`（删队列/定时 CRUD 及 `finish_task` 联动）
-  - `dataagent-backend/models/schemas.py`、`dataagent-backend/config.py`、`dataagent-backend/core/task_submission_service.py`
-  - `dataagent-backend/alembic/versions/`（新迁移：drop `da_agent_message_queue`、`da_agent_message_schedule`、`da_agent_message_schedule_log` 及 `da_agent_task` 对应外键/列）
-  - `dataagent-frontend/src/api/nl2sql.js`（删 `messageQueueApi`/`scheduleApi`，**保留 `#45` 客户端队列** `ConversationRoot.vue:251-345`）
-  - 清理关联单测
-- **验证**：后端 `pytest`、前端 `npm run build` / `npm test`、`grep` 确认零残留引用；本地实库验证 `alembic upgrade head`。
-- **回退**：代码 `git revert` + 恢复升级前 MySQL 备份（删表 DDL 不可逆）。
+- **文件**：`dataagent-backend/api/routes.py`、`core/task_coordinator.py`、`core/topic_task_store.py`、`core/task_submission_service.py`、`models/schemas.py`、`config.py`、新 Alembic 迁移（drop `da_agent_message_queue`/`da_agent_message_schedule`/`da_agent_message_schedule_log` 及 `da_agent_task.source_queue_id/source_schedule_*` 列与索引）、`dataagent-frontend/src/api/nl2sql.js`（删 `messageQueueApi`/`scheduleApi`，保留 `#45` 客户端队列）、清理关联测试。
+- **验证**：后端 `pytest`、前端构建与测试、`grep` 零残留、本地实库 `alembic upgrade head`。**回退**：代码 `git revert` + 恢复备份（删表 DDL 不可逆）。
 
-### PR-7：单会话日志表 Schema、会话行投影与存量迁移工具
-- **涉及文件**：
-  - `dataagent-backend/alembic/versions/`（新迁移：建 `da_agent_session_entry` 与 4 个索引/唯一键；`da_agent_topic` 增 `session_status`、`last_seq`、`committed_leaf_id`、`wait_deadline_at` 及 `idx_topic_session_status_deadline`）
-  - `scripts/migrate-session-log.py`（一次性迁移 + 切流前核对脚本）
-  - `dataagent-backend/tests/` 迁移集成测试
-- **实施要点**：
-  1. 提供“终止全部存量挂起卡片”命令（将 `waiting_input`/`waiting_permission` 置为 `suspended` 并写明切换终止，**绝不走超时自动批准**）；
-  2. 拆分 `da_agent_session_checkpoint` 的 `header_json` + `entries_json` 按原序写入 `da_agent_session_entry`，保留 `entry_id`、`parent_id`、`seq` 与 `committed_leaf_id`；无 checkpoint 的旧 Topic 从 `da_agent_message` 回填；
-  3. 校验脚本自动核对条目数一致、全部非空 `committed_leaf_id` 沿父链可达、旧 `task_id` 索引完备。
-- **验证**：在本地独立 MySQL 测试库跑通 `alembic upgrade head` → 注入含挂起卡片/多分支/无快照会话的样例数据 → 执行迁移与核对脚本 → 演练备份与恢复。
-- **回退**：切流前仅增表增列，可 `alembic downgrade`；切流后靠备份恢复。
+### PR-7：新建日志/反馈表 Schema 与一次性迁移核对工具（不删源表）
+- **文件**：新 Alembic 迁移（建 `da_agent_session_entry` 与索引/唯一键、建 `da_agent_message_feedback`、`da_agent_topic` 加 `session_status`/`last_seq`/`committed_leaf_id`/`wait_deadline_at` 及索引；**不删任何源表**）、`scripts/migrate-session-log.py`（含停服终止挂起卡、搬历史与校验）、迁移集成测试。
+- **任务**：实现三步命令——① 终止全部非终态任务与挂起卡片（置 `suspended`，绝不走超时）；② 一次性迁移 `da_agent_session_checkpoint`、`da_agent_sdk_record`（带原 `task_id`/顺序/游标）与 `da_agent_message`（保原 `message_id`）至 `da_agent_session_entry`，迁非空反馈至 `da_agent_message_feedback`；③ 核对条目数、叶子可达性与 4 类样本（图表、答卡、失败/重试轮、无快照主题）。
+- **验证**：独立测试库跑完建表 → 造 4 类样本 → 终止卡 → 备份 → 迁移校验 → 恢复备份演练。**回退**：切流前可 `alembic downgrade`；切流后靠备份。
 
-### PR-8：Node 常驻运行时核心（单日志存储、SessionActor、热/冷保卡、SSE 与内部 HTTP）
-- **涉及文件**：
-  - 新增：`dataagent-runtime-pi/src/server.ts`、`src/store/mysql-session-store.ts`、`src/actor/session-actor.ts`、`src/actor/actor-manager.ts`、`src/actor/sse-stream.ts`、`src/actor/event-projector.ts`、`dataagent-runtime-pi/Dockerfile`
-  - 重构：`src/kernel/cell.ts`、`src/kernel/sdk-session.ts`、`src/kernel/event-normalizer.ts`、`src/sandbox/docker-sandbox-manager.ts`、`dataagent-runtime-pi/package.json`（引入 `mysql2`）
-  - 删除：`src/protocol/frames.ts`、`src/protocol/channel.ts`、`src/main.ts`、`src/mcp/probe-cli.ts`
-  - 对应 `dataagent-runtime-pi/test/` 单元与集成测试
-- **实施要点**：
-  1. `MySqlSessionStore`：实现 `expected_seq` 乐观锁追加、同事务更新 `da_agent_topic` 投影与兼容 `da_agent_task`/`da_agent_message` 行、唯一键决策仲裁与外部请求幂等键；
-  2. `SessionActor`：在 `SessionManager` 追加边界捕获全部新条目并经串行写队列落库（关键屏障 `drain()`）；热路径内存 `await` + 释放并发槽 + 同批后续调用标 `not_executed`；写工具严格执行 `card_decided` → 授权/身份校验 → `da.tool_dispatch_started` → 执行 → 结果；冷路径用同一段工具代码补齐批次并更新日志后重建/同步 `AgentSession` 调用续跑；
-  3. 启动仅按 `da_agent_topic(session_status, wait_deadline_at)` 恢复 `accepted`/`running`/有截止时间等待卡片并清理孤儿沙箱；
-  4. 落实单一总超时（有人值守 1 天从最后用户输入起算；无人值守 1800s）、温沙箱按指纹复用与 `docker exec --env` 动态注入；
-  5. 实现 `/internal/v1/*` 协议（Bearer + `X-DataAgent-Protocol-Version: 1`，版本不匹配返回 426）、独立可续传 SSE 游标（`entry_seq * 1000 + sub_index`）与同步快照衔接、`/internal/v1/mcp/probe`。
-- **验证**：`nvm use && npm test`（覆盖真实 Pi 1.4.0）：
-  - `SessionManager` 追加边界（含 compaction）无漏条目；
-  - 卡片热/冷路径行为与同批后续工具 `not_executed` 完全一致；
-  - `da.tool_dispatch_started` 后崩溃标“结果未知”且绝不重放；
-  - 并发答卡唯一仲裁、取消唤醒卡片等待、`expected_seq` 双写冲突立即停写；
-  - 协议版本错配返回 426；200+ 条目长会话冷启动耗时与内存基准。
-- **回退**：尚未切流，直接 `git revert`。
+### PR-8：Node 常驻运行时核心（保留旧入口，独立可测）
+- **文件**：新增 `dataagent-runtime-pi/src/{server.ts,store/mysql-session-store.ts,actor/session-actor.ts,actor/actor-manager.ts,actor/sse-stream.ts,actor/event-projector.ts}`、`dataagent-runtime-pi/Dockerfile`；更新 `src/kernel/{cell.ts,sdk-session.ts,event-normalizer.ts}`、`src/sandbox/docker-sandbox-manager.ts`（补温沙箱指纹与 `docker exec --env`）、`package.json` + `package-lock.json`（引入 `mysql2`）；新增单元与集成测试。**本 PR 保留 `src/main.ts`、`src/mcp/probe-cli.ts` 及旧 build 入口，不破坏现网后端与 CI。**
+- **任务**：
+  1. **首要任务（Pi 1.4.0 冷续跑定型）**：基于真实 Pi 1.4.0 比对并选定冷续跑入口（`sendCustomMessage({ triggerTurn: true })` vs 复用 `_handlePostAgentRun` 重试/压缩/收尾逻辑），保持 `session.agent.toolExecution = "sequential"`；
+  2. 实现 `MySqlSessionStore`（`expected_seq` 乐观锁、同事务更新 `da_agent_topic` 运行列与精简 `da_agent_task`、唯一键仲裁）；
+  3. 实现 `SessionActor`：在 `SessionManager` 追加边界捕获全部条目（含 compaction）并按关键屏障 `drain()`；决定/取消/派发同串行边界仲裁；`da.tool_dispatch_started` 提交后再调用；冷热统一工具代码与同批后续 `not_executed`；起跑/冷恢复/超时结算经 `GET /internal/v1/tasks/{id}/run-spec` 向 Python 拉取新鲜 `RunSpec`；1 天（从最后用户输入起算）/ 1800s 总超时；启动按状态列收敛；
+  4. 实现 `/internal/v1/*`（协议版本 426 校验、统一返回 `409` 忙碌）与 SSE 游标（`seq <= snapshot_seq` 取行 → `cursor > after_id` 过滤 → 块替换快照 → 实时增量 → 终态闭合）。
+- **验证**：`nvm use && npm test`（覆盖 Pi 1.4.0 追加边界、冷续跑重试/压缩/收尾、热冷答卡一致、`dispatch_started` 崩溃不重放、`expected_seq` 冲突停写与停派发、SSE 断连与终态后重连关闭、426 版本错配、200+ 条目长会话冷启动基准）+ 现有后端 CI 全绿。**回退**：未切流，直接 `git revert`。
 
-### PR-9：Python 控制面切流、SSE 转发、去 Redis 与部署更新
-- **涉及文件**：
-  - 新增：`dataagent-backend/core/runtime_client.py`（单版本化 `RunSpec` + `httpx` SSE 流式转发）
-  - 重构：`dataagent-backend/api/{routes.py,remote_mcp.py}`、`dataagent-backend/core/{task_submission_service.py,task_coordinator.py,task_executor.py,topic_task_store.py,experience.py,mcp_admin_service.py}`、`dataagent-backend/main.py`、`dataagent-backend/config.py`
-  - 删除：`dataagent-backend/core/{pi_runtime.py,pi_event_writer.py,session_checkpoint.py,live_events.py,task_control.py}`、`dataagent-backend/alembic/versions/`（迁移完成后 drop `da_agent_session_checkpoint`）
-  - 部署：`dataagent-backend/Dockerfile`（纯 Python，移除 Node 与 Docker CLI）、`deploy/docker-compose.yml`（移除 `redis`，新增内网 `dataagent-runtime` 并挂载共享卷与 `docker.sock`）
-- **实施要点**：
-  1. Python 仅保留对外鉴权、业务表 CRUD、命令转发与 SSE `httpx` 转发；`GET /tasks/{id}/sdk-events` 与 `GET /topics/{id}/messages` 验证历史聚合视图与旧 `task_id` / `message_id` / 反馈 / 附件契约等价；
-  2. `DELETE /topics/{id}` 改为先调 Node `DELETE /internal/v1/sessions/{id}` 确认停写后再删库和目录；
-  3. 经验总结改为单一触发者（去掉 Redis 日锁），终态后由 Python 执行 `collect_candidates`；
-  4. 清理 `main.py` 与 `/health` 对 Redis 的所有引用；`heartbeat_at` 停写但公开 schema 兼容返回 `null`。
-- **验证**：后端全量 `pytest` + Node `npm test` + 前端构建/测试 + 第 4 节完整本地端到端冒烟。
-- **回退**：停新 `backend`/`runtime` → 恢复升级前 MySQL 备份 → 切回旧版 `docker-compose.yml`（含 Redis）与旧镜像。
-
-### PR-10：更新 `AGENTS.md` 与运维/待办文档（可并入 PR-9 或紧随合入）
-- **涉及文件**：`AGENTS.md`、`deploy/README.md`、`docs/TODO.md`
-- **实施要点**：
-  1. 更新 `AGENTS.md` 超时规则：移除“卡片等待不计入运行预算”与“反代超时必须大于后端超时”，改为单一总超时（有人值守 1 天从最后用户输入起算、无人值守 1800s）+ 模型流空闲看门狗 + SSE 心跳重连；
-  2. 更新 `AGENTS.md` 本地冒烟方法与运行引擎说明：删除全部 Redis 前提与步骤，补充启动 `dataagent-runtime` 服务、`DATAAGENT_RUNTIME_URL`/`DATAAGENT_RUNTIME_TOKEN` 与 `da_agent_session_entry` 核对项；
-  3. 更新 `deploy/README.md` 拓扑与升级说明；实施全部完成后在 `docs/TODO.md` 将本项与定时任务删除项移入“已完成”。
-- **验证**：检查目录放置、文件名、交叉链接与 `AGENTS.md` 内部一致性。
-- **回退**：`git revert`。
+### PR-9：Python 控制面切流、删旧入口、日志读者改造、部署/CI 与 `AGENTS.md` 收口
+- **文件**：
+  - 新增：`dataagent-backend/core/runtime_client.py`（`RunSpec` + `httpx` SSE 转发）、内部接口 `GET /internal/v1/tasks/{task_id}/run-spec`；
+  - 改造全部 `da_agent_message`/`da_agent_task` 读者：`core/topic_task_store.py`（消息列表/分页/单条查询改由日志派生，反馈改写 `da_agent_message_feedback`）、`core/experience.py`（L161-165,575-581 问答题干与回答改读日志；单一触发者 + 终态后收集候选）、`core/agent_draft_service.py`（L54-61 预览快照改读日志/`da_agent_topic`）、`api/{routes.py,admin_routes.py,remote_mcp.py}`（`DELETE /topics/{id}` 先调 Node 停写；`get_task_system_prompt` 改读日志；Remote MCP 映射 409→`thread_busy`）、`core/{task_submission_service.py,task_coordinator.py,task_executor.py,mcp_admin_service.py}`、`main.py`、`config.py`；
+  - 删除：`dataagent-backend/core/{pi_runtime.py,pi_event_writer.py,session_checkpoint.py,live_events.py,task_control.py}`、`dataagent-runtime-pi/src/{main.ts,mcp/probe-cli.ts,protocol/frames.ts,protocol/channel.ts}`（同步改 `package.json` build 脚本与 `package-lock.json`）；
+  - 删表迁移（**独立修订号，仅在切换脚本复制校验完成后手动执行**）：drop `da_agent_session_checkpoint`、`da_agent_sdk_record`、`da_agent_message` 及 `da_agent_task` 冗余列；
+  - 部署与 CI：`dataagent-backend/Dockerfile`（纯 Python）、`deploy/docker-compose.yml`（删 `redis`、加 `dataagent-runtime`）、`.github/workflows/docker-build.yml`（增加 `oda-runtime` 镜像构建）、`deploy/README.md`；
+  - 文档：`AGENTS.md`（更新超时规则为 1 天从最后用户输入起算/1800s，删除本地冒烟中的全部 Redis 步骤并补 `dataagent-runtime`）、`docs/TODO.md`（验收后将本次重构、定时任务与多实例流式直推三项移入“已完成”）。
+- **验证**：后端全量 `pytest`、Node `npm test`、前端构建与测试、完整本地端到端冒烟（见第 4 节）。**回退**：停新服务 → 恢复切换前 MySQL 备份 → 回切旧镜像与 Redis。
 
 ---
 
 ## 4. 本地端到端冒烟与简化验收（遵循 `AGENTS.md`）
 
-**环境**：本地 Docker MySQL `127.0.0.1:3326`（`dataagent` 库，**无 Redis**）、`oda-sandbox:latest`、`dataagent-runtime`（Node 22）、`dataagent-backend`（`.venv-py313`）、`dataagent-frontend`（必要时）。
+**环境**：本地 Docker MySQL `127.0.0.1:3326`（`dataagent` 库，无 Redis）、`oda-sandbox:latest`、`dataagent-runtime`（Node 22）、`dataagent-backend`（`.venv-py313`）。
 
-**必跑冒烟场景**：
-1. **基础全链**：`POST /auth/login` → `POST /topics` → `POST /tasks/deliver-message` → `GET /tasks/{id}/sdk-events/stream`（含中途断开按 `after_id` 续传与 10s `: ping`）→ `GET /tasks/{id}` → `GET /topics/{id}/messages`（核对聚合视图、附件与 `PUT /messages/{id}/feedback`）。
-2. **卡片热/冷与并发**：
-   - 热路径答提问卡 / 计划卡 / 写审批卡（核对并发槽释放、同批后续工具标 `not_executed`、“本会话记住”写入 `approved_tools_json`）；
-   - 卡片等待期间重启 `dataagent-runtime`，重启后正常答卡完成续跑（冷路径）；
-   - 卡片等待期间调用 `POST /tasks/{id}/cancel` 秒级收敛不卡死；
-   - 两端并发提交同一 `request_id`，确认仅一次生效、另一端返回生效决定。
-3. **写工具崩溃防重**：模拟 `da.tool_dispatch_started` 落库后进程退出，重启后确认不重放且向模型/用户报告结果未知。
-4. **多入口与经验总结**：Remote MCP `ask` / `get_run` / `thread_busy` / `request_key` 幂等；经验总结以 `interactive=False` 跑通并收集候选。
-5. **简化量化验收**：观测日志确认普通卡片回答触发的**新进程数 = 0**、**全量历史重写次数 = 0**、**跨服务恢复往返数 = 0**。
+1. **基础全链**：`POST /auth/login` → `POST /topics` → `POST /tasks/deliver-message` → SSE 流与中途 `after_id` 续传 + 10s `: ping` + 终态后重连立即关闭 → `GET /tasks/{id}` → `GET /topics/{id}/messages`（核对附件）→ `PUT /topics/{id}/messages/{id}/feedback`。
+2. **卡片热/冷与边界**：热答卡（释放并发槽、同批后续标 `not_executed`、记住权限）；等卡期间重启 Node 后冷答卡续跑（含重试）；等卡期间取消秒级收敛；多端并发答卡唯一仲裁；`da.tool_dispatch_started` 后崩溃不重放并报结果未知。
+3. **多入口与经验总结**：Remote MCP `ask`/`get_run`/`thread_busy`/`request_key` 幂等；经验总结 `interactive=False` 跑通并收集候选；迁移后的 4 类历史样本 API 等价核验。
+4. **简化量化指标**：普通卡片回答触发的**新进程数 = 0**、**全量历史重写次数 = 0**、**跨服务恢复往返数 = 0**。
 
 ---
 
-## 5. 生产切换（Cutover）与回退清单
+## 5. 生产切换（Cutover）与回退清单（严格按序）
 
-- [ ] **1. 停准入**：进入维护窗口，关闭外部写入口/任务准入，等待在飞短任务自然结束。
-- [ ] **2. 终止挂起卡片**：运行迁移工具终止全部 `waiting_input` / `waiting_permission` 存量卡片（置 `suspended`，**严禁**触发旧版超时自动批准）。
-- [ ] **3. 全量备份**：执行 `scripts/backup-db.sh` 备份 MySQL 并验证备份文件完整可读。
-- [ ] **4. Schema 与历史迁移**：执行 `alembic upgrade head` 及 `scripts/migrate-session-log.py`（迁入 `da_agent_session_entry` 与 `da_agent_topic` 投影列）。
-- [ ] **5. 切换前核对**：校验迁移条目总数、每个活跃会话 `committed_leaf_id` 沿父链可达、抽样旧 `task_id` 与历史消息视图一致。
-- [ ] **6. 停旧启新**：停止旧版 `dataagent-backend` 与 `redis`（确认无旧写者进程），拉起单实例新版 `dataagent-runtime` 与 `dataagent-backend`；验证 `/internal/v1/health` 与协议版本通过。
-- [ ] **7. 恢复流量与冒烟**：放开外部流量，用真实请求验收发消息、SSE 续传、提问/审批卡、旧历史查看。
-- [ ] **8. 回退预案（如切换失败）**：立即停新 `backend` + `runtime` → 执行 `scripts/restore-db.sh` 还原第 3 步备份 → 恢复旧版 `docker-compose.yml`（含 Redis）与旧镜像（已知代价：切换窗口后的新对话丢失）。
+- [ ] **1. 停全部提交入口**：关闭对外写流量、Remote MCP 写入与每日总结触发。
+- [ ] **2. 停旧后端协调与恢复循环**：停止旧 `dataagent-backend`（确认零旧协调器/恢复/自动批准循环运行）。
+- [ ] **3. 排空或终止未终态任务**：运行工具将全部未终态任务与挂起卡片置为 `suspended` 终止（**严禁**走原超时自动批准）。
+- [ ] **4. 备份 MySQL**：执行 `scripts/backup-db.sh` 并校验备份可读（此备份包含第 3 步卡片终止结果，作为回退基线）。
+- [ ] **5. 建新表与新列**：执行 PR-7 建表 Alembic 修订（**不执行** PR-9 删表修订）。
+- [ ] **6. 一次性复制与校验**：运行 `scripts/migrate-session-log.py` 迁入日志与反馈表；校验总数、叶子可达性与 4 类样本 API（图表、答卡、失败/重试、无快照）。
+- [ ] **7. 删源表与死列**：校验通过后执行 PR-9 删表 Alembic 修订（`alembic upgrade head`）。
+- [ ] **8. 启新放量**：确认旧后端与 `redis` 已停，启动单实例新版 `dataagent-runtime` + `dataagent-backend`，核对 `/internal/v1/health` 与协议版本后恢复流量并做冒烟。
+- [ ] **9. 回退预案**：停新服务 → `scripts/restore-db.sh` 恢复第 4 步备份 → 启动旧镜像与 Redis（切换后新对话丢失）。
