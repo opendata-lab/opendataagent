@@ -49,18 +49,18 @@
 - **验证**：后端 `pytest`、前端构建与测试、`grep` 零残留、本地实库 `alembic upgrade head`。**回退**：代码 `git revert` + 恢复备份（删表 DDL 不可逆）。
 
 ### PR-7：新建日志/反馈表 Schema 与一次性迁移核对工具（不删源表）
-- **文件**：新 Alembic 迁移（建 `da_agent_session_entry` 含全局 `message_id` 列及索引/唯一键、建 `da_agent_message_feedback`、`da_agent_topic` 加 `session_status`/`last_seq`/`committed_leaf_id`/`wait_deadline_at` 及索引；**不删任何源表**）、`scripts/migrate-session-log.py`、迁移集成测试。
+- **文件**：新 Alembic 迁移（建 `da_agent_session_entry` 含全局 `message_id` 列及索引/唯一键、建 `da_agent_message_feedback`、`da_agent_topic` 加 `session_status`/`last_seq`/`committed_leaf_id`/`wait_deadline_at` 及索引，**同时放宽 `da_agent_task` 待删无默认值 `NOT NULL` 列如 `prompt`/`provider_id`/`model_name` 为可空/带默认值**，供删表前冒烟按精简列写入；**不删任何源表**）、`scripts/migrate-session-log.py`、迁移集成测试。
 - **任务**：实现三步命令——① 终止全部非终态任务与挂起卡片（置 `suspended`，绝不走超时）；② 逐任务从 `da_agent_task` 回填受理元数据至 `da.task_accepted`，迁 `da_agent_session_checkpoint`、`da_agent_sdk_record`（保原 `task_id`/顺序/`legacy_cursor`）与 `da_agent_message`（保原 `message_id` 与可见性）至 `da_agent_session_entry`，迁非空反馈至 `da_agent_message_feedback`；③ 核对条目数、叶子可达性与 4 类样本（图表、答卡、失败/重试轮、无快照主题，含非零旧 `after_id`）。
-- **验证**：独立测试库跑完建表 → 造 4 类样本 → 终止卡 → 备份 → 迁移校验 → 恢复备份演练。**回退**：切流前可 `alembic downgrade`；切流后靠备份。
+- **验证**：独立测试库跑完建表 → 造 4 类样本 → 终止卡 → 备份 → 迁移校验 → 验证精简列写入 `da_agent_task` → 恢复备份演练。**回退**：切流前可 `alembic downgrade`；切流后靠备份。
 
 ### PR-8：Node 常驻运行时核心（保留旧入口，独立可测）
 - **文件**：新增 `dataagent-runtime-pi/src/{server.ts,store/mysql-session-store.ts,actor/session-actor.ts,actor/actor-manager.ts,actor/sse-stream.ts,actor/event-projector.ts}`、`dataagent-runtime-pi/Dockerfile`；更新 `src/kernel/{cell.ts,sdk-session.ts,event-normalizer.ts}`、`src/sandbox/docker-sandbox-manager.ts`（温沙箱指纹与 `docker exec --env`）、`package.json` + `package-lock.json`（`mysql2`）；新增单测与集成测试。**保留 `src/main.ts`、`src/mcp/probe-cli.ts` 及旧 build 入口，不破坏现网与 CI。**
 - **任务**：
   1. **首要任务（Pi 1.4.0 冷续跑定型）**：基于真实 Pi 1.4.0 选定并单测冷续跑入口（确保重试/压缩/收尾完整触发），保持 `session.agent.toolExecution = "sequential"`；
   2. `MySqlSessionStore`：`expected_seq` 乐观锁、同事务更新 `da_agent_topic` 运行列与精简 `da_agent_task`（含首次执行原子推进 `accepted→running` + `started_at`）、受理全局 `message_id`、唯一键仲裁；
-  3. `SessionActor`：在 `SessionManager` 追加边界捕获全部条目并按关键屏障 `drain()`；决定/取消/派发同串行边界仲裁；`da.tool_dispatch_started` 提交后再调用；冷热统一工具代码与同批后续 `not_executed`；统一经 `GET /internal/v1/tasks/{id}/run-spec` 拉取 `RunSpec`（5xx/超时在预算内退避重试，403/404 或预算耗尽写终态）；启动按“工具批次结果是否已提交”判断决定已消费，1 天（从最后用户输入起算）/ 1800s 总超时；
-  4. `/internal/v1/*`（协议版本 426 校验、固定返回 `409` 忙碌、首包不传 `RunSpec`）与统一 SSE/分页游标（迁移事件用原游标，新事件 `cursor_base + seq * 1000 + sub_index`，按 `seq <= snapshot_seq` 取行后过滤 `cursor > after_id`、块替换快照、终态闭合）。
-- **验证**：`nvm use && npm test`（覆盖 Pi 1.4.0 追加边界、冷续跑重试/压缩/收尾、热冷答卡一致、`dispatch_started` 崩溃不重放、已消费决定不重复应用、`expected_seq` 冲突停写停派发、`RunSpec` 桩测 5xx 重试/403 终态/超时耗尽、非零旧 `after_id` 与终态重连关闭、426 错配、200+ 条目冷启动基准）+ 现有后端 CI 全绿。**回退**：未切流，直接 `git revert`。
+  3. `SessionActor`：在 `SessionManager` 追加边界捕获全部条目并按关键屏障 `drain()`；决定/取消/派发同串行边界仲裁；`da.tool_dispatch_started` 提交后再调用；冷恢复**按 `tool_call_id` 逐调用**复用已提交结果、仅补缺项（有 `dispatch_started` 无结果补“执行被中断，结果未知”且不再派发；批次全部 `tool_call_id` 有已提交结果即视为决定已消费）；统一经 `GET /internal/v1/tasks/{id}/run-spec` 拉取 `RunSpec`（5xx/超时在预算内退避重试，403/404 或预算耗尽写终态）；1 天（从最后用户输入起算）/ 1800s 总超时；
+  4. `/internal/v1/*`（协议版本 426 校验、固定返回 `409` 忙碌、首包不传 `RunSpec`）与统一 SSE/分页游标（迁移事件用原游标，新事件 `cursor_base + seq * 1000 + sub_index`，按 `seq <= snapshot_seq` 取行后过滤 `cursor > after_id`、块替换快照；任务行已终态且越过最终回放上界即关闭，覆盖无 `da.run_terminal` 的零事件/仅卡片迁移任务）。
+- **验证**：`nvm use && npm test`（覆盖 Pi 1.4.0 追加边界、冷续跑重试/压缩/收尾、热冷答卡一致、`dispatch_started` 崩溃不重放、**批次部分结果落库重启后逐调用复用不重派写工具**、已消费决定不重复应用、`expected_seq` 冲突停写停派发、`RunSpec` 桩测 5xx 重试/403 终态/超时耗尽、非零旧 `after_id` 与无 `da.run_terminal` 迁移终态任务关闭、426 错配、200+ 条目冷启动基准）+ 现有后端 CI 全绿。**回退**：未切流，直接 `git revert`。
 
 ### PR-9：Python 控制面切流、删旧入口、日志读者改造、部署/CI 与 `AGENTS.md` 收口
 - **文件**：
@@ -91,7 +91,7 @@
 - [ ] **2. 停旧协调器**：停止旧 `dataagent-backend`（确认零旧协调器/恢复/自动批准循环运行）。
 - [ ] **3. 终止非终态任务与卡片**：将全部未终态任务与挂起卡片置为 `suspended` 终止（**严禁**走原超时自动批准）。
 - [ ] **4. 备份 MySQL**：执行 `scripts/backup-db.sh` 并校验可读（此备份拍摄于终止卡片之后，作为回退基线）。
-- [ ] **5. 显式建新表与新列**：执行 PR-7 建表 Alembic 修订（不删源表）。
+- [ ] **5. 显式建新表并放宽待删列约束**：执行 PR-7 建表 Alembic 修订（同步放宽 `da_agent_task` 待删无默认值 `NOT NULL` 列为可空/带默认值；不删源表）。
 - [ ] **6. 一次性复制与校验**：运行 `scripts/migrate-session-log.py` 回填旧任务元数据并迁入日志与反馈表；校验条目数与叶子可达性。
 - [ ] **7. 闭写启新**：保持外部写流量关闭，确认旧后端与 `redis` 已停，启动单实例新版 `dataagent-runtime` + `dataagent-backend`（核对健康检查与协议版本）。
 - [ ] **8. 删表前冒烟**：用新版实测 4 类迁移样本（含非零旧 `after_id`、旧任务详情与系统提示查询）+ 跑通 1 轮真实新请求。

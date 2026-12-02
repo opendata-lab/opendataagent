@@ -98,7 +98,7 @@
    - **崩溃防重**：有 `da.tool_dispatch_started` 无结果 = 写入“执行被中断，结果未知，请先核对外部状态再决定是否重做”，绝不重放；删掉 `claim_confirmed_operation`。
 3. **热/冷路径统一与 Pi 1.4.0 入口核实**：
    - 保持 `session.agent.toolExecution = "sequential"`（`sdk-session.ts:55`），防止卡片后面的同批工具提前派发；热路径与冷路径对同批排在卡片之后的调用一律补“未执行”（`cell.ts:341-343,397` 文案）。
-   - 冷路径先向 Python 拉取新鲜 `RunSpec` 并复验授权，从日志加载并用与热路径同一段工具代码补齐批次并推进 `committed_leaf_id`。
+   - 冷路径先向 Python 拉取新鲜 `RunSpec` 并复验授权，从日志加载并**按 `tool_call_id` 逐调用恢复**：复用已有已提交 `toolResult`，仅补缺项；已有 `da.tool_dispatch_started` 但无结果的调用补“执行被中断，结果未知”且绝不再次派发；未派发的获批调用用与热路径同一段工具代码执行，同批后续缺失调用补“未执行”，推进 `committed_leaf_id`。
    - **Pi 1.4.0 源码核实**：`AgentSession` 公开方法仅有 `prompt()` / `sendCustomMessage()` / `sendUserMessage()`，**无公开 `continue()`**（`agent-session.d.ts:553,574,585`）；自动重试、自动压缩与收尾在私有 `_startRun()` / `_handlePostAgentRun()` 循环中（`agent-session.js:1423-1473,1531-1565`），而直接调 `session.agent.continue()`（`agent.js:254-276`）虽可从尾条 `toolResult` 继续，却会绕开 `_handlePostAgentRun()`。`sendCustomMessage(..., { triggerTurn: true })`（`agent-session.js:1844-1871`）是进入 `_startRun()` 的公开入口。**PR-8 第 1 步**须在真实 Pi 1.4.0 单测中比对并定型冷续跑入口（`sendCustomMessage` 续跑 vs 复用 `_handlePostAgentRun` 等价封装），确保冷续跑同样具备重试、压缩与收尾能力。
 
 ### 4.4 启动收敛（无日志扫描）与 `RunSpec` 拉取
@@ -106,7 +106,7 @@
 1. 在确认旧 Node 实例已退出后，清理残留的 `oda.managed=true` 孤儿沙箱容器。
 2. 仅按 `da_agent_topic(session_status, wait_deadline_at)` 索引查三类会话（不扫日志表）：
    - `accepted`：向 Python 拉取 `RunSpec`，首次执行前同事务原子推进 `accepted → running` 并写 `da_agent_task.started_at`（对齐 `topic_task_store.py:1696-1721`）；
-   - `running`：按当前 `task_id` 折叠日志——**决定“已消费”的定义为该决定对应 `tool_call_id` 及同批其余调用的 `toolResult` 均已提交落库**。① 若存在已提交但**未消费**的 `da.card_decided`（含提问/计划/写审批）：若写工具已有 `da.tool_dispatch_started` 无结果则先记“执行被中断，结果未知”，否则拉取 `RunSpec` 走冷恢复补齐批次并续跑；② 若决定**已消费**或无未消费决定：若存在未闭合 `da.tool_dispatch_started` 先记“执行被中断，结果未知”，统一收敛为 `suspended`（`run_interrupted`），绝不重复应用已消费决定；
+   - `running`：按当前 `task_id` 与 **`tool_call_id` 逐调用**折叠日志——**决定“已消费”的定义为该批次每个 `tool_call_id` 均已有已提交结果**。① 若存在已提交但**未消费**的 `da.card_decided`（含提问/计划/写审批）：复用该批已提交结果、仅补缺项（已有 `da.tool_dispatch_started` 无结果的调用补“执行被中断，结果未知”且不再派发），其余缺项走冷恢复补齐并续跑；② 若决定**已消费**或无未消费决定：对任一已有 `da.tool_dispatch_started` 无结果的 `tool_call_id` 补“执行被中断，结果未知”，统一收敛为 `suspended`（`run_interrupted`），绝不重复应用已消费决定；
    - `waiting_input` / `waiting_permission` 且 `wait_deadline_at IS NOT NULL`：已过期则拉取 `RunSpec` 按 `interaction_policy` 结算并冷续跑，未过期则重建内存定时器；无截止的保持等待。
 3. **`RunSpec` 拉取失败收敛**：连接失败、超时或 `5xx`（如 Python 尚未启动就绪）保持待执行状态并在当前运行总预算内按指数退避重试；返回 `403`/`404` 或预算耗尽则写入明确 `da.run_terminal` 终态。
 
@@ -134,7 +134,7 @@
 
 **3. `da_agent_task`（瘦身为精简运行记录）**
 - **保留列**：`task_id` (PK)、`topic_id` (FK)、`task_status`、`request_key`（跨 Topic 唯一索引，支撑 Remote MCP 幂等，`20261119_000038_remote_mcp.py:22-23`）、`cancel_requested_at`、`started_at`、`finished_at`、`error_json`、`created_at`、`updated_at`。仅由 Node 在受理、起跑（`accepted→running` + `started_at`）、发卡、答卡、终态同事务更新。
-- **删除列（已逐列核实当前表结构）**：PR-6 删 `source_queue_id`、`source_schedule_id`、`source_schedule_log_id` 及对应 3 个索引；PR-9 删 `heartbeat_at`、`prompt`、`provider_id`、`model_name`、`agent_id`、`agent_snapshot_json`、`timeout_seconds`、`sql_read_timeout_seconds`、`sql_write_timeout_seconds`、`interactive`、`system_prompt_sha256`（`debug_enabled`/`last_event_seq`/`from_task_id`/`database_hint` 已由 `000046`/`000048` 删除）。删列前已逐任务回填至 `da.task_accepted`；公开 `TaskStatusResponse`（`models/schemas.py:660-675`、`topic_task_store.py:1519-1527`）与管理端系统提示查询（`topic_task_store.py:1669-1674`）统一从 `da.task_accepted` 读取，`heartbeat_at` 返回 `null`。
+- **删除列（已逐列核实当前表结构）**：PR-6 删 `source_queue_id`、`source_schedule_id`、`source_schedule_log_id` 及对应 3 个索引；PR-7 建表修订先将待删无默认值 `NOT NULL` 列（`prompt`/`provider_id`/`model_name`，`20260323_000004_magic_task_model.py:46-61`，及其余待删列）放宽为可空/带默认值，保证删表前冒烟可按精简列插入；PR-9 删表修订在同一维护窗口内删 `heartbeat_at`、`prompt`、`provider_id`、`model_name`、`agent_id`、`agent_snapshot_json`、`timeout_seconds`、`sql_read_timeout_seconds`、`sql_write_timeout_seconds`、`interactive`、`system_prompt_sha256`（`debug_enabled`/`last_event_seq`/`from_task_id`/`database_hint` 已由 `000046`/`000048` 删除）。删列前已逐任务回填至 `da.task_accepted`；公开 `TaskStatusResponse`（`models/schemas.py:660-675`、`topic_task_store.py:1519-1527`）与管理端系统提示查询（`topic_task_store.py:1669-1674`）统一从 `da.task_accepted` 读取，`heartbeat_at` 返回 `null`。
 
 **4. `da_agent_message` 退役 & `da_agent_message_feedback` 新建（Python 独占）**
 - 退役 `da_agent_message`：Pi 默认 `generateId` 仅生成 8 位十六进制且只在单会话内去重（已核实 Pi 1.4.0 `session-manager.js:20-28`），**不作为全局消息 ID**。公开 `message_id` 在受理时分配全局唯一 ID（`user_message_id` 与 `assistant_message_id`，沿用现有规则）写入日志条目 `message_id` 列，存量迁移原样保留旧 `message_id`。消息列表按 `(topic_id, seq)` **先筛选可见用户/助手消息（剔除历史 `show_in_ui=0` 行、内部自定义条目与重试废弃回合）再计数分页**，保留原排序、归属校验与清空反馈语义（`topic_task_store.py:1024-1046,1385-1411`）。
@@ -144,7 +144,7 @@
 
 - **统一游标规则（SSE 与分页同源）**：迁移出的 `da.legacy_sdk_record` 保留原始公开游标 `legacy_cursor`；新事件采用 `cursor = cursor_base + entry_seq * 1000 + sub_index`，其中 `cursor_base` 取该任务最大迁移游标（新任务为 `0`；且迁移前所有旧任务均已终止不再追加），从而保证新旧游标严格递增、永不重叠碰撞，无需额外事件计数表。
 - **正确回放边界**：订阅实时通道、捕获已提交上界 `snapshot_seq = topic.last_seq` 与未完成块快照 `open_blocks` 在同一同步事件循环边界内完成。回放时**先按 `seq <= snapshot_seq` 查询日志行**，投影游标后**再按 `cursor > after_id` 过滤**，随后输出无游标的按块替换快照（复用现有 `content.delta` 带 `text` 字段格式，`pi_event_writer.py:185-207`、`reducer.js:124-132`），再接实时队列。
-- **终态闭合与重连**：游标追过日志中 `da.run_terminal` 对应事件后关闭 SSE；客户端以已达到或超过终态游标（含非零旧 `after_id`）重连时正常立即关闭。每 10s 无输出发 `: ping\n\n`。
+- **终态闭合与重连**：统一关闭条件为**任务行 `da_agent_task.task_status` 已处于终态（`finished`/`error`/`suspended`）且读方已越过该任务的最终回放上界**（对齐现有 `routes.py:447-480`），同时覆盖新任务与迁移旧任务（包括零事件任务及切换终止后仅含卡片事件、无 `da.run_terminal` 的任务）；客户端以已达或超过最终游标的 `after_id` 重连时立即正常关闭。每 10s 无输出发 `: ping\n\n`。
 
 ### 5.3 Node ↔ Python 内网 HTTP 契约（带协议版本）
 
@@ -193,7 +193,7 @@
 2. **停旧协调器**：停止旧 `dataagent-backend`（确保零旧协调器、零恢复/超时自动批准循环存活）。
 3. **终止非终态任务与卡片**：将所有非终态任务（含 `waiting`/`running`/`waiting_input`/`waiting_permission`）**一律置为 `suspended` 终止，绝不触发旧版超时自动批准**（`interaction_policy.py:79-84`、`task_coordinator.py:497-507`）。
 4. **全量备份 MySQL**：执行 `scripts/backup-db.sh`（**备份在终止挂起卡片之后拍摄**，作为回退基线）。
-5. **显式建新表与新列**：运行 PR-7 建表 Alembic 修订（新建 `da_agent_session_entry`、`da_agent_message_feedback` 与 `da_agent_topic` 新列；**绝不删除源表**；容器启动脚本不再自动跑 `alembic upgrade head`，见 `docker-entrypoint.sh:21-27` 改造）。
+5. **显式建新表、放宽待删列约束**：运行 PR-7 建表 Alembic 修订（建 `da_agent_session_entry`、`da_agent_message_feedback`、`da_agent_topic` 新列，并放宽 `da_agent_task` 待删 `NOT NULL` 列如 `prompt`/`provider_id`/`model_name` 为可空/带默认值，使删表前冒烟可按精简列写入；**不删源表**；`docker-entrypoint.sh:21-27` 已移除启动自动 `alembic upgrade head`）。
 6. **一次性复制与数据校验**：运行迁移脚本——① 逐任务从 `da_agent_task` 回填元数据（`prompt`/模型/助手/`system_prompt_sha256`/预算等）到 `da.task_accepted`；② 搬迁 `da_agent_session_checkpoint`、`da_agent_sdk_record`（保原 `task_id`/顺序/`legacy_cursor`）与 `da_agent_message`（保原 `message_id` 与可见标记）至 `da_agent_session_entry`；③ 迁非空反馈至 `da_agent_message_feedback`；核对条目总数与所有非空 `committed_leaf_id` 可达性。
 7. **闭写启新并冒烟**：保持外部写流量关闭，确认旧后端与 `redis` 已停，启动单实例新版 `dataagent-runtime` + `dataagent-backend`（核对健康检查与协议版本）；**用新版 API 实测 4 类迁移样本**（图表、已答卡片、失败/重试轮、无快照主题，含**非零旧 `after_id` 续传**、旧任务详情与管理端系统提示查询）**+ 1 轮真实新请求**（不留旧表读回退）。
 8. **显式删源表与死列**：冒烟通过后，由运维/切换命令**显式执行** PR-9 删表修订，drop `da_agent_session_checkpoint`、`da_agent_sdk_record`、`da_agent_message` 及 `da_agent_task` 冗余列。
