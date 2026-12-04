@@ -38,7 +38,7 @@ vi.mock('@/api/nl2sql', () => ({
 vi.mock('@/stores/auth', () => ({ useAuthStore: () => authState }))
 vi.mock('element-plus', async (original) => ({
   ...(await original()),
-  ElMessage: { success: vi.fn(), error: vi.fn() },
+  ElMessage: { success: vi.fn(), error: vi.fn(), warning: vi.fn() },
   ElMessageBox: { confirm: vi.fn().mockRejectedValue('cancel') },
 }))
 import AgentDetailView from '../AgentDetailView.vue'
@@ -49,7 +49,7 @@ const profile = {
   name: '营销分析',
   description: '营销场景',
   system_prompt: '只做营销分析',
-  allowed_tools: ['Read'],
+  sandbox_tools: [],
   mcp_server_ids: ['web'],
   skill_folders: ['marketing-insights'],
   max_turns: 12,
@@ -279,6 +279,29 @@ describe('agent draft workbench', () => {
     await expect(wrapper.vm.beforePreviewSend({ attachments: [{ relPath: 'uploads/old.csv' }] })).rejects.toThrow('重新添加附件')
     expect(wrapper.vm.previewTopicId).toBe('')
     expect(dataagentApi.submitAgentPreview).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('selects sandbox tools with all checked meaning no restriction', async () => {
+    const wrapper = mount()
+    await flushPromises()
+    const box = (name) => wrapper.get(`input[data-tool="${name}"]`)
+    expect(wrapper.findAll('.sandbox-tool input').every((input) => input.element.checked)).toBe(true)
+
+    for (const name of ['bash', 'write', 'edit', 'find']) await box(name).setValue(false)
+    expect(wrapper.vm.form.sandbox_tools).toEqual(['read', 'ls', 'grep'])
+    for (const name of ['read', 'ls']) await box(name).setValue(false)
+    await box('grep').setValue(false)
+    expect(wrapper.vm.form.sandbox_tools).toEqual(['grep'])
+    expect(box('grep').element.checked).toBe(true)
+
+    dataagentApi.updateAgent.mockResolvedValueOnce({ ...profile, revision: 4, sandbox_tools: ['grep'] })
+    await wrapper.findAll('.head-actions button').find((button) => button.text() === '保存草稿').trigger('click')
+    await flushPromises()
+    expect(dataagentApi.updateAgent).toHaveBeenCalledWith('agent_1', expect.objectContaining({ sandbox_tools: ['grep'] }))
+
+    for (const name of ['bash', 'read', 'write', 'edit', 'ls', 'find']) await box(name).setValue(true)
+    expect(wrapper.vm.form.sandbox_tools).toEqual([])
     wrapper.unmount()
   })
 

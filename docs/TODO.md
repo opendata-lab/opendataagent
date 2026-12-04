@@ -116,11 +116,6 @@
 - **现状**（2026-11-26 核实 `97225d6`）：智能体、Skill、MCP 服务的创建、编辑、发布全部仅限管理员（`api/admin_routes.py` 的 `require_admin`）。资源都没有所有者。Skill 是全局 folder 命名空间，导入同名 Skill 会直接覆盖。MCP 的 stdio 在后端主机上执行命令。智能体的 `env_vars` 可以覆盖运行时保留变量。
 - **要做**：三类资源加上所有者和可见性（仅自己 / 指定用户或角色 / 所有人）；支持把看得到的智能体复制为自己的智能体；Skill 按 `(所有者, 名称)` 区分以避免重名覆盖；普通用户只能添加 http/sse MCP。属大型变更，约 9–11 个工作日、5 个 PR。前置条件是下方“Skill 包卫生”。用户 2026-11-26 确认：公开不需审核，普通用户不能添加 stdio MCP，智能体可见即可复制。后续项：智能体固定所引用 Skill 的版本（第一期始终使用最新版）。来源：用户 2026-11-26 提出。[设计](design/2026-11-26-user-owned-agents-design.md) · [计划](plans/2026-11-26-user-owned-agents-plan.md)
 
-### 管理端配置沙箱工具（`sandbox_tools` 的界面）
-
-- **现状**（2026-12-03）：智能体的 `sandbox_tools` 只能通过管理接口 `POST/PUT /api/v1/dataagent/agents` 设置，管理端表单不展示也不能修改（提交时省略即保留）。
-- **要做**：在智能体配置页提供七个沙箱工具的勾选（全不选即全部），并提示挂载 Skill 时始终保留 `read`、运行 Skill 脚本需要 `bash`。来源：PR #103 简化评审，2026-12-03。[设计](design/2026-12-03-runtime-allowed-tools-design.md)
-
 ### 智能体可查看并选择 MCP 工具（新功能）
 
 - **现状**（2026-11-04 核实）：智能体只能整体绑定 MCP 服务（`mcp_server_ids`），运行时注册该服务返回的全部工具，配置页看不到具体有哪些工具。旧的 `da_agent_profile.allowed_tools_json` 已删除，沙箱工具改由 `sandbox_tools` 按智能体选择（2026-12-03，[设计](design/2026-12-03-runtime-allowed-tools-design.md)），MCP 工具仍无法选择。Pi 自带的 MCP 探测入口（`dist/src/mcp/probe-cli.js`，后端 `resolve_mcp_probe_command`）可以列出服务的工具。
@@ -230,6 +225,7 @@
 
 ## 已完成
 
+- **管理端配置沙箱工具**（2026-12-03）：智能体配置页新增「沙箱工具」勾选分组，取代只能走接口设置 `sandbox_tools`。[设计](design/2026-12-03-runtime-allowed-tools-design.md)
 - **知识与记忆验证补全**（2026-11-27，[#95](https://github.com/opendata-lab/opendataagent/pull/95)）：只保留知识 PR 已合并，Codex 同日完成本地真实模型端到端验证（`~/.agents/handoffs/2026-11-27-codex-knowledge-verify/result.md`）：存量 memory 行迁移、无“记忆”菜单与 `/memories` 路由、目录命中与 `read`/`grep` 书本图标展示、每日总结产出待审核知识并按持久化来源助手归属。[设计](design/2026-11-19-experience-library-design.md) · [计划](plans/2026-11-19-experience-library-plan.md)
 
 - **调用方仍在传已废弃的 `execution_mode`**（2026-11-27，[ontofoundry#122](https://github.com/opendata-lab/ontofoundry/pull/122)、[opendataworks#526](https://github.com/opendata-lab/opendataworks/pull/526)）：OntoFoundry 与 OpenDataWorks 均已移除向 DataAgent 发送的 `execution_mode` 字段。
