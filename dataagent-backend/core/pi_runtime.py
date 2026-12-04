@@ -84,6 +84,7 @@ class PiRunContext:
     interactive: bool = True
     resume_operation: dict[str, Any] | None = None
     approved_tools: list[str] = field(default_factory=list)
+    allowed_tools: list[str] = field(default_factory=list)
 
     def to_init_payload(self) -> dict[str, Any]:
         """Serialize for the ``cell.init`` frame.
@@ -123,6 +124,7 @@ class PiRunContext:
             "allow_questions": self.allow_questions,
             "interactive": self.interactive,
             "resume_operation": self.resume_operation,
+            **({"allowed_tools": self.allowed_tools} if self.allowed_tools else {}),
             "skills": self.skills,
             "mcp_servers": self.mcp_servers,
             "runtime_env": self.runtime_env,

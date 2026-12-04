@@ -19,6 +19,7 @@ DEFAULT_AGENT_NAME = "默认助手"
 # values (the removed ``inherit`` or anything unknown) normalize to ``default``.
 PERMISSION_MODES: tuple[str, ...] = ("default", "acceptEdits", "plan", "bypassPermissions")
 DEFAULT_PERMISSION_MODE = "default"
+SANDBOX_TOOL_NAMES = {"bash", "read", "write", "edit", "ls", "find", "grep", "glob", "skill"}
 
 
 RESERVED_ENV_KEYS = {"PATH", "HOME", "VIRTUAL_ENV", "TZ"}
@@ -173,6 +174,12 @@ def normalize_agent_profile_payload(
     name = _validate_name(data.get("name", base.get("name") if has_existing else ""))
     description = str(data.get("description", base.get("description") or "") or "").strip()
     system_prompt = str(data.get("system_prompt", base.get("system_prompt") or "") or "").strip()
+    # Pre-Pi drafts may carry allowed_tools. Only the new key is read from stored config.
+    allowed_tools = _validate_members(
+        [name.lower() for name in _dedupe_strings(data.get("allowed_tools", base.get("sandbox_allowed_tools")))],
+        SANDBOX_TOOL_NAMES,
+        label="sandbox tool",
+    )
     mcp_server_ids = _validate_members(
         data.get("mcp_server_ids", base.get("mcp_server_ids") or []),
         available_mcp_server_ids,
@@ -198,6 +205,7 @@ def normalize_agent_profile_payload(
         "name": name,
         "description": description,
         "system_prompt": system_prompt,
+        **({"sandbox_allowed_tools": allowed_tools} if allowed_tools else {}),
         "mcp_server_ids": mcp_server_ids,
         "skill_folders": skill_folders,
         "max_turns": max_turns,
@@ -222,6 +230,9 @@ def build_agent_snapshot(profile: dict[str, Any]) -> dict[str, Any]:
         "is_default": bool(profile.get("is_default")),
         "is_builtin": bool(profile.get("is_builtin")),
     }
+    allowed_tools = _dedupe_strings(profile.get("sandbox_allowed_tools"))
+    if allowed_tools:
+        snapshot["sandbox_allowed_tools"] = allowed_tools
     preset_questions = _validate_preset_questions(profile.get("preset_questions") or [])
     if preset_questions:
         snapshot["preset_questions"] = preset_questions
@@ -320,6 +331,9 @@ class AgentProfileStore:
             "created_at": to_rfc3339(row.get("created_at")),
             "updated_at": to_rfc3339(row.get("updated_at")),
         }
+        allowed_tools = _dedupe_strings(_safe_json_load(row.get("sandbox_allowed_tools_json"), []))
+        if allowed_tools:
+            item["sandbox_allowed_tools"] = allowed_tools
         return item
 
     def list_profiles(self) -> list[dict[str, Any]]:
@@ -329,13 +343,15 @@ class AgentProfileStore:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT agent_id, name, description, system_prompt,
-                           allowed_tools_json, mcp_server_ids_json, skill_folders_json,
+                    SELECT p.agent_id, name, description, system_prompt,
+                           JSON_EXTRACT(d.published_json, '$.sandbox_allowed_tools') AS sandbox_allowed_tools_json,
+                           mcp_server_ids_json, skill_folders_json,
                            max_turns, plan_timeout_action, env_vars_json, visibility_json,
                            preset_questions_json, remote_mcp_enabled,
-                           is_default, is_builtin, created_at, updated_at
-                    FROM da_agent_profile
-                    ORDER BY is_builtin DESC, is_default DESC, updated_at DESC, created_at DESC
+                           is_default, is_builtin, p.created_at, p.updated_at
+                    FROM da_agent_profile p
+                    LEFT JOIN da_agent_draft d ON d.agent_id = p.agent_id
+                    ORDER BY is_builtin DESC, is_default DESC, p.updated_at DESC, p.created_at DESC
                     """
                 )
                 rows = cur.fetchall() or []
@@ -350,13 +366,15 @@ class AgentProfileStore:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT agent_id, name, description, system_prompt,
-                           allowed_tools_json, mcp_server_ids_json, skill_folders_json,
+                    SELECT p.agent_id, name, description, system_prompt,
+                           JSON_EXTRACT(d.published_json, '$.sandbox_allowed_tools') AS sandbox_allowed_tools_json,
+                           mcp_server_ids_json, skill_folders_json,
                            max_turns, plan_timeout_action, env_vars_json, visibility_json,
                            preset_questions_json, remote_mcp_enabled,
-                           is_default, is_builtin, created_at, updated_at
-                    FROM da_agent_profile
-                    WHERE agent_id = %s
+                           is_default, is_builtin, p.created_at, p.updated_at
+                    FROM da_agent_profile p
+                    LEFT JOIN da_agent_draft d ON d.agent_id = p.agent_id
+                    WHERE p.agent_id = %s
                     LIMIT 1
                     """,
                     (agent_id,),

@@ -154,13 +154,27 @@ def test_normalize_agent_profile_payload_accepts_scoped_runtime_config():
 
     assert payload["name"] == "质量巡检助手"
     assert "permission_mode" not in payload
-    assert "allowed_tools" not in payload
+    assert payload["sandbox_allowed_tools"] == ["read", "skill", "grep"]
     assert payload["mcp_server_ids"] == ["web"]
     assert payload["skill_folders"] == ["example-business-knowledge"]
     assert payload["max_turns"] == 12
     assert payload["env_vars"] == {"AGENT_SCENE": "quality"}
 
 
+
+
+def test_sandbox_tool_configuration_is_explicit_and_can_be_cleared():
+    existing = {"name": "Configured", "sandbox_allowed_tools": ["read"], "allowed_tools": ["Bash"]}
+    options = dict(existing=existing, available_skill_folders=set(), available_mcp_server_ids=set())
+    normalize = agent_profile_service.normalize_agent_profile_payload
+    assert normalize({"description": "edited"}, **options)["sandbox_allowed_tools"] == ["read"]
+    assert "sandbox_allowed_tools" not in normalize({"allowed_tools": []}, **options)
+    with pytest.raises(ValueError, match="unknown sandbox tool"):
+        normalize({"allowed_tools": ["AskUserQuestion"]}, **options)
+
+    normalize_snapshot = agent_profile_service.normalize_agent_snapshot
+    assert normalize_snapshot(existing)["sandbox_allowed_tools"] == ["read"]
+    assert "sandbox_allowed_tools" not in normalize_snapshot({"allowed_tools": ["Bash"]})
 
 
 def test_normalize_agent_profile_payload_rejects_reserved_environment_keys():

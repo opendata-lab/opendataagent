@@ -139,6 +139,8 @@ export interface CellInitPayload {
     operation_status: string;
     operation_result?: unknown;
   };
+  /** Omitted or empty grants the default sandbox tool set. */
+  allowed_tools?: string[];
   skills: Array<{ name: string; root_path: string }>;
   mcp_servers?: McpServerConfig[];
   runtime_env: Record<string, string>;
