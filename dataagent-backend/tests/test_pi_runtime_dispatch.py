@@ -5,6 +5,7 @@ import pytest
 sys.path.insert(0,str(Path(__file__).parents[1]))
 from config import Settings
 from core import task_executor as executor
+from core import agent_identity
 from core.agent_identity import current_headers
 from core.pi_runtime import PiRunOutcome
 from core.task_executor import TaskExecutionInput
@@ -21,6 +22,7 @@ def setup(monkeypatch,tmp_path):
         def commit_session_segment(self,**kw): calls['commit']=kw
     store=Store()
     monkeypatch.setattr(executor,'get_topic_task_store',lambda:store)
+    monkeypatch.setattr(agent_identity,'_account_name',lambda uid:{7:'alice'}[uid])
     monkeypatch.setattr(executor,'resolve_runtime_provider_selection',lambda *a:{'provider_id':'local-test','model':'stub','api_format':'/v1/chat/completions','api_key':'control-only-token','base_url':'http://127.0.0.1:9999'})
     monkeypatch.setattr(executor,'resolve_enabled_skill_runtime',lambda:{})
     monkeypatch.setattr(executor,'resolve_agent_skill_runtime',lambda *a:{'primary_folder':'sample','enabled_roots':{'sample':str(tmp_path/'skill')}})
@@ -50,7 +52,7 @@ async def test_outcomes_and_checkpoint_transaction(setup,monkeypatch,outcome,exp
     ctx=calls['ctx']; assert ctx.history==params.history
     assert ctx.to_init_payload()['sandbox']['runId']==ctx.run_id
     assert 'control-only-token' not in str(ctx.to_init_payload())
-    assert calls['identity']=={'X-Agent-User-Id':'7','X-Agent-Id':'agent_default'}
+    assert calls['identity']=={'X-Agent-User-Id':'7','X-Agent-User-Name':'alice','X-Agent-Id':'agent_default'}
     assert ctx.runtime_env['TZ']=='Asia/Shanghai'
     assert ctx.runtime_env['DATAAGENT_PYTHON_BIN']=='/usr/local/bin/python'
     assert ctx.runtime_env['SKILLS_ROOT_DIR']=='/opt/skills'

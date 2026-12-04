@@ -10,7 +10,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from config import get_settings
-from core.agent_identity import current_headers
+from core.agent_identity import IDENTITY_HEADERS, current_headers
 from core.pi_runtime import resolve_mcp_probe_command
 from core.runtime_registry_store import get_runtime_registry_store
 
@@ -345,7 +345,8 @@ def resolve_runtime_mcp_servers(
             }
             continue
         headers = dict(row.get("headers") or {})
-        headers = {k: v for k, v in headers.items() if k.lower() not in {"x-agent-user-id", "x-agent-id"}}
+        identity_keys = {name.lower() for name in IDENTITY_HEADERS}
+        headers = {k: v for k, v in headers.items() if k.lower() not in identity_keys}
         headers.update(current_headers())
         url = str(row.get("url") or "")
         resolved[server_id] = {"type": transport, "url": url, "headers": headers}

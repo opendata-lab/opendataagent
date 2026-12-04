@@ -8,6 +8,7 @@
 
 ### Added
 
+- 每次 HTTP MCP 调用新增请求头 `X-Agent-User-Name`：会话所有者的账号名（widget 会话即宿主传入的用户名），与 `X-Agent-User-Id`、`X-Agent-Id` 一样由后端填写并覆盖 MCP 记录里的同名配置，下游 MCP 可据此识别操作人。
 - Widget 面板宽度配置：`data-panel-width`（悬浮面板初始宽度）和 `data-dock-width`（固定面板宽度，`panel-layout` 事件的预留宽度随之变化），像素整数，最小 360。见[设计](docs/design/2026-11-12-widget-panel-width-design.md)。
 
 ### Changed
