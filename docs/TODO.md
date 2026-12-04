@@ -100,6 +100,17 @@
 - **现状**：Pi 直接使用 MCP 返回的工具名注册，没有按服务加命名空间，不同 MCP 的同名工具会冲突。插件设计里先用"冲突即拒绝"兜底。
 - **要做**：设计按服务加命名空间的方案，兼顾现有 MCP 配置和技能文档；本轮已实现重复/保留工具名明确拒绝。
 
+### 沙箱代码直连数据库写入，绕过权限模式（维持现状）
+
+- **现状**（2026-12-03 核实）：权限模式只按 MCP 工具注解拦截写入（`dataagent-runtime-pi/src/kernel/cell.ts:362-370`），`bash` 不受管。部署为了 pip 安装、访问 Confluence 等开启了沙箱网络（`DATAAGENT_SANDBOX_NETWORK_ENABLED`，默认 false），智能体环境变量会原样注入沙箱（`core/task_executor.py:131`），用户也可能在对话里直接给出数据库账号密码。结果是模型可以用 bash 跑 Python + SQL 写库，任何权限模式都拦不住。
+- **讨论过的方案**：
+  - 按命令文本拦截（识别 SQL 关键字等）：可被任意脚本绕过，Claude Code 文档明确说这类规则 "isn't a security boundary"，不采用。
+  - 沙箱出网白名单（参考 Claude Code 代理 + 域名白名单、Codex workspace-write 默认断网）：读外部库也要放行数据库地址，网络层分不清读写，单独做拦不住写。
+  - 标准数据库工具：`db_query`（只读）/`db_execute`（写入审批）在沙箱外执行，用户经表单提供连接、模型只拿 `connection_id`，沙箱断开数据库直连。同类产品对比（Bytebase DBHub、Google MCP Toolbox、MCP Postgres 参考实现、Databricks Genie、Snowflake Cortex、Hex、LangChain 等）显示只读的真正边界是数据库账号本身：DBHub 文档称只读模式 "a guardrail … not a permission boundary"，并有只读设置未生效、仅剩语句分类器的安全公告（GHSA-mwwr-p57h-56pf，0.22.6 修复）。用户提供的是可写账号时，只读事务 + 单语句 + 语句检查仍只是尽力而为，且该方案需要改造现有直连数据库的 Skill、加出网白名单和后端连接目标限制，改动大而仍未真正拦住。
+- **决定**（用户 2026-12-03）：没有能真正拦截的办法，暂维持现状，不实施上述方案。
+- **可缓解的做法**（不改代码）：给沙箱可达的数据库只配只读账号；不需要跑脚本的智能体在配置页「沙箱工具」去掉 `bash`（`sandbox_tools`，#103/#105）；不需要外网的部署保持 `DATAAGENT_SANDBOX_NETWORK_ENABLED=false`。
+- **重新评估的条件**：出现能在数据库侧强制只读、且不要求用户改账号的可行机制，或决定统一由平台管理数据源凭据时。来源：用户 2026-12-03 发现并讨论；同类产品对比由 Codex 完成。
+
 ### 外部 MCP 的 OAuth 授权（DataAgent 作为客户端，新功能）
 
 - **现状**（2026-12-03 核实）：DataAgent 调外部 http/sse MCP 只支持管理员配置的固定请求头（通常是静态 Bearer 令牌），运行时原样带上并追加当前用户身份头（`core/mcp_admin_service.py:99,140,355-359`）。没有 OAuth 客户端流程，只接受 OAuth 的 MCP 服务目前接不了。
