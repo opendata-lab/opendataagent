@@ -354,6 +354,36 @@
                     placeholder="添加预设问题（可选）"
                 /></template>
               </details>
+              <details class="config-section advanced-details">
+                <summary>
+                  <h3>
+                    <Icon name="code" />沙箱工具<span class="count">{{
+                      form.sandbox_tools.length
+                        ? `${form.sandbox_tools.length}/${SANDBOX_TOOLS.length}`
+                        : "全部"
+                    }}</span>
+                  </h3>
+                  <Icon name="chevron" class="small" />
+                </summary>
+                <p class="sandbox-tools-hint">
+                  勾选智能体可以使用的沙箱工具，全部勾选即不限制。挂载了 Skill
+                  时始终保留 read；需要运行 Skill 脚本时请保留 bash。
+                </p>
+                <div class="sandbox-tools" role="group" aria-label="沙箱工具">
+                  <label
+                    v-for="tool in SANDBOX_TOOLS"
+                    :key="tool.name"
+                    class="sandbox-tool"
+                    ><input
+                      type="checkbox"
+                      :data-tool="tool.name"
+                      :checked="sandboxToolEnabled(tool.name)"
+                      @change="toggleSandboxTool(tool.name, $event)"
+                    /><code>{{ tool.name }}</code
+                    ><span>{{ tool.label }}</span></label
+                  >
+                </div>
+              </details>
               <details class="config-section advanced-details last-section">
                 <summary>
                   <h3><Icon name="settings" />高级设置</h3>
@@ -649,6 +679,7 @@ const form = reactive({
   system_prompt: "",
   mcp_server_ids: [],
   skill_folders: [],
+  sandbox_tools: [],
   max_turns: 0,
   plan_timeout_action: "park",
   env_vars: {},
@@ -807,6 +838,29 @@ const notifyError = (error, fallback) => {
       error?.response?.data?.detail || error?.message || fallback,
     );
 };
+// Pi sandbox tools; an empty sandbox_tools list means all of them.
+const SANDBOX_TOOLS = [
+  { name: "bash", label: "执行命令" },
+  { name: "read", label: "读取文件" },
+  { name: "write", label: "写入文件" },
+  { name: "edit", label: "编辑文件" },
+  { name: "ls", label: "列出目录" },
+  { name: "find", label: "查找文件" },
+  { name: "grep", label: "搜索内容" },
+];
+const sandboxToolEnabled = (name) =>
+  !form.sandbox_tools.length || form.sandbox_tools.includes(name);
+function toggleSandboxTool(name, event) {
+  const enabled = SANDBOX_TOOLS.map((tool) => tool.name).filter((tool) =>
+    tool === name ? event.target.checked : sandboxToolEnabled(tool),
+  );
+  if (!enabled.length) {
+    event.target.checked = true;
+    ElMessage.warning("至少保留一个沙箱工具");
+    return;
+  }
+  form.sandbox_tools = enabled.length === SANDBOX_TOOLS.length ? [] : enabled;
+}
 function applyAgent(agent) {
   Object.assign(form, {
     ...agent,
@@ -814,6 +868,7 @@ function applyAgent(agent) {
       mode: agent.visibility?.mode || "all",
     },
     env_vars: agent.env_vars || {},
+    sandbox_tools: agent.sandbox_tools || [],
     plan_timeout_action: agent.plan_timeout_action || "park",
     preset_questions: [
       agent.preset_questions?.[0] || "",
@@ -866,6 +921,7 @@ function buildPayload() {
     system_prompt: form.system_prompt,
     mcp_server_ids: [...form.mcp_server_ids],
     skill_folders: [...form.skill_folders],
+    sandbox_tools: [...form.sandbox_tools],
     max_turns: Number(form.max_turns || 0),
     plan_timeout_action: form.plan_timeout_action || "park",
     env_vars: env,
@@ -1274,6 +1330,25 @@ onBeforeUnmount(() => { loadGeneration++; window.removeEventListener("beforeunlo
 <style scoped>
 .agent-workbench {
   min-height: 100%;
+}
+.sandbox-tools-hint {
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 8px;
+}
+.sandbox-tools {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  gap: 6px 12px;
+}
+.sandbox-tool {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+.sandbox-tool span {
+  color: var(--muted);
 }
 .mcp-popover-trigger {
   flex: none;
