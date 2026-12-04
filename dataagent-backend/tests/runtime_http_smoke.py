@@ -1,7 +1,7 @@
 """Credential-free HTTP smoke using real Pi, Docker, MySQL, Redis and local fixtures.
 
 Run after building Pi and oda-sandbox:test, with local MySQL/Redis running and
-port 8900 free. Creates and deletes only its own providers, MCP server, agents
+the backend port free (default 8900). Creates and deletes only its own providers, MCP server, agents
 and topics. Logs stay in /tmp/dataagent-http-smoke-*.
 """
 from __future__ import annotations
@@ -70,11 +70,11 @@ def start_backend():
     global backend
     env=os.environ.copy()
     env.pop('DATAAGENT_CONFIG',None)
-    env.update(MYSQL_HOST='127.0.0.1',MYSQL_PORT='3326',MYSQL_USER='dataagent',MYSQL_PASSWORD='dataagent123',
-        SESSION_MYSQL_DATABASE=os.environ.get('DATAAGENT_SMOKE_SCHEMA','dataagent'),REDIS_HOST='127.0.0.1',REDIS_PORT='6379',
+    env.update(MYSQL_HOST='127.0.0.1',MYSQL_PORT=env.get('MYSQL_PORT','3326'),MYSQL_USER='dataagent',MYSQL_PASSWORD='dataagent123',
+        SESSION_MYSQL_DATABASE=env.get('DATAAGENT_SMOKE_SCHEMA','dataagent'),REDIS_HOST='127.0.0.1',REDIS_PORT=env.get('REDIS_PORT','6379'),
         DATAAGENT_SECRET_KEY=SMOKE_SECRET,DATAAGENT_DEFAULT_USER_PASSWORD=SMOKE_PASS,
         SKILLS_ROOT_DIR=str(ROOT/'.claude/skills'),DATAAGENT_HOST_ROOT=str(ROOT),
-        DATAAGENT_RUNTIME_PI_DIR=str(ROOT/'dataagent-runtime-pi'),DATAAGENT_SANDBOX_IMAGE='oda-sandbox:test',
+        DATAAGENT_RUNTIME_PI_DIR=str(ROOT/'dataagent-runtime-pi'),DATAAGENT_SANDBOX_IMAGE=env.get('DATAAGENT_SANDBOX_IMAGE','oda-sandbox:test'),
         DATAAGENT_NODE_BIN=os.environ.get('DATAAGENT_NODE_BIN',str(Path.home()/'.nvm/versions/node/v22.22.0/bin/node')),
         AGENT_TIMEOUT_SECONDS='60',AGENT_BASH_TIMEOUT_SECONDS='2',DATAAGENT_RUN_IDLE_TIMEOUT_SECONDS='5')
     backend=spawn('backend',[sys.executable,'-m','uvicorn','main:app','--host','127.0.0.1','--port',PORT],env)
@@ -143,7 +143,7 @@ def main():
         'api_key':'local-fixture-only','base_url':'http://127.0.0.1:8919'})
     request('POST',AGENTS+'/mcp/servers',json={'server_id':MCP,'name':'Local smoke MCP','transport':'http','url':'http://127.0.0.1:8920/mcp','enabled':True})
     draft=request('POST',AGENTS+'/agents',json={'name':'Runtime smoke '+SUFFIX,'skill_folders':['chart-visualization','report-generation'], 'mcp_server_ids':[MCP]})
-    assert 'allowed_tools' not in draft
+    assert 'allowed_tools' not in draft and draft['sandbox_tools']==[]
     agent_id=draft['agent_id']
     request('POST',AGENTS+f'/agents/{agent_id}/publish',json={'expected_revision':draft['revision']})
     _,task=submit('LIVENESS');assert_finished(task,'smoke-ok')
@@ -219,6 +219,11 @@ def main():
     assert 'PI_RUN_IDLE_TIMEOUT' in str(result)
     assert not subprocess.check_output(['docker','ps','-aq','--filter','name=^/oda-sandbox-']).strip()
     print('PASS cancel, command timeout, idle timeout, sandbox cleanup',flush=True)
+
+    draft=request('PUT',AGENTS+f'/agents/{agent_id}',json={'expected_revision':draft['revision'],'sandbox_tools':['ls','grep']})
+    assert draft['sandbox_tools']==['ls','grep']
+    request('POST',AGENTS+f'/agents/{agent_id}/publish',json={'expected_revision':draft['revision']})
+    _,task=submit('SANDBOX_ALLOWLIST');assert_finished(task,'sandbox-allowlist-ok')
 
 
 if __name__=='__main__':

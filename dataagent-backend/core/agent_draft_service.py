@@ -20,9 +20,9 @@ class DraftConflict(ValueError):
 
 def configuration(profile: dict[str, Any]) -> dict[str, Any]:
     keys = ("agent_id", "name", "description", "system_prompt",
-            "mcp_server_ids", "skill_folders", "max_turns", "plan_timeout_action", "env_vars",
+            "mcp_server_ids", "skill_folders", "sandbox_tools", "max_turns", "plan_timeout_action", "env_vars",
             "visibility", "preset_questions", "is_default", "is_builtin")
-    return {key: profile.get(key, [] if key == "preset_questions" else None) for key in keys}
+    return {key: profile.get(key, [] if key in ("preset_questions", "sandbox_tools") else None) for key in keys}
 
 
 def encode(value: Any) -> str:

@@ -381,6 +381,7 @@ class AgentProfileBase(BaseModel):
     name: Optional[str] = None
     description: Optional[str] = None
     system_prompt: Optional[str] = None
+    sandbox_tools: Optional[List[str]] = None
     mcp_server_ids: Optional[List[str]] = None
     skill_folders: Optional[List[str]] = None
     max_turns: Optional[int] = None

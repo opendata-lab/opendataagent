@@ -49,6 +49,7 @@ elif name=='grep':
 
 export function createSandboxTools(manager: DockerSandboxManager, options: {
   resultsDir: string; timeoutMs: number; inlineBytes: number;
+  allowedTools?: ReadonlySet<string>;
   onUiResult?: (id: string, result: { content: Array<{ type: "text"; text: string }>; details: Record<string, unknown> }) => void;
 }): ToolDefinition[] {
   const location = { path: Type.Optional(Type.String()) };
@@ -61,7 +62,12 @@ export function createSandboxTools(manager: DockerSandboxManager, options: {
     find: Type.Object({ ...location, pattern: Type.String(), limit: Type.Optional(Type.Integer({ minimum: 1 })) }),
     grep: Type.Object({ ...location, pattern: Type.String(), glob: Type.Optional(Type.String()), ignoreCase: Type.Optional(Type.Boolean()), literal: Type.Optional(Type.Boolean()), context: Type.Optional(Type.Integer({ minimum: 0 })), limit: Type.Optional(Type.Integer({ minimum: 1 })) }),
   };
-  return Object.entries(schemas).map(([name, parameters]) => ({
+  const { allowedTools } = options;
+  const enabledEntries = Object.entries(schemas).filter(([name]) => !allowedTools || allowedTools.has(name));
+  const readHint = !allowedTools || allowedTools.has("bash")
+    ? "Use offset/limit for fewer lines, or bash/Python to process a long single-line file."
+    : "Use offset/limit for fewer lines.";
+  return enabledEntries.map(([name, parameters]) => ({
     name, label: name, description: `${name} in the isolated sandbox. Paths are relative to /mnt/workspace; results are at /mnt/results.`, parameters,
     execute: async (id, raw, signal) => {
       const params = raw as Record<string, unknown>;
@@ -122,7 +128,7 @@ export function createSandboxTools(manager: DockerSandboxManager, options: {
         if (isRenderableStructuredOutput(complete)) options.onUiResult(id, { content: [{ type: "text", text: complete }], details });
       }
       return {
-        content: [{ type: "text", text: text + (saved ? `\nOutput saved: ${file} (${storedBytes} bytes, UTF-8 text).` : "") + (readTruncated ? `\nRead preview truncated. Source: ${file}. Use offset/limit for fewer lines, or bash/Python to process a long single-line file.` : "") + (error ? `\n${error}` : "") }],
+        content: [{ type: "text", text: text + (saved ? `\nOutput saved: ${file} (${storedBytes} bytes, UTF-8 text).` : "") + (readTruncated ? `\nRead preview truncated. Source: ${file}. ${readHint}` : "") + (error ? `\n${error}` : "") }],
         details, isError: Boolean(error) || exitCode !== 0,
       };
     },

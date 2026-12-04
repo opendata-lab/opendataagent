@@ -33,6 +33,15 @@ async def complete(request:Request):
             file=re.search(r'/mnt/results/res_[a-z0-9]+\.txt',json.dumps(tools[-1]))[0]
             call('bash',command=f'python -c \'from pathlib import Path; p=Path("{file}"); Path("output").mkdir(exist_ok=True); Path("output/count.txt").write_text(str(len(p.read_text()))); print(len(p.read_text()))\'')
         else: answer='tools-ok'
+    elif scenario=='SANDBOX_ALLOWLIST':
+        tool_names={tool['function']['name'] for tool in payload['tools']}
+        sandbox_names={'bash','read','write','edit','ls','find','grep'}
+        assert tool_names & sandbox_names == {'read','ls','grep'}, tool_names
+        assert {'AskUserQuestion','smoke_read_large'} <= tool_names, tool_names
+        if not tools: call('read',path='/opt/skills/chart-visualization/SKILL.md')
+        else:
+            assert 'name: chart-visualization' in json.dumps(tools,ensure_ascii=False), tools
+            answer='sandbox-allowlist-ok'
     elif scenario=='QUESTION':
         if not tools:
             call('bash',command='mkdir -p output; echo before >before.txt; echo first >output/before-card.txt')

@@ -10,12 +10,14 @@ from models.schemas import AgentProfileCreateRequest,AgentReadableProfile,AgentC
 from core.agent_draft_service import configuration
 
 
-def test_no_optional_basic_tool_contract():
+def test_only_admin_configuration_accepts_sandbox_tools():
+    assert AgentProfileCreateRequest(name='test', sandbox_tools=['bash']).sandbox_tools == ['bash']
     assert 'allowed_tools' not in AgentProfileCreateRequest.model_fields
-    assert 'allowed_tools' not in AgentReadableProfile.model_fields
+    assert 'sandbox_tools' not in AgentReadableProfile.model_fields
     assert 'tools' not in AgentCapabilitiesResponse.model_fields
     assert 'allowed_tools' not in configuration({'allowed_tools':['Bash']})
-    assert 'allowed_tools' not in TaskExecutionInput.__dataclass_fields__
+    assert configuration({})['sandbox_tools'] == []
+    assert configuration({'sandbox_tools': ['read']})['sandbox_tools'] == ['read']
 
 
 PERMISSION_PAYLOAD = {
@@ -94,11 +96,13 @@ async def test_executor_forwards_approved_tools_and_builds_permission_card_field
         history=[],
         provider_id="p1",
         model="m1",
+        agent_snapshot={"sandbox_tools": ["read", "grep"], "allowed_tools": ["Bash"]},
         ))
 
     assert result.task_status == "parked"
     assert captured["approved_tools"] == ["srv1:create_table"]
     assert captured["init_payload"]["approved_tools"] == ["srv1:create_table"]
+    assert captured["init_payload"]["sandbox_tools"] == ["read", "grep"]
     assert len(committed) == 1
     card_data = committed[0]["card"]["data"]
     if kind == "plan":

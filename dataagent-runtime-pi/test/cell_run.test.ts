@@ -11,7 +11,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, getCurrentTools } from "@earendil-works/pi-ai";
+import type { StreamFn } from "@earendil-works/pi-agent-core";
 import { Cell } from "../src/kernel/cell.js";
 import { DEFAULT_CONTEXT_WINDOW, resolveModel } from "../src/providers/stream-fn-resolver.js";
 import type { CellInitPayload, NeutralAgentEvent } from "../src/protocol/frames.js";
@@ -128,6 +129,32 @@ async function runCell(
   const cell = new Cell(factory as never);
   const result = await cell.run(init, (event) => events.push(event));
   return { events, result };
+}
+
+const defaultSandboxTools = ["bash", "read", "write", "edit", "ls", "find", "grep"];
+const sandboxToolCases: Array<{ description: string; overrides: Partial<CellInitPayload>; expected: string[] }> = [
+  { description: "omitted setting", overrides: {}, expected: defaultSandboxTools },
+  { description: "empty setting", overrides: { sandbox_tools: [] }, expected: defaultSandboxTools },
+  { description: "read-only setting", overrides: { sandbox_tools: ["read", "ls", "grep"] }, expected: ["read", "ls", "grep"] },
+  {
+    description: "skill file reads",
+    overrides: { sandbox_tools: ["grep"], skills: [{ name: "example", root_path: "/opt/skills/example" }] },
+    expected: ["read", "grep"],
+  },
+];
+
+for (const { description, overrides, expected } of sandboxToolCases) {
+  test(`exposes the expected sandbox tools with ${description}`, async () => {
+    const answer = textStreamFactory("hello")();
+    const seen: string[] = [];
+    const streamFn: StreamFn = (model, context, options) => {
+      seen.push(...getCurrentTools(context.messages).map(tool => tool.name));
+      return (answer.streamFn as StreamFn)(model, context, options);
+    };
+    const { result } = await runCell(initPayload(workspace(), overrides), () => ({ ...answer, streamFn: streamFn as never }));
+    assert.equal(result.terminal_status, "success");
+    assert.deepEqual(seen, [...expected, "AskUserQuestion"]);
+  });
 }
 
 test("emits run.started first and exactly one terminal event", async () => {
