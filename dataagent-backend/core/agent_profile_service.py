@@ -175,11 +175,11 @@ def normalize_agent_profile_payload(
     description = str(data.get("description", base.get("description") or "") or "").strip()
     system_prompt = str(data.get("system_prompt", base.get("system_prompt") or "") or "").strip()
     # Pre-Pi drafts may carry allowed_tools. Only the new key is read from stored config.
-    allowed_tools = _validate_members(
-        [name.lower() for name in _dedupe_strings(data.get("allowed_tools", base.get("sandbox_allowed_tools")))],
-        SANDBOX_TOOL_NAMES,
-        label="sandbox tool",
-    )
+    requested_tools = data.get("allowed_tools", base.get("sandbox_allowed_tools")) or []
+    allowed_tools = list(dict.fromkeys(name.strip().lower() for name in requested_tools))
+    for tool in allowed_tools:
+        if tool not in SANDBOX_TOOL_NAMES:
+            raise ValueError(f"unknown sandbox tool: {tool!r}")
     mcp_server_ids = _validate_members(
         data.get("mcp_server_ids", base.get("mcp_server_ids") or []),
         available_mcp_server_ids,

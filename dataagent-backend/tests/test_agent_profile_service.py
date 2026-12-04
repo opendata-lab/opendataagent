@@ -171,6 +171,8 @@ def test_sandbox_tool_configuration_is_explicit_and_can_be_cleared():
     assert "sandbox_allowed_tools" not in normalize({"allowed_tools": []}, **options)
     with pytest.raises(ValueError, match="unknown sandbox tool"):
         normalize({"allowed_tools": ["AskUserQuestion"]}, **options)
+    with pytest.raises(ValueError, match="unknown sandbox tool"):
+        normalize({"allowed_tools": [" "]}, **options)
 
     normalize_snapshot = agent_profile_service.normalize_agent_snapshot
     assert normalize_snapshot(existing)["sandbox_allowed_tools"] == ["read"]
