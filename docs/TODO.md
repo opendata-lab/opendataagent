@@ -100,6 +100,17 @@
 - **现状**：Pi 直接使用 MCP 返回的工具名注册，没有按服务加命名空间，不同 MCP 的同名工具会冲突。插件设计里先用"冲突即拒绝"兜底。
 - **要做**：设计按服务加命名空间的方案，兼顾现有 MCP 配置和技能文档；本轮已实现重复/保留工具名明确拒绝。
 
+### 外部 MCP 的 OAuth 授权（DataAgent 作为客户端，新功能）
+
+- **现状**（2026-12-03 核实）：DataAgent 调外部 http/sse MCP 只支持管理员配置的固定请求头（通常是静态 Bearer 令牌），运行时原样带上并追加当前用户身份头（`core/mcp_admin_service.py:99,140,355-359`）。没有 OAuth 客户端流程，只接受 OAuth 的 MCP 服务目前接不了。
+- **要做**：按 MCP 规范 2025-11-25 Authorization 实现标准流程：401 的 `resource_metadata` → 受保护资源元数据（RFC 9728）→ 授权服务器元数据（RFC 8414/OIDC）→ 客户端注册 → 授权码 + PKCE(S256) + `resource`（RFC 8707）→ 换令牌 → `Authorization: Bearer` 调用 → 刷新；`403 insufficient_scope` 时重新授权提权。设计时需定：
+  - **前提**：DataAgent 部署须上 HTTPS。规范要求授权服务器端点必须 HTTPS、回调地址只能是 `localhost` 或 HTTPS；DataAgent 是服务端网页应用，回调落在自己的地址上。这也是 #57 把对外 MCP 从 OAuth 改为个人令牌的原因。
+  - **客户端注册**：动态注册（RFC 7591）和 CIMD 都要对方授权服务器支持；2025-11-25 起动态注册由 SHOULD 降为 MAY、新增 CIMD 为首选。建议第一期只做"预注册（管理员填 client_id/secret）+ 动态注册"，CIMD 按实际要接的服务再加；先确认要接哪些 MCP 及其授权服务器支持情况。
+  - **令牌存放**：只存浏览器（加密 HttpOnly Cookie，随发消息/答卡请求带给后端）可免建表，但只覆盖有人在场的交互：运行中途过期无法刷新、重启自动续跑与无人值守/后台运行拿不到令牌、换设备需重新授权。要支持这些就得在服务端按"用户 × MCP 服务"加密存 refresh token。
+  - **与运行时衔接**：OAuth 全流程由 Python 负责，refresh token 不出 Python；Node 每次开跑拉 RunSpec 时拿刷新好的短期令牌（对应会话优先运行时设计，待 [PR #100](https://github.com/opendata-lab/opendataagent/pull/100) 合入），中途 401 向 Python 要一次新令牌重试；未授权时用卡片引导用户授权后继续。
+  - **与固定请求头的关系**：按服务二选一（OAuth 或静态令牌），不留两条等价路径。
+  - 涉及 schema、公开接口、前后端与部署，属中大型变更，先写设计与计划。来源：用户 2026-12-03 讨论提出。
+
 ### 普通用户自建智能体、Skill 与 MCP（新功能）
 
 - **现状**（2026-11-26 核实 `97225d6`）：智能体、Skill、MCP 服务的创建、编辑、发布全部仅限管理员（`api/admin_routes.py` 的 `require_admin`）。资源都没有所有者。Skill 是全局 folder 命名空间，导入同名 Skill 会直接覆盖。MCP 的 stdio 在后端主机上执行命令。智能体的 `env_vars` 可以覆盖运行时保留变量。
