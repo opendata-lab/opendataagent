@@ -20,12 +20,9 @@ class DraftConflict(ValueError):
 
 def configuration(profile: dict[str, Any]) -> dict[str, Any]:
     keys = ("agent_id", "name", "description", "system_prompt",
-            "mcp_server_ids", "skill_folders", "max_turns", "plan_timeout_action", "env_vars",
+            "mcp_server_ids", "skill_folders", "sandbox_tools", "max_turns", "plan_timeout_action", "env_vars",
             "visibility", "preset_questions", "is_default", "is_builtin")
-    config = {key: profile.get(key, [] if key == "preset_questions" else None) for key in keys}
-    if profile.get("sandbox_allowed_tools"):
-        config["sandbox_allowed_tools"] = profile["sandbox_allowed_tools"]
-    return config
+    return {key: profile.get(key, [] if key in ("preset_questions", "sandbox_tools") else None) for key in keys}
 
 
 def encode(value: Any) -> str:
@@ -71,11 +68,7 @@ class AgentDraftStore:
         # assistant at once. A path: the page prefixes the origin it was opened from.
         live = get_agent_profile(draft["agent_id"]) if int(row["published_version"]) else None
         on = bool(live and live.get("remote_mcp_enabled"))
-        config = configuration(draft)
-        allowed_tools = config.pop("sandbox_allowed_tools", None)
-        if allowed_tools:
-            config["allowed_tools"] = allowed_tools
-        return {**config, "remote_mcp_enabled": on,
+        return {**configuration(draft), "remote_mcp_enabled": on,
                 "remote_mcp_path": f"{PREFIX}/{draft['agent_id']}/mcp" if on else "",
                 "revision": int(row["revision"]),
                 "published_version": int(row["published_version"]),

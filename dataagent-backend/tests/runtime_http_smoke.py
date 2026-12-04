@@ -143,7 +143,7 @@ def main():
         'api_key':'local-fixture-only','base_url':'http://127.0.0.1:8919'})
     request('POST',AGENTS+'/mcp/servers',json={'server_id':MCP,'name':'Local smoke MCP','transport':'http','url':'http://127.0.0.1:8920/mcp','enabled':True})
     draft=request('POST',AGENTS+'/agents',json={'name':'Runtime smoke '+SUFFIX,'skill_folders':['chart-visualization','report-generation'], 'mcp_server_ids':[MCP]})
-    assert 'allowed_tools' not in draft
+    assert 'allowed_tools' not in draft and draft['sandbox_tools']==[]
     agent_id=draft['agent_id']
     request('POST',AGENTS+f'/agents/{agent_id}/publish',json={'expected_revision':draft['revision']})
     _,task=submit('LIVENESS');assert_finished(task,'smoke-ok')
@@ -220,8 +220,8 @@ def main():
     assert not subprocess.check_output(['docker','ps','-aq','--filter','name=^/oda-sandbox-']).strip()
     print('PASS cancel, command timeout, idle timeout, sandbox cleanup',flush=True)
 
-    draft=request('PUT',AGENTS+f'/agents/{agent_id}',json={'expected_revision':draft['revision'],'allowed_tools':['LS','Grep']})
-    assert draft['allowed_tools']==['ls','grep']
+    draft=request('PUT',AGENTS+f'/agents/{agent_id}',json={'expected_revision':draft['revision'],'sandbox_tools':['ls','grep']})
+    assert draft['sandbox_tools']==['ls','grep']
     request('POST',AGENTS+f'/agents/{agent_id}/publish',json={'expected_revision':draft['revision']})
     _,task=submit('SANDBOX_ALLOWLIST');assert_finished(task,'sandbox-allowlist-ok')
 

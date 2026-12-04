@@ -139,8 +139,8 @@ export interface CellInitPayload {
     operation_status: string;
     operation_result?: unknown;
   };
-  /** Omitted or empty grants the default sandbox tool set. */
-  allowed_tools?: string[];
+  /** Pi sandbox tool names to register; omitted or empty registers all of them. */
+  sandbox_tools?: string[];
   skills: Array<{ name: string; root_path: string }>;
   mcp_servers?: McpServerConfig[];
   runtime_env: Record<string, string>;

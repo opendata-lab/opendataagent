@@ -141,7 +141,7 @@ def test_normalize_agent_profile_payload_accepts_scoped_runtime_config():
             "description": "只处理数据质量规则和巡检结果分析。",
             "system_prompt": "你是数据质量巡检场景的智能体。",
             "permission_mode": "bypassPermissions",
-            "allowed_tools": ["Read", "Skill", "Read", "Grep"],
+            "sandbox_tools": ["read", "grep", "read"],
             "mcp_server_ids": ["web"],
             "skill_folders": ["example-business-knowledge"],
             "max_turns": 12,
@@ -154,7 +154,7 @@ def test_normalize_agent_profile_payload_accepts_scoped_runtime_config():
 
     assert payload["name"] == "质量巡检助手"
     assert "permission_mode" not in payload
-    assert payload["sandbox_allowed_tools"] == ["read", "skill", "grep"]
+    assert payload["sandbox_tools"] == ["read", "grep"]
     assert payload["mcp_server_ids"] == ["web"]
     assert payload["skill_folders"] == ["example-business-knowledge"]
     assert payload["max_turns"] == 12
@@ -164,19 +164,19 @@ def test_normalize_agent_profile_payload_accepts_scoped_runtime_config():
 
 
 def test_sandbox_tool_configuration_is_explicit_and_can_be_cleared():
-    existing = {"name": "Configured", "sandbox_allowed_tools": ["read"], "allowed_tools": ["Bash"]}
+    existing = {"name": "Configured", "sandbox_tools": ["read"]}
     options = dict(existing=existing, available_skill_folders=set(), available_mcp_server_ids=set())
     normalize = agent_profile_service.normalize_agent_profile_payload
-    assert normalize({"description": "edited"}, **options)["sandbox_allowed_tools"] == ["read"]
-    assert "sandbox_allowed_tools" not in normalize({"allowed_tools": []}, **options)
-    with pytest.raises(ValueError, match="unknown sandbox tool"):
-        normalize({"allowed_tools": ["AskUserQuestion"]}, **options)
-    with pytest.raises(ValueError, match="unknown sandbox tool"):
-        normalize({"allowed_tools": [" "]}, **options)
+    assert normalize({"description": "edited"}, **options)["sandbox_tools"] == ["read"]
+    assert normalize({"sandbox_tools": []}, **options)["sandbox_tools"] == []
+    for unknown in (["AskUserQuestion"], ["Read"], ["glob"]):
+        with pytest.raises(ValueError, match="unknown sandbox tool"):
+            normalize({"sandbox_tools": unknown}, **options)
 
+    # Pre-Pi snapshots carry a legacy allowed_tools list; it never restricts tools.
     normalize_snapshot = agent_profile_service.normalize_agent_snapshot
-    assert normalize_snapshot(existing)["sandbox_allowed_tools"] == ["read"]
-    assert "sandbox_allowed_tools" not in normalize_snapshot({"allowed_tools": ["Bash"]})
+    assert normalize_snapshot(existing)["sandbox_tools"] == ["read"]
+    assert normalize_snapshot({"allowed_tools": ["Read", "LS", "Glob", "Grep"]})["sandbox_tools"] == []
 
 
 def test_normalize_agent_profile_payload_rejects_reserved_environment_keys():
@@ -281,6 +281,7 @@ def test_build_agent_snapshot_keeps_runtime_fields_without_timestamps():
         "system_prompt": "你是数据质量巡检场景的智能体。",
         "mcp_server_ids": ["web"],
         "skill_folders": ["example-business-knowledge"],
+        "sandbox_tools": [],
         "max_turns": 8,
         "plan_timeout_action": "park",
         "env_vars": {"AGENT_SCENE": "quality"},

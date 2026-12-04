@@ -19,7 +19,8 @@ DEFAULT_AGENT_NAME = "默认助手"
 # values (the removed ``inherit`` or anything unknown) normalize to ``default``.
 PERMISSION_MODES: tuple[str, ...] = ("default", "acceptEdits", "plan", "bypassPermissions")
 DEFAULT_PERMISSION_MODE = "default"
-SANDBOX_TOOL_NAMES = {"bash", "read", "write", "edit", "ls", "find", "grep", "glob", "skill"}
+# Pi sandbox tool names an agent may restrict itself to; empty means all of them.
+SANDBOX_TOOL_NAMES = ("bash", "read", "write", "edit", "ls", "find", "grep")
 
 
 RESERVED_ENV_KEYS = {"PATH", "HOME", "VIRTUAL_ENV", "TZ"}
@@ -174,10 +175,8 @@ def normalize_agent_profile_payload(
     name = _validate_name(data.get("name", base.get("name") if has_existing else ""))
     description = str(data.get("description", base.get("description") or "") or "").strip()
     system_prompt = str(data.get("system_prompt", base.get("system_prompt") or "") or "").strip()
-    # Pre-Pi drafts may carry allowed_tools. Only the new key is read from stored config.
-    requested_tools = data.get("allowed_tools", base.get("sandbox_allowed_tools")) or []
-    allowed_tools = list(dict.fromkeys(name.strip().lower() for name in requested_tools))
-    for tool in allowed_tools:
+    sandbox_tools = _dedupe_strings(data.get("sandbox_tools", base.get("sandbox_tools") or []))
+    for tool in sandbox_tools:
         if tool not in SANDBOX_TOOL_NAMES:
             raise ValueError(f"unknown sandbox tool: {tool!r}")
     mcp_server_ids = _validate_members(
@@ -205,7 +204,7 @@ def normalize_agent_profile_payload(
         "name": name,
         "description": description,
         "system_prompt": system_prompt,
-        **({"sandbox_allowed_tools": allowed_tools} if allowed_tools else {}),
+        "sandbox_tools": sandbox_tools,
         "mcp_server_ids": mcp_server_ids,
         "skill_folders": skill_folders,
         "max_turns": max_turns,
@@ -224,15 +223,13 @@ def build_agent_snapshot(profile: dict[str, Any]) -> dict[str, Any]:
         "system_prompt": str(profile.get("system_prompt") or ""),
         "mcp_server_ids": _dedupe_strings(profile.get("mcp_server_ids")),
         "skill_folders": _dedupe_strings(profile.get("skill_folders")),
+        "sandbox_tools": _dedupe_strings(profile.get("sandbox_tools")),
         "max_turns": int(profile.get("max_turns") or 0),
         "plan_timeout_action": normalize_plan_timeout_action(profile.get("plan_timeout_action")),
         "env_vars": _validate_env_vars(profile.get("env_vars") or {}),
         "is_default": bool(profile.get("is_default")),
         "is_builtin": bool(profile.get("is_builtin")),
     }
-    allowed_tools = _dedupe_strings(profile.get("sandbox_allowed_tools"))
-    if allowed_tools:
-        snapshot["sandbox_allowed_tools"] = allowed_tools
     preset_questions = _validate_preset_questions(profile.get("preset_questions") or [])
     if preset_questions:
         snapshot["preset_questions"] = preset_questions
@@ -287,17 +284,13 @@ def _new_agent_id() -> str:
     return f"agent_{uuid.uuid4().hex[:24]}"
 
 
-# The profile migration explicitly uses unicode_ci. The draft migration uses
-# the server's default utf8mb4 collation, which can differ on the same server.
 _PROFILE_SELECT = """
-    SELECT p.agent_id, name, description, system_prompt,
-           JSON_EXTRACT(d.published_json, '$.sandbox_allowed_tools') AS sandbox_allowed_tools_json,
-           mcp_server_ids_json, skill_folders_json,
+    SELECT agent_id, name, description, system_prompt,
+           sandbox_tools_json, mcp_server_ids_json, skill_folders_json,
            max_turns, plan_timeout_action, env_vars_json, visibility_json,
            preset_questions_json, remote_mcp_enabled,
-           is_default, is_builtin, p.created_at, p.updated_at
-    FROM da_agent_profile p
-    LEFT JOIN da_agent_draft d ON p.agent_id = d.agent_id COLLATE utf8mb4_unicode_ci
+           is_default, is_builtin, created_at, updated_at
+    FROM da_agent_profile
 """
 
 
@@ -334,6 +327,7 @@ class AgentProfileStore:
             "system_prompt": str(row.get("system_prompt") or ""),
             "mcp_server_ids": _dedupe_strings(_safe_json_load(row.get("mcp_server_ids_json"), [])),
             "skill_folders": _dedupe_strings(_safe_json_load(row.get("skill_folders_json"), [])),
+            "sandbox_tools": _dedupe_strings(_safe_json_load(row.get("sandbox_tools_json"), [])),
             "max_turns": int(row.get("max_turns") or 0),
             "plan_timeout_action": normalize_plan_timeout_action(row.get("plan_timeout_action")),
             "env_vars": _validate_env_vars(_safe_json_load(row.get("env_vars_json"), {})),
@@ -345,9 +339,6 @@ class AgentProfileStore:
             "created_at": to_rfc3339(row.get("created_at")),
             "updated_at": to_rfc3339(row.get("updated_at")),
         }
-        allowed_tools = _dedupe_strings(_safe_json_load(row.get("sandbox_allowed_tools_json"), []))
-        if allowed_tools:
-            item["sandbox_allowed_tools"] = allowed_tools
         return item
 
     def list_profiles(self) -> list[dict[str, Any]]:
@@ -355,7 +346,7 @@ class AgentProfileStore:
         conn = self._connect(database=self._schema_name())
         try:
             with conn.cursor() as cur:
-                cur.execute(_PROFILE_SELECT + "ORDER BY is_builtin DESC, is_default DESC, p.updated_at DESC, p.created_at DESC")
+                cur.execute(_PROFILE_SELECT + "ORDER BY is_builtin DESC, is_default DESC, updated_at DESC, created_at DESC")
                 rows = cur.fetchall() or []
         finally:
             conn.close()
@@ -366,7 +357,7 @@ class AgentProfileStore:
         conn = self._connect(database=self._schema_name())
         try:
             with conn.cursor() as cur:
-                cur.execute(_PROFILE_SELECT + "WHERE p.agent_id = %s LIMIT 1", (agent_id,))
+                cur.execute(_PROFILE_SELECT + "WHERE agent_id = %s LIMIT 1", (agent_id,))
                 row = cur.fetchone()
         finally:
             conn.close()
@@ -383,7 +374,7 @@ class AgentProfileStore:
             """
             INSERT INTO da_agent_profile (
                 agent_id, name, description, system_prompt,
-                allowed_tools_json, mcp_server_ids_json, skill_folders_json,
+                sandbox_tools_json, mcp_server_ids_json, skill_folders_json,
                 max_turns, plan_timeout_action, env_vars_json, visibility_json,
                 preset_questions_json, remote_mcp_enabled,
                 is_default, is_builtin
@@ -392,6 +383,7 @@ class AgentProfileStore:
                 name = VALUES(name),
                 description = VALUES(description),
                 system_prompt = VALUES(system_prompt),
+                sandbox_tools_json = VALUES(sandbox_tools_json),
                 mcp_server_ids_json = VALUES(mcp_server_ids_json),
                 skill_folders_json = VALUES(skill_folders_json),
                 max_turns = VALUES(max_turns),
@@ -408,7 +400,7 @@ class AgentProfileStore:
                 str(profile.get("name") or ""),
                 str(profile.get("description") or ""),
                 str(profile.get("system_prompt") or ""),
-                _json_dump([]),
+                _json_dump(_dedupe_strings(profile.get("sandbox_tools"))),
                 _json_dump(_dedupe_strings(profile.get("mcp_server_ids"))),
                 _json_dump(_dedupe_strings(profile.get("skill_folders"))),
                 int(profile.get("max_turns") or 0),

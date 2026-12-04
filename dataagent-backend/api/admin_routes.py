@@ -612,7 +612,7 @@ def create_agent_preview_topic(
         check_revision(draft, request.expected_revision)
         return get_topic_task_store().create_topic(
             title=f"调试 · {draft['name']}",
-            agent_snapshot=build_agent_snapshot({**draft, "sandbox_allowed_tools": draft.get("allowed_tools")}),
+            agent_snapshot=build_agent_snapshot(draft),
             context=_preview_owner_context(user),
             is_agent_preview=True,
         )

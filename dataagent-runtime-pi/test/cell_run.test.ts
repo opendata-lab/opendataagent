@@ -134,12 +134,11 @@ async function runCell(
 const defaultSandboxTools = ["bash", "read", "write", "edit", "ls", "find", "grep"];
 const sandboxToolCases: Array<{ description: string; overrides: Partial<CellInitPayload>; expected: string[] }> = [
   { description: "omitted setting", overrides: {}, expected: defaultSandboxTools },
-  { description: "empty setting", overrides: { allowed_tools: [] }, expected: defaultSandboxTools },
-  { description: "read-only setting", overrides: { allowed_tools: ["Read", "LS", "grep"] }, expected: ["read", "ls", "grep"] },
-  { description: "legacy aliases", overrides: { allowed_tools: ["Skill", "Glob", "Bash"] }, expected: ["bash", "read", "find"] },
+  { description: "empty setting", overrides: { sandbox_tools: [] }, expected: defaultSandboxTools },
+  { description: "read-only setting", overrides: { sandbox_tools: ["read", "ls", "grep"] }, expected: ["read", "ls", "grep"] },
   {
     description: "skill file reads",
-    overrides: { allowed_tools: ["Grep"], skills: [{ name: "example", root_path: "/opt/skills/example" }] },
+    overrides: { sandbox_tools: ["grep"], skills: [{ name: "example", root_path: "/opt/skills/example" }] },
     expected: ["read", "grep"],
   },
 ];

@@ -32,8 +32,6 @@ import {
 
 import { UiToolResultRegistry } from "./ui-tool-result-registry.js";
 
-const sandboxToolAliases = new Map([["glob", "find"], ["skill", "read"]]);
-
 /**
  * Attach fold provenance without touching anything the tool wrote.
  *
@@ -183,12 +181,7 @@ export class Cell {
       );
       if (!init.sandbox || !init.results_dir) throw new Error("Protocol v2 requires sandbox and results_dir");
       sandbox = new DockerSandboxManager({ ...init.sandbox, env: { ...init.sandbox.env, DATAAGENT_PLAN_STATE: planApproved || !planMode ? "approved" : "pending" } });
-      const allowedSandboxTools = init.allowed_tools?.length
-        ? new Set(init.allowed_tools.map(name => {
-          const normalized = name.trim().toLowerCase();
-          return sandboxToolAliases.get(normalized) ?? normalized;
-        }))
-        : undefined;
+      const allowedSandboxTools = init.sandbox_tools?.length ? new Set(init.sandbox_tools) : undefined;
       // The resource loader advertises paths. The sandbox tool reads the actual files.
       if (init.skills.length || init.sandbox.skills.length) allowedSandboxTools?.add("read");
       const baseTools = createSandboxTools(sandbox, { resultsDir: init.results_dir,
