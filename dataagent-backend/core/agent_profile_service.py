@@ -287,6 +287,20 @@ def _new_agent_id() -> str:
     return f"agent_{uuid.uuid4().hex[:24]}"
 
 
+# The profile migration explicitly uses unicode_ci. The draft migration uses
+# the server's default utf8mb4 collation, which can differ on the same server.
+_PROFILE_SELECT = """
+    SELECT p.agent_id, name, description, system_prompt,
+           JSON_EXTRACT(d.published_json, '$.sandbox_allowed_tools') AS sandbox_allowed_tools_json,
+           mcp_server_ids_json, skill_folders_json,
+           max_turns, plan_timeout_action, env_vars_json, visibility_json,
+           preset_questions_json, remote_mcp_enabled,
+           is_default, is_builtin, p.created_at, p.updated_at
+    FROM da_agent_profile p
+    LEFT JOIN da_agent_draft d ON p.agent_id = d.agent_id COLLATE utf8mb4_unicode_ci
+"""
+
+
 class AgentProfileStore:
     def __init__(self):
         self._ready = False
@@ -341,19 +355,7 @@ class AgentProfileStore:
         conn = self._connect(database=self._schema_name())
         try:
             with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT p.agent_id, name, description, system_prompt,
-                           JSON_EXTRACT(d.published_json, '$.sandbox_allowed_tools') AS sandbox_allowed_tools_json,
-                           mcp_server_ids_json, skill_folders_json,
-                           max_turns, plan_timeout_action, env_vars_json, visibility_json,
-                           preset_questions_json, remote_mcp_enabled,
-                           is_default, is_builtin, p.created_at, p.updated_at
-                    FROM da_agent_profile p
-                    LEFT JOIN da_agent_draft d ON d.agent_id = p.agent_id
-                    ORDER BY is_builtin DESC, is_default DESC, p.updated_at DESC, p.created_at DESC
-                    """
-                )
+                cur.execute(_PROFILE_SELECT + "ORDER BY is_builtin DESC, is_default DESC, p.updated_at DESC, p.created_at DESC")
                 rows = cur.fetchall() or []
         finally:
             conn.close()
@@ -364,21 +366,7 @@ class AgentProfileStore:
         conn = self._connect(database=self._schema_name())
         try:
             with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT p.agent_id, name, description, system_prompt,
-                           JSON_EXTRACT(d.published_json, '$.sandbox_allowed_tools') AS sandbox_allowed_tools_json,
-                           mcp_server_ids_json, skill_folders_json,
-                           max_turns, plan_timeout_action, env_vars_json, visibility_json,
-                           preset_questions_json, remote_mcp_enabled,
-                           is_default, is_builtin, p.created_at, p.updated_at
-                    FROM da_agent_profile p
-                    LEFT JOIN da_agent_draft d ON d.agent_id = p.agent_id
-                    WHERE p.agent_id = %s
-                    LIMIT 1
-                    """,
-                    (agent_id,),
-                )
+                cur.execute(_PROFILE_SELECT + "WHERE p.agent_id = %s LIMIT 1", (agent_id,))
                 row = cur.fetchone()
         finally:
             conn.close()
