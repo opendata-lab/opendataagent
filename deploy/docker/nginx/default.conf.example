@@ -24,6 +24,12 @@ server {
         try_files $uri $uri/ /index.html;
     }
 
+    # 入口页不缓存：升级后浏览器必须重新拿到引用新 hash 资源的 index.html，
+    # 否则会一直跑旧版页面。带 hash 的 js/css 仍由下面的规则长期缓存。
+    location = /index.html {
+        add_header Cache-Control "no-cache";
+    }
+
     # FAB/Superset 约定的 OAuth 回调必须由后端处理，不能落入 SPA fallback。
     location ^~ /oauth-authorized/ {
         proxy_pass $dataagent_backend;
