@@ -80,7 +80,9 @@ const mountView = (spec) => mount(ChartSpecView, {
 describe('ChartSpecView redraw stability', () => {
   beforeEach(() => {
     echartsMocks.instance.setOption.mockClear()
+    echartsMocks.instance.resize.mockClear()
     echartsMocks.instance.clear.mockClear()
+    echartsMocks.instance.dispose.mockClear()
     echartsMocks.instance.on.mockClear()
     echartsMocks.init.mockClear()
   })
@@ -184,5 +186,198 @@ describe('ChartSpecView redraw stability', () => {
     expect(wrapper.find('[data-action="toggle-type"]').text()).toBe('柱状')
     const lastOption = echartsMocks.instance.setOption.mock.calls.at(-1)[0]
     expect(lastOption.legend.selected).toBeUndefined()
+  })
+})
+
+describe('ChartSpecView viewport lifecycle and resize', () => {
+  const originalIO = Object.getOwnPropertyDescriptor(window, 'IntersectionObserver')
+  const originalRO = Object.getOwnPropertyDescriptor(window, 'ResizeObserver')
+
+  const installIntersectionObserverMock = () => {
+    const observers = []
+    class MockIntersectionObserver {
+      constructor(callback, options = {}) {
+        this.callback = callback
+        this.options = options
+        this.targets = new Set()
+        this.disconnected = false
+        observers.push(this)
+      }
+      observe(target) {
+        this.targets.add(target)
+      }
+      unobserve(target) {
+        this.targets.delete(target)
+      }
+      disconnect() {
+        this.disconnected = true
+        this.targets.clear()
+      }
+    }
+    Object.defineProperty(window, 'IntersectionObserver', {
+      configurable: true,
+      writable: true,
+      value: MockIntersectionObserver
+    })
+    return {
+      observers,
+      emit(rootMargin, isIntersecting) {
+        for (const observer of observers) {
+          if (observer.options.rootMargin !== rootMargin || observer.disconnected) continue
+          for (const target of observer.targets) {
+            observer.callback([{ target, isIntersecting }], observer)
+          }
+        }
+      }
+    }
+  }
+
+  const installResizeObserverMock = () => {
+    const observers = []
+    class MockResizeObserver {
+      constructor(callback) {
+        this.callback = callback
+        this.targets = new Set()
+        this.disconnected = false
+        observers.push(this)
+      }
+      observe(target) {
+        this.targets.add(target)
+      }
+      disconnect() {
+        this.disconnected = true
+        this.targets.clear()
+      }
+    }
+    Object.defineProperty(window, 'ResizeObserver', {
+      configurable: true,
+      writable: true,
+      value: MockResizeObserver
+    })
+    return {
+      observers,
+      emit(width, height) {
+        for (const observer of observers) {
+          if (observer.disconnected) continue
+          for (const target of observer.targets) {
+            observer.callback([{ target, contentRect: { width, height } }], observer)
+          }
+        }
+      }
+    }
+  }
+
+  beforeEach(() => {
+    echartsMocks.instance.setOption.mockClear()
+    echartsMocks.instance.resize.mockClear()
+    echartsMocks.instance.clear.mockClear()
+    echartsMocks.instance.dispose.mockClear()
+    echartsMocks.instance.on.mockClear()
+    echartsMocks.init.mockClear()
+  })
+
+  afterEach(() => {
+    if (originalIO) Object.defineProperty(window, 'IntersectionObserver', originalIO)
+    else Reflect.deleteProperty(window, 'IntersectionObserver')
+    if (originalRO) Object.defineProperty(window, 'ResizeObserver', originalRO)
+    else Reflect.deleteProperty(window, 'ResizeObserver')
+  })
+
+  it('does not initialize ECharts while the chart container is offscreen', async () => {
+    const io = installIntersectionObserverMock()
+    const wrapper = mountView(multiSeriesSpec())
+    io.emit('100% 0px', false)
+    io.emit('300% 0px', false)
+    await flushChart(wrapper)
+
+    expect(echartsMocks.init).not.toHaveBeenCalled()
+    expect(echartsMocks.instance.setOption).not.toHaveBeenCalled()
+
+    wrapper.unmount()
+    expect(io.observers.every((obs) => obs.disconnected)).toBe(true)
+  })
+
+  it('initializes on entering viewport, disposes beyond 3 screens, and restores legend and type without animation on re-entry', async () => {
+    const io = installIntersectionObserverMock()
+    const wrapper = mountView(multiSeriesSpec())
+    io.emit('100% 0px', false)
+    io.emit('300% 0px', false)
+    await flushChart(wrapper)
+    expect(echartsMocks.init).not.toHaveBeenCalled()
+
+    // Enter the 1-screen preload band: first initialization keeps animation.
+    io.emit('300% 0px', true)
+    io.emit('100% 0px', true)
+    await flushChart(wrapper)
+
+    expect(echartsMocks.init).toHaveBeenCalledTimes(1)
+    expect(echartsMocks.instance.setOption).toHaveBeenCalledTimes(1)
+    expect(echartsMocks.instance.setOption.mock.calls[0][0].animation).not.toBe(false)
+
+    // Viewer customizes legend and toggles line -> bar.
+    echartsMocks.instance.emit('legendselectchanged', { selected: { 发布: true, 下线: false } })
+    await wrapper.find('[data-action="toggle-type"]').trigger('click')
+    await flushChart(wrapper)
+    expect(wrapper.find('[data-action="toggle-type"]').text()).toBe('折线')
+
+    // Leaving the 1-screen band while staying inside 3 screens keeps the instance alive.
+    io.emit('100% 0px', false)
+    expect(echartsMocks.instance.dispose).not.toHaveBeenCalled()
+
+    // Leaving the 3-screen band disposes the instance but preserves viewer state.
+    io.emit('300% 0px', false)
+    expect(echartsMocks.instance.dispose).toHaveBeenCalledTimes(1)
+
+    // Re-entering the 1-screen band re-initializes without animation and restores state.
+    io.emit('300% 0px', true)
+    io.emit('100% 0px', true)
+    await flushChart(wrapper)
+
+    expect(echartsMocks.init).toHaveBeenCalledTimes(2)
+    const reinitOption = echartsMocks.instance.setOption.mock.calls.at(-1)[0]
+    expect(reinitOption.animation).toBe(false)
+    expect(reinitOption.legend.selected).toEqual({ 发布: true, 下线: false })
+    expect(reinitOption.series[0].type).toBe('bar')
+    expect(wrapper.find('[data-action="toggle-type"]').text()).toBe('折线')
+
+    wrapper.unmount()
+  })
+
+  it('calls resize only when container dimensions actually change', async () => {
+    const ro = installResizeObserverMock()
+    const wrapper = mountView(multiSeriesSpec())
+    await flushChart(wrapper)
+
+    // No redundant resize() right after setOption().
+    expect(echartsMocks.instance.setOption).toHaveBeenCalledTimes(1)
+    expect(echartsMocks.instance.resize).not.toHaveBeenCalled()
+
+    // Initial ResizeObserver callback establishes the baseline without resizing.
+    ro.emit(600, 360)
+    expect(echartsMocks.instance.resize).not.toHaveBeenCalled()
+
+    // Unchanged size does not trigger resize().
+    ro.emit(600, 360)
+    expect(echartsMocks.instance.resize).not.toHaveBeenCalled()
+
+    // Real width change triggers resize().
+    ro.emit(800, 360)
+    expect(echartsMocks.instance.resize).toHaveBeenCalledTimes(1)
+
+    // Repeating the new size does not trigger again.
+    ro.emit(800, 360)
+    expect(echartsMocks.instance.resize).toHaveBeenCalledTimes(1)
+
+    // Real height change triggers resize().
+    ro.emit(800, 420)
+    expect(echartsMocks.instance.resize).toHaveBeenCalledTimes(2)
+
+    // Collapsing to 0x0 skips resize(), and becoming visible again triggers resize().
+    ro.emit(0, 0)
+    expect(echartsMocks.instance.resize).toHaveBeenCalledTimes(2)
+    ro.emit(800, 420)
+    expect(echartsMocks.instance.resize).toHaveBeenCalledTimes(3)
+
+    wrapper.unmount()
   })
 })

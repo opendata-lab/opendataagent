@@ -178,10 +178,12 @@
 
                       <!-- Text block (inline chart_spec rendered as a real chart) -->
                       <div v-else-if="block.type === 'text' && block.content" class="query-main-text">
-                        <template v-for="(seg, si) in answerSegments(block.content)" :key="si">
-                          <div v-if="seg.type === 'text'" v-html="renderMarkdown(seg.value)" />
-                          <ChartSpecView v-else :spec="seg.spec" />
-                        </template>
+                        <MarkdownText
+                          :text="block.content"
+                          :streaming="block.status === 'streaming'"
+                          :file-url="resolveWorkspaceFileHref"
+                          @rendered="onMarkdownRendered"
+                        />
                         <span v-if="block.status === 'streaming'" class="query-cursor">|</span>
                       </div>
                     </template>
@@ -203,10 +205,10 @@
 
                 <template v-else>
                   <div v-if="msg.content" class="query-main-text">
-                    <template v-for="(seg, si) in answerSegments(msg.content)" :key="si">
-                      <div v-if="seg.type === 'text'" v-html="renderMarkdown(seg.value)" />
-                      <ChartSpecView v-else :spec="seg.spec" />
-                    </template>
+                    <MarkdownText
+                      :text="msg.content"
+                      :file-url="resolveWorkspaceFileHref"
+                    />
                   </div>
                   <div v-if="msg.error" class="query-error-card">
                     <span class="query-error-label">错误</span>
@@ -398,10 +400,10 @@ import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, triggerRe
 import { Lock } from '@element-plus/icons-vue'
 import { createNl2SqlApiClient } from '@/api/nl2sql'
 import ToolOutputRenderer from '../../packages/agent-conversation/src/ui/ToolOutput.vue'
-import ChartSpecView from '../../packages/agent-conversation/src/ui/ChartSpecView.vue'
+import MarkdownText from '../../packages/agent-conversation/src/ui/MarkdownText.vue'
 import QuestionCard from '../../packages/agent-conversation/src/ui/QuestionCard.vue'
 import PermissionConfirmationCard from '../../packages/agent-conversation/src/ui/PermissionCard.vue'
-import { splitChartSpecText, stripChartSpecsFromText } from '@/views/intelligence/chartSpec'
+import { stripChartSpecsFromText } from '@/views/intelligence/chartSpec'
 import { blockToToolProp, processV2Record } from '@/views/intelligence/v2StreamParser'
 import { extractErrorText, isPlainEnterSubmit, renderMarkdown as renderMarkdownBase } from '@/views/intelligence/chatMessage'
 import { useNl2SqlChat } from '@/views/intelligence/useNl2SqlChat'
@@ -651,10 +653,6 @@ const formatBytes = (size) => {
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
   return `${(n / (1024 * 1024)).toFixed(1)} MB`
 }
-
-// Split answer prose into ordered text/chart segments so an inline chart_spec
-// (fenced, tagged, or raw JSON) renders as a real chart instead of leaking JSON.
-const answerSegments = (content) => splitChartSpecText(String(content || ''))
 
 const isQuestionToolBlock = (block) => String(block?.name || '').split('__').pop() === 'AskUserQuestion'
 
@@ -1050,9 +1048,32 @@ const scrollMessagesToBottom = () => {
     if (el) el.scrollTop = el.scrollHeight
   })
 }
-watch(messages, () => {
+const onMarkdownRendered = () => {
   if (autoScroll.value) scrollMessagesToBottom()
-}, { deep: true, flush: 'post' })
+}
+watch(
+  () => {
+    const list = messages.value
+    const last = list[list.length - 1]
+    const blocks = last?._v2state?.blocks
+    const tail = blocks?.[blocks.length - 1]
+    return [
+      list.length,
+      last?.id,
+      last?.content?.length || 0,
+      blocks?.length || 0,
+      tail?.content?.length || 0,
+      tail?.status,
+      tail?.output != null,
+      last?._v2state?.status,
+      last?.attachments?.length || 0,
+    ]
+  },
+  () => {
+    if (autoScroll.value) scrollMessagesToBottom()
+  },
+  { flush: 'post' }
+)
 
 watch(
   () => props.state.draftSignal,

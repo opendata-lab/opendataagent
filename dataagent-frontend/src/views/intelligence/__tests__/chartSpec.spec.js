@@ -120,6 +120,27 @@ describe('chartSpec', () => {
     expect(renderModel.option.yAxis.scale).toBe(false)
   })
 
+  it('forces every bar category label only up to 40 categories and falls back to auto above 40', () => {
+    const makeBar = (count) => buildChartRenderModel({
+      kind: 'chart_spec',
+      version: 1,
+      chart_type: 'bar',
+      title: '类目分布',
+      x_field: 'cat',
+      series: [{ name: '数量', field: 'cnt', type: 'bar' }],
+      dataset: Array.from({ length: count }, (_, i) => ({ cat: `类目${i + 1}`, cnt: i + 1 })),
+      error: null
+    })
+
+    const atLimit = makeBar(40)
+    expect(atLimit.option.xAxis.axisLabel.interval).toBe(0)
+    expect(atLimit.option.xAxis.axisLabel.rotate).toBeGreaterThan(0)
+
+    const aboveLimit = makeBar(41)
+    expect(aboveLimit.option.xAxis.axisLabel.interval).toBe('auto')
+    expect(aboveLimit.option.xAxis.axisLabel.rotate).toBe(0)
+  })
+
   it('keeps line/area x axes on auto label thinning so dense time series stay readable', () => {
     const renderModel = buildChartRenderModel({
       kind: 'chart_spec',

@@ -38,15 +38,9 @@
 - **要做**：参考 Codex 的做法，先只加载最近一页（如 `order=desc&page_size=20`），滚动到顶部时再加载更早的一页并保持滚动位置；主站与 Widget 都改。先确认 4 MB 来自消息条数还是单条消息过大（工具输出、`records`），若是后者还需精简单条消息的返回内容。属于中等变更，实施前先写设计与计划。来源：用户反馈，2026-11-13。
 - **进展**（2026-11-13）：该 4 MB 会话只有 2 条消息，其中 3.66 MB 是一个中断任务遗留的 19,471 行逐 token 增量，主因不是消息条数。存量增量已由迁移 `20261113_000034` 压缩（[设计](design/2026-11-13-legacy-content-delta-compaction-design.md)），本地该会话降到 0.67 MB。分页对消息很多的会话仍有价值，优先级降低。
 
-### 带图表的会话打开卡顿、标签页崩溃
+### 带图表的会话性能后续优化（低优先级）
 
-- **现状**（2026-12-07）：用户反馈打开含图表的会话时前端卡住，有时标签页崩溃。Codex 只读排查，Claude 逐条对照代码核实（交接记录在本机 `~/.agents/handoffs/2026-12-07-codex-chart-freeze/`）。没有拿到出问题的会话，浏览器内未复现崩溃。
-- **要做（优先，纯前端）**：
-  1. **历史中的图表一次性全部初始化**，最可能的崩溃原因。主站打开会话会拉取全部分页（`packages/agent-conversation/src/core/nl2sqlTransport.js` 的 `loadAllMessages`），Widget 一次拉取 500 条。每张图无论是否可见都立即创建 ECharts 画布且不释放，同一张图常在工具输出和结论里各画一次。改为接近可视区域时才初始化，远离后 `dispose`。这一项涉及主站与 Widget 两端的渲染策略，按中等变更先写设计与计划。
-  2. **多余的 resize**：`ChartSpecView.vue` 在 `setOption` 后无条件调用 `resize()`，ResizeObserver 每次回调也都会 resize。改为只在尺寸真正变化时 resize。
-  3. **Widget 深度监听整个消息列表**：`WidgetChat.vue` 为了滚到底部而对 `messages` 做 deep watch，每个流式片段都会遍历全部图表数据。模板里的 `answerSegments()` 每次渲染还会重新切分结论文本。改为浅层的滚动依赖（消息条数加最后一条消息），结论文本复用带缓存的 `MarkdownText`。
-  4. **柱状图强制显示全部类目标签**：类目很多时开销大。改为类目 ≤40 时才强制显示（未提交的改动在本地分支 `fix/chart-freeze`）。
-  - 验证：构造含几十张图的长会话，用浏览器对比改动前后的内存与卡顿时长。
+- **现状**（2026-12-07）：前端优先 4 项（按视口懒初始化与释放、按尺寸变化 resize、Widget 浅层滚动监听与 `MarkdownText` 复用、柱状图 40 类目阈值）已完成，见下方「已完成」。以下三项为 Codex 排查记录的低优先级项，保留跟踪。
 - **要做（低优先级）**：
   - **图表文本解析在病态输入下是平方级**：`chartSpec.js` 的 `collectChartSpecRanges`。复测结果：8000 个未闭合的 chart_spec 对象耗时 1.5 s；正常回答中出现 8000 次 `chart_spec` 字样只需 133 ms，实际很少触发。
   - **漏斗图、饼图的图例在类目达到数千时是 O(n²)**：技能已限制饼图最多 8 类，只有手写契约时才会遇到。
@@ -244,6 +238,7 @@
 
 ## 已完成
 
+- **带图表的会话打开卡顿、标签页崩溃（前端优先项）**（2026-12-07）：`ChartSpecView` 改为用 IntersectionObserver 按视口初始化（上下约 1 屏）与释放（超出约 3 屏），释放时保留图例选择、视图模式与柱/折切换并在重新初始化时关闭动画，无 IntersectionObserver 时退回挂载即初始化；去掉 `setOption` 后的多余 `resize()`，ResizeObserver 仅在宽高变化时触发；`WidgetChat` 去掉 `messages` 深度监听改为浅层滚动依赖，结论文本复用带缓存的 `MarkdownText`；柱状图仅在类目 ≤40 时强制显示全部标签，超过 40 交由 ECharts 自动抽稀。低优先级的三项保留在上方待办。[设计](design/2026-12-07-chart-render-performance-design.md) · [计划](plans/2026-12-07-chart-render-performance-plan.md)
 - **图表不支持超过三个系列**（2026-12-07）：图表脚本去掉固定的 3 个系列，上限改为 12 个，超出时报错而不是静默丢弃；新增 `--value-fields` 选择系列、`--series-field` 把长表按维度拆成多个系列；`--input` 现在按 SKILL.md 的约定接受裸行数组；前端调色板扩到 12 色，系列多时图例移到底部可滚动，缺失值画成断点而不是 0。[设计](design/2026-12-07-chart-series-limit-design.md) · [计划](plans/2026-12-07-chart-series-limit-plan.md)
 - **管理端配置沙箱工具**（2026-12-03）：智能体配置页新增「沙箱工具」勾选分组，取代只能走接口设置 `sandbox_tools`。[设计](design/2026-12-03-runtime-allowed-tools-design.md)
 - **知识与记忆验证补全**（2026-11-27，[#95](https://github.com/opendata-lab/opendataagent/pull/95)）：只保留知识 PR 已合并，Codex 同日完成本地真实模型端到端验证（`~/.agents/handoffs/2026-11-27-codex-knowledge-verify/result.md`）：存量 memory 行迁移、无“记忆”菜单与 `/memories` 路由、目录命中与 `read`/`grep` 书本图标展示、每日总结产出待审核知识并按持久化来源助手归属。[设计](design/2026-11-19-experience-library-design.md) · [计划](plans/2026-11-19-experience-library-plan.md)

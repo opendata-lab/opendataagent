@@ -187,13 +187,35 @@ const option = computed(() => {
 let chartRefreshFrame = 0
 let chartInstance = null
 let chartResizeObserver = null
+let enterObserver = null
+let leaveObserver = null
+let observedContainer = null
 let appliedOption = null
+let initializedOnce = false
 let unmounted = false
+const inView = ref(false)
 // ECharts owns legend selection, but a notMerge setOption resets it. Keep the
 // viewer's last selection outside Vue's reactivity — a reactive copy would
 // re-trigger the option computed on every legend click — and re-apply it
-// whenever the option is re-applied, e.g. after a 柱状/折线 toggle.
+// whenever the option is re-applied, e.g. after a 柱状/折线 toggle or a
+// viewport re-initialization.
 let legendSelection = null
+
+const ENTER_ROOT_MARGIN = '100% 0px'
+const LEAVE_ROOT_MARGIN = '300% 0px'
+
+const findScrollContainer = (el) => {
+  if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return null
+  let current = el?.parentElement || null
+  while (current && current !== document.body && current !== document.documentElement) {
+    const { overflowY } = window.getComputedStyle(current)
+    if (overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay') {
+      return current
+    }
+    current = current.parentElement
+  }
+  return null
+}
 
 const toggleChartType = () => {
   const next = effectiveChartType.value === 'bar' ? 'line' : 'bar'
@@ -241,6 +263,10 @@ const exportCsv = () => {
 }
 
 const disposeChart = () => {
+  if (chartRefreshFrame && typeof window !== 'undefined') {
+    window.cancelAnimationFrame(chartRefreshFrame)
+    chartRefreshFrame = 0
+  }
   if (chartResizeObserver) {
     chartResizeObserver.disconnect()
     chartResizeObserver = null
@@ -250,6 +276,17 @@ const disposeChart = () => {
     chartInstance = null
   }
   appliedOption = null
+}
+
+const disconnectVisibilityObservers = () => {
+  if (enterObserver) {
+    enterObserver.disconnect()
+    enterObserver = null
+  }
+  if (leaveObserver) {
+    leaveObserver.disconnect()
+    leaveObserver = null
+  }
 }
 
 // Legend selection lives on the instance, so it must be re-applied on top of a
@@ -265,14 +302,33 @@ const withLegendSelection = (opt) => {
 
 const observeChartResize = (container) => {
   if (chartResizeObserver || typeof window === 'undefined' || typeof window.ResizeObserver === 'undefined') return
-  chartResizeObserver = new window.ResizeObserver(() => {
-    if (chartInstance) chartInstance.resize()
+  let lastWidth = null
+  let lastHeight = null
+  chartResizeObserver = new window.ResizeObserver((entries) => {
+    const entry = entries?.[entries.length - 1]
+    const rect = entry?.contentRect
+    if (!rect) return
+    const width = Math.round(rect.width)
+    const height = Math.round(rect.height)
+    // Skip the initial observation right after observe(): ECharts already sized
+    // the canvas at init time, and a redundant resize() triggers an extra draw.
+    if (lastWidth === null) {
+      lastWidth = width
+      lastHeight = height
+      return
+    }
+    if (width === lastWidth && height === lastHeight) return
+    lastWidth = width
+    lastHeight = height
+    if (width > 0 && height > 0 && chartInstance) {
+      chartInstance.resize()
+    }
   })
   chartResizeObserver.observe(container)
 }
 
 const refreshChart = async () => {
-  if (typeof window === 'undefined') return
+  if (typeof window === 'undefined' || !inView.value) return
   await nextTick()
   let echarts
   try {
@@ -280,9 +336,11 @@ const refreshChart = async () => {
   } catch (_error) {
     return
   }
-  if (unmounted) return
+  if (unmounted || !inView.value) return
   if (chartRefreshFrame) window.cancelAnimationFrame(chartRefreshFrame)
   chartRefreshFrame = window.requestAnimationFrame(() => {
+    chartRefreshFrame = 0
+    if (unmounted || !inView.value) return
     const container = chartCanvasRef.value
     const nextOption = option.value
     if (!container || !nextOption) return
@@ -290,6 +348,7 @@ const refreshChart = async () => {
     // the entry animation; that repeated redraw is what read as flicker.
     if (chartInstance && appliedOption === nextOption) return
     try {
+      const isReinit = !chartInstance && initializedOnce
       if (!chartInstance) {
         chartInstance = echarts.init(container, undefined, { renderer: 'canvas' })
         chartInstance.on?.('legendselectchanged', (params) => {
@@ -298,9 +357,14 @@ const refreshChart = async () => {
         observeChartResize(container)
       }
       // No clear() first: notMerge already replaces the option wholesale, and
-      // the extra blank frame it inserted was visible as a flash.
-      chartInstance.setOption(withLegendSelection(nextOption), { notMerge: true, lazyUpdate: false })
-      chartInstance.resize()
+      // the extra blank frame it inserted was visible as a flash. Disable entry
+      // animation when re-initializing a disposed offscreen chart.
+      let finalOption = withLegendSelection(nextOption)
+      if (isReinit) {
+        finalOption = { ...finalOption, animation: false }
+      }
+      chartInstance.setOption(finalOption, { notMerge: true, lazyUpdate: false })
+      initializedOnce = true
       appliedOption = nextOption
     } catch (_error) {
       // Swallow redraw failures and let the empty/error state remain visible.
@@ -308,13 +372,61 @@ const refreshChart = async () => {
   })
 }
 
+const observeChartVisibility = (container) => {
+  disconnectVisibilityObservers()
+  if (!container) {
+    inView.value = false
+    return
+  }
+  if (typeof window === 'undefined' || typeof window.IntersectionObserver !== 'function') {
+    inView.value = true
+    if (renderState.value === 'renderable' && option.value && !showDataTable.value) {
+      refreshChart()
+    }
+    return
+  }
+  inView.value = false
+  const root = findScrollContainer(container)
+  enterObserver = new window.IntersectionObserver(
+    (entries) => {
+      const entry = entries?.[entries.length - 1]
+      if (!entry?.isIntersecting || inView.value) return
+      inView.value = true
+      if (renderState.value === 'renderable' && option.value && !showDataTable.value) {
+        refreshChart()
+      }
+    },
+    { root, rootMargin: ENTER_ROOT_MARGIN }
+  )
+  leaveObserver = new window.IntersectionObserver(
+    (entries) => {
+      const entry = entries?.[entries.length - 1]
+      if (!entry || entry.isIntersecting || !inView.value) return
+      inView.value = false
+      disposeChart()
+    },
+    { root, rootMargin: LEAVE_ROOT_MARGIN }
+  )
+  enterObserver.observe(container)
+  leaveObserver.observe(container)
+}
+
+const syncVisibilityObserver = (container) => {
+  const next = container || null
+  if (next === observedContainer) return
+  observedContainer = next
+  observeChartVisibility(observedContainer)
+}
+
+watch(chartCanvasRef, syncVisibilityObserver, { flush: 'post' })
+
 // Identity comparison is enough now that the model and option keep a stable
 // identity for unchanged content; a deep watch would re-fire on every re-render.
 watch(
   () => [renderState.value, option.value, showDataTable.value],
   () => {
     if (renderState.value === 'renderable' && option.value && !showDataTable.value) {
-      refreshChart()
+      if (inView.value) refreshChart()
       return
     }
     disposeChart()
@@ -330,18 +442,18 @@ watch(
     viewMode.value = 'chart'
     typeOverride.value = ''
     legendSelection = null
+    initializedOnce = false
   }
 )
 
 onMounted(() => {
-  if (renderState.value === 'renderable' && option.value && !showDataTable.value) refreshChart()
+  syncVisibilityObserver(chartCanvasRef.value)
 })
 
 onBeforeUnmount(() => {
   unmounted = true
-  if (chartRefreshFrame && typeof window !== 'undefined') {
-    window.cancelAnimationFrame(chartRefreshFrame)
-  }
+  disconnectVisibilityObservers()
+  observedContainer = null
   if (imageCopiedTimer && typeof window !== 'undefined') {
     window.clearTimeout(imageCopiedTimer)
   }
