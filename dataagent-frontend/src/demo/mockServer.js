@@ -780,6 +780,25 @@ export const demoAdapter = async (config) => {
     return createResponse(config, handleDemoWidgetTopics(params))
   }
 
+  // 演示数据里没有知识条目：列表与注入预览都返回空结果，智能体页不再弹接口未实现。
+  if (method === 'get' && pathname === '/v1/nl2sql-admin/experiences') {
+    return createResponse(config, { items: [], total: 0 })
+  }
+
+  if (method === 'get' && pathname === '/v1/nl2sql-admin/experiences/injection-preview') {
+    return createResponse(config, {
+      items: [],
+      indexed_ids: [],
+      omitted_count: 0,
+      pending_count: 0,
+      eligible: false,
+      reason: '演示模式没有知识条目',
+      injection_enabled: false,
+      prompt: '',
+      digest_agent_id: params?.agent_id || ''
+    })
+  }
+
   if (method === 'get' && pathname === '/v1/nl2sql-admin/settings') {
     return createResponse(config, clone(demoProviderSettings))
   }
