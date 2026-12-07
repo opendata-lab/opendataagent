@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- 含图表的历史会话改为按视口懒初始化并释放远离视口的 ECharts 画布（重新进入时关闭动画并恢复图例与柱折切换状态），去除多余的 resize，柱状图超过 40 个类目改由 ECharts 自动抽稀标签；Widget 去掉消息列表深度监听并复用带缓存的 `MarkdownText`，缓解长会话卡顿与内存增长。见[设计](docs/design/2026-12-07-chart-render-performance-design.md)。
 - 图表技能：`--input` 传裸行数组时报“输入中缺少 rows”，现按 SKILL.md 约定接受。
 - 前端 nginx 对入口页 `index.html` 返回 `Cache-Control: no-cache`，升级后浏览器不再继续使用缓存的旧页面（带 hash 的静态资源仍长期缓存）。
 - 智能体配置页的折叠分组（可见范围、预设问题、沙箱工具、高级设置）展开后箭头转为朝下。
