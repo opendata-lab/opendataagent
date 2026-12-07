@@ -339,7 +339,8 @@ summary::-webkit-details-marker {
   font-weight: 400;
 }
 details[open] > summary .readonly-label .icon,
-details[open] > summary .detail-value .icon {
+details[open] > summary .detail-value .icon,
+.advanced-details[open] > summary > .icon {
   transform: rotate(90deg);
 }
 .section-help {
