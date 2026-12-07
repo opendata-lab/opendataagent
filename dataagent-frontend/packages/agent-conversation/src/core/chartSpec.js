@@ -279,7 +279,7 @@ const buildAxisOption = (spec) => {
   // widget. combo is usually a time-series dual-axis trend (e.g. 30 days / monthly),
   // so it keeps ECharts auto thinning like line/area; forcing interval:0 there
   // would cram every x label and overlap in a 360px container.
-  const isCategoricalBar = spec.chart_type === 'bar'
+  const isCategoricalBar = spec.chart_type === 'bar' && spec.dataset.length <= 40
   const categoryAxis = {
     type: 'category',
     data: spec.dataset.map((row) => row[spec.x_field]),
