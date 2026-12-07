@@ -51,7 +51,7 @@
   - **图表文本解析在病态输入下是平方级**：`chartSpec.js` 的 `collectChartSpecRanges`。复测结果：8000 个未闭合的 chart_spec 对象耗时 1.5 s；正常回答中出现 8000 次 `chart_spec` 字样只需 133 ms，实际很少触发。
   - **漏斗图、饼图的图例在类目达到数千时是 O(n²)**：技能已限制饼图最多 8 类，只有手写契约时才会遇到。
   - **会话历史接口同时返回 `records` 和 `blocks`**，前端又多次复制图表数据，导致单条消息偏大。需要改后端接口，属于中等变更，可与上面的「会话历史分页加载」一起考虑。
-- **来源**：用户反馈与 Codex 排查，2026-12-07。
+- **来源**：用户反馈与 Codex 排查，2026-12-07。[设计](design/2026-12-07-chart-render-performance-design.md) · [实施计划](plans/2026-12-07-chart-render-performance-plan.md)
 
 ### 多实例部署时的流式文字直推
 
