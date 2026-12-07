@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from datetime import datetime
 from typing import Any
 
@@ -41,6 +42,7 @@ def choose_chart(
     preferred_chart_type: str = "",
     category_field: str = "",
     value_field: str = "",
+    value_fields: list[str] | None = None,
 ) -> tuple[str | None, str | None, list[str]]:
     if not rows:
         return None, None, []
@@ -59,16 +61,26 @@ def choose_chart(
         dimension_fields = [preferred_category] + [field for field in dimension_fields if field != preferred_category]
     if preferred_value and preferred_value in numeric_fields:
         numeric_fields = [preferred_value] + [field for field in numeric_fields if field != preferred_value]
+    if value_fields:
+        unknown = [field for field in value_fields if field not in numeric_fields]
+        if unknown:
+            raise ValueError(f"--value-fields 中的字段不存在或不是数值列：{', '.join(unknown)}；可用数值列：{', '.join(numeric_fields)}")
+        if preferred == "scatter":
+            # 散点图 x 轴也是数值列，保留在最前。
+            x_numeric = next((field for field in numeric_fields if field not in value_fields), None)
+            numeric_fields = ([x_numeric] if x_numeric else []) + list(value_fields)
+        else:
+            numeric_fields = list(value_fields)
 
     if preferred == "line":
         x_field = time_field or (dimension_fields[0] if dimension_fields else None)
         if x_field and numeric_fields:
-            return "line", x_field, numeric_fields[: min(3, len(numeric_fields))]
+            return "line", x_field, numeric_fields
         return None, None, []
 
     if preferred == "bar":
         if dimension_fields and numeric_fields:
-            return "bar", dimension_fields[0], numeric_fields[: min(3, len(numeric_fields))]
+            return "bar", dimension_fields[0], numeric_fields
         return None, None, []
 
     if preferred == "pie":
@@ -79,26 +91,26 @@ def choose_chart(
     if preferred == "area":
         x_field = time_field or (dimension_fields[0] if dimension_fields else None)
         if x_field and numeric_fields:
-            return "area", x_field, numeric_fields[: min(3, len(numeric_fields))]
+            return "area", x_field, numeric_fields
         return None, None, []
 
     if preferred == "scatter":
         # 散点图需要两个数值轴：x 为数值字段，y 为其余数值字段。
         if len(numeric_fields) >= 2:
-            return "scatter", numeric_fields[0], numeric_fields[1 : 1 + min(3, len(numeric_fields) - 1)]
+            return "scatter", numeric_fields[0], numeric_fields[1:]
         return None, None, []
 
     if preferred == "combo":
         # 组合双轴：首个数值走柱状/左轴，其余走折线/右轴。
         if dimension_fields and len(numeric_fields) >= 2:
             x_field = time_field or dimension_fields[0]
-            return "combo", x_field, numeric_fields[: min(3, len(numeric_fields))]
+            return "combo", x_field, numeric_fields
         return None, None, []
 
     if preferred == "radar":
         # 雷达图：每行作为一个指标轴，至少 3 个指标轴才有意义。
         if dimension_fields and numeric_fields and len(rows) >= 3:
-            return "radar", dimension_fields[0], numeric_fields[: min(3, len(numeric_fields))]
+            return "radar", dimension_fields[0], numeric_fields
         return None, None, []
 
     if preferred == "funnel":
@@ -116,12 +128,81 @@ def choose_chart(
         return "table", None, []
 
     if time_field and numeric_fields:
-        return "line", time_field, numeric_fields[: min(3, len(numeric_fields))]
+        return "line", time_field, numeric_fields
 
     if dimension_fields and numeric_fields:
-        return "bar", dimension_fields[0], numeric_fields[: min(3, len(numeric_fields))]
+        return "bar", dimension_fields[0], numeric_fields
 
     return None, None, []
+
+
+MAX_SERIES = 12
+PIVOT_CHART_TYPES = ("line", "bar", "area")
+
+
+def parse_field_list(raw: str) -> list[str]:
+    fields: list[str] = []
+    for item in str(raw or "").split(","):
+        field = item.strip()
+        if field and field not in fields:
+            fields.append(field)
+    return fields
+
+
+def pivot_rows(
+    rows: list[dict[str, Any]],
+    chart_type: str,
+    series_field: str,
+    category_field: str = "",
+    value_field: str = "",
+) -> tuple[str, list[str], list[dict[str, Any]]]:
+    """Turn a long table (x, series, value) into one row per x with a column per series value."""
+    if chart_type not in PIVOT_CHART_TYPES:
+        raise ValueError(f"--series-field 只支持 {'/'.join(PIVOT_CHART_TYPES)}，当前为 {chart_type or '未指定'}；请显式传 --chart-type")
+    fields = list(rows[0].keys())
+    if series_field not in fields:
+        raise ValueError(f"--series-field 字段不存在：{series_field}；可用字段：{', '.join(fields)}")
+    if category_field and (category_field not in fields or category_field == series_field):
+        raise ValueError(f"--x-field 必须是除 --series-field 以外的字段：{category_field}")
+    others = [f for f in fields if f not in (series_field, category_field)]
+    numeric_fields = [f for f in others if any(is_numeric(row.get(f)) for row in rows)]
+    dimension_fields = [f for f in others if f not in numeric_fields]
+    if category_field:
+        x_field = category_field
+    else:
+        x_field = next((f for f in dimension_fields if is_time_like(f, [row.get(f) for row in rows])), None) or (
+            dimension_fields[0] if dimension_fields else None
+        )
+    if not x_field:
+        raise ValueError("--series-field 需要另一个维度列作为 x 轴")
+    if value_field:
+        if value_field not in numeric_fields:
+            raise ValueError(f"--value-field 不存在或不是数值列：{value_field}")
+    elif len(numeric_fields) == 1:
+        value_field = numeric_fields[0]
+    else:
+        raise ValueError(f"--series-field 只能透视一个数值列，请用 --value-field 指定：{', '.join(numeric_fields) or '无数值列'}")
+
+    series_names: list[str] = []
+    by_x: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        name = str(row.get(series_field) if row.get(series_field) is not None else "")
+        if name not in series_names:
+            series_names.append(name)
+        x_value = row.get(x_field)
+        key = json.dumps(x_value, ensure_ascii=False, default=str)
+        target = by_x.setdefault(key, {x_field: x_value})
+        if name in target:
+            raise ValueError(f"{x_field}={x_value}、{series_field}={name} 出现多行，请先在查询中按这两列聚合")
+        target[name] = row.get(value_field)
+    if len(series_names) > MAX_SERIES:
+        raise ValueError(
+            f"{series_field} 有 {len(series_names)} 个取值，超过 {MAX_SERIES} 个系列上限；请先筛选或合并为“其他”，或改用表格"
+        )
+    if x_field in series_names:
+        raise ValueError(f"{series_field} 的取值与 x 轴字段同名：{x_field}")
+    dataset = [{x_field: item[x_field], **{name: item.get(name) for name in series_names}} for item in by_x.values()]
+    return x_field, series_names, dataset
 
 
 def resolve_columns(payload: dict[str, Any], rows: list[dict[str, Any]]) -> list[str]:
@@ -162,6 +243,8 @@ def main():
     parser.add_argument("--data", default="")
     parser.add_argument("--category-field", "--x-field", dest="category_field", default="")
     parser.add_argument("--value-field", "--y-field", dest="value_field", default="")
+    parser.add_argument("--value-fields", dest="value_fields", default="")
+    parser.add_argument("--series-field", dest="series_field", default="")
     parser.add_argument("--stack", dest="stack", action="store_true")
     args = parser.parse_args()
 
@@ -171,7 +254,8 @@ def main():
         payload: dict[str, Any] = {}
         if raw_input or input_file:
             loaded_payload = load_json_input(raw=raw_input, file_path=input_file)
-            payload = loaded_payload if isinstance(loaded_payload, dict) else {}
+            # SKILL.md 约定 --input 可以是行数组，也可以是含 rows 的对象。
+            payload = loaded_payload if isinstance(loaded_payload, dict) else {"rows": loaded_payload}
         rows = payload.get("rows") if isinstance(payload, dict) else None
         if not isinstance(rows, list):
             raw_data = str(args.data or "").strip()
@@ -201,12 +285,29 @@ def main():
             )
             return
 
-        chart_type, x_field, series_fields = choose_chart(
-            normalized_rows,
-            preferred_chart_type=preferred_chart_type,
-            category_field=str(args.category_field or "").strip(),
-            value_field=str(args.value_field or "").strip(),
-        )
+        series_field = str(args.series_field or "").strip()
+        if series_field:
+            x_field, series_fields, normalized_rows = pivot_rows(
+                normalized_rows,
+                preferred_chart_type,
+                series_field,
+                category_field=str(args.category_field or "").strip(),
+                value_field=str(args.value_field or "").strip(),
+            )
+            chart_type = preferred_chart_type
+        else:
+            chart_type, x_field, series_fields = choose_chart(
+                normalized_rows,
+                preferred_chart_type=preferred_chart_type,
+                category_field=str(args.category_field or "").strip(),
+                value_field=str(args.value_field or "").strip(),
+                value_fields=parse_field_list(args.value_fields),
+            )
+        if len(series_fields) > MAX_SERIES:
+            raise ValueError(
+                f"共有 {len(series_fields)} 个数值列可作为系列，超过 {MAX_SERIES} 个上限；"
+                "请用 --value-fields 选择要画的列、先在查询中聚合，或改用表格"
+            )
 
         if chart_type == "table" or preferred_chart_type == "table":
             columns = resolve_columns(payload, normalized_rows)

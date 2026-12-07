@@ -35,11 +35,20 @@ tools: [bash, read]
 "$DATAAGENT_PYTHON_BIN" "${SKILLS_ROOT_DIR}/chart-visualization/scripts/build_chart_spec.py" \
   --chart-type <bar|line|area|scatter|combo|radar|funnel|gauge|pie|table> \
   --input '<行数据 JSON>' \
-  [--title "<标题>"] [--x-field <维度字段>] [--y-field <度量字段>] [--stack]
+  [--title "<标题>"] [--x-field <维度字段>] [--y-field <度量字段>] \
+  [--value-fields <度量1,度量2,...>] [--series-field <拆分系列的维度字段>] [--stack]
 ```
 
 `--input` 接受两种形态：JSON 数组，或含 `rows` 字段的 JSON 对象。
 数据较大时改用 `--input-file <路径>`，避免命令行超长。
+
+系列：
+
+- 宽表（每个系列一列）默认画出全部数值列，最多 12 个系列；超过时脚本报错，不会截断。
+  只想画其中几列时用 `--value-fields` 指定，顺序即系列顺序。
+- 长表（例如 区域、月份、销售额 三列）用 `--series-field 区域` 按该列取值拆成多条线或多组柱，
+  仅支持 `line`、`bar`、`area`。数值列不止一个时用 `--y-field` 指定要画的那个。
+  同一 x 与系列值出现多行时脚本报错，需先在查询里按这两列聚合；取值超过 12 个时先筛选或合并为“其他”。
 
 ## 硬规则
 

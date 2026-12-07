@@ -15,7 +15,6 @@
     "dataset"
   ],
   "spec_hints": {
-    "min_indicators": 3,
-    "max_series": 3
+    "min_indicators": 3
   }
 }
