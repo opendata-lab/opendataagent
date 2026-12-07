@@ -146,13 +146,6 @@
   4. 补往返测试（导出→导入不带缓存且判为相同）与超限测试。
 - 来源：PR #8 合并前的导出验证与导入代码核对。
 
-### 图表不支持超过三个系列
-
-- **现状**（2026-11-05 核实）：上限在两处。图表模板 `.claude/skills/chart-visualization/assets/chart-template/line.json`、`area.json`、`scatter.json`、`radar.json` 写死 `"max_series": 3`，模型按模板只准备 3 个系列；即使传入更多，图表技能脚本 `.claude/skills/chart-visualization/scripts/build_chart_spec.py` 的 `choose_chart()` 对折线、柱状、面积、散点、组合、雷达图都用 `numeric_fields[: min(3, ...)]` 截取，最多 3 个系列；第 4 个及以后的数值列被静默丢弃，图上不提示，模型和用户都不知道数据少了，与系统提示“不得只截取部分数据”的要求冲突。另外两处相关限制：
-  - 命令行只有 `--value-field` 用来把一个字段排到最前，没有参数指定要画哪些系列；
-  - 只支持宽表（每个系列一列），不支持长表按某个维度列拆分系列（例如“各区域每月销售额”以 区域、月份、销售额 三列返回时，无法按区域画多条线）。
-- **要做**：同时去掉模板的 `max_series: 3` 和脚本里固定的 3 个上限（或改为可配置的较大上限），超出时明确报错或提示而不是静默丢弃；增加指定系列字段的参数和按维度拆分系列（长表透视）的能力；同步 `SKILL.md`、`reference/10-chart-spec-contract.md`、前端渲染（系列多时的配色与图例）和回归测试。来源：用户 2026-11-05 提出。
-
 ### 系统提示落库的后续
 
 - 管理端查看页面（接口 `GET /api/v1/dataagent/tasks/{task_id}/system-prompt` 已有）。
@@ -236,6 +229,7 @@
 
 ## 已完成
 
+- **图表不支持超过三个系列**（2026-12-07）：图表脚本去掉固定的 3 个系列，上限改为 12 个，超出时报错而不是静默丢弃；新增 `--value-fields` 选择系列、`--series-field` 把长表按维度拆成多个系列；`--input` 现在按 SKILL.md 的约定接受裸行数组；前端调色板扩到 12 色，系列多时图例移到底部可滚动，缺失值画成断点而不是 0。[设计](design/2026-12-07-chart-series-limit-design.md) · [计划](plans/2026-12-07-chart-series-limit-plan.md)
 - **管理端配置沙箱工具**（2026-12-03）：智能体配置页新增「沙箱工具」勾选分组，取代只能走接口设置 `sandbox_tools`。[设计](design/2026-12-03-runtime-allowed-tools-design.md)
 - **知识与记忆验证补全**（2026-11-27，[#95](https://github.com/opendata-lab/opendataagent/pull/95)）：只保留知识 PR 已合并，Codex 同日完成本地真实模型端到端验证（`~/.agents/handoffs/2026-11-27-codex-knowledge-verify/result.md`）：存量 memory 行迁移、无“记忆”菜单与 `/memories` 路由、目录命中与 `read`/`grep` 书本图标展示、每日总结产出待审核知识并按持久化来源助手归属。[设计](design/2026-11-19-experience-library-design.md) · [计划](plans/2026-11-19-experience-library-plan.md)
 

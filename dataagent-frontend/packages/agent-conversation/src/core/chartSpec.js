@@ -6,7 +6,19 @@ const AXIS_CHART_TYPES = new Set(['bar', 'line', 'area', 'combo'])
 const SINGLE_SERIES_TYPES = new Set(['pie', 'funnel', 'gauge'])
 // series.type 允许的 ECharts 系列类型
 const SERIES_TYPES = new Set(['bar', 'line', 'pie', 'scatter'])
-const DEFAULT_CHART_COLORS = ['#0f8c7b', '#f59e0b', '#3b82f6', '#ef4444', '#8b5cf6', '#14b8a6', '#f97316']
+// 12 colors to match the chart skill's series cap (MAX_SERIES in build_chart_spec.py).
+const DEFAULT_CHART_COLORS = [
+  '#0f8c7b', '#f59e0b', '#3b82f6', '#ef4444', '#8b5cf6', '#84cc16',
+  '#f97316', '#64748b', '#ec4899', '#0ea5e9', '#a16207', '#1e3a8a'
+]
+
+// Few series keep the compact top-right legend; more move to a scrolling
+// bottom row so they neither wrap over the title nor cover the plot.
+const MANY_SERIES = 3
+const seriesLegend = (spec) => (spec.series.length > MANY_SERIES
+  ? { type: 'scroll', bottom: 0, textStyle: { color: '#607185' } }
+  : { type: 'scroll', top: 8, right: 0, textStyle: { color: '#607185' } })
+const legendBottomSpace = (spec) => (spec.series.length > MANY_SERIES ? 36 : 0)
 
 const isPlainObject = (value) => value && typeof value === 'object' && !Array.isArray(value)
 
@@ -188,6 +200,8 @@ export const validateChartSpec = (specInput) => {
 }
 
 const toNumeric = (value) => {
+  // Missing values stay missing (a gap), never Number(null) === 0.
+  if (value === null || value === undefined || value === '') return null
   if (typeof value === 'number') return value
   const parsed = Number(value)
   return Number.isFinite(parsed) ? parsed : value
@@ -295,8 +309,8 @@ const buildAxisOption = (spec) => {
       axisPointer: { type: 'line', animation: false },
       valueFormatter: spec.unit ? (value) => `${value}${spec.unit}` : undefined
     },
-    legend: { top: 8, right: 0, textStyle: { color: '#607185' } },
-    grid: { left: 24, right: 16, top: spec.title ? 56 : 28, bottom: 40, containLabel: true },
+    legend: seriesLegend(spec),
+    grid: { left: 24, right: 16, top: spec.title ? 56 : 28, bottom: 40 + legendBottomSpace(spec), containLabel: true },
     xAxis: horizontal ? valueAxis : categoryAxis,
     yAxis,
     series: spec.series.map((series) => {
@@ -328,8 +342,8 @@ const buildScatterOption = (spec) => ({
     trigger: 'item',
     valueFormatter: spec.unit ? (value) => `${value}${spec.unit}` : undefined
   },
-  legend: { top: 8, right: 0, textStyle: { color: '#607185' } },
-  grid: { left: 24, right: 16, top: spec.title ? 56 : 28, bottom: 40, containLabel: true },
+  legend: seriesLegend(spec),
+  grid: { left: 24, right: 16, top: spec.title ? 56 : 28, bottom: 40 + legendBottomSpace(spec), containLabel: true },
   xAxis: { ...valueAxisOption(spec.x_field), name: spec.x_field },
   yAxis: valueAxisOption(spec.unit),
   series: spec.series.map((series) => ({
@@ -354,7 +368,7 @@ const buildRadarOption = (spec) => {
     color: spec.colors.length ? spec.colors : DEFAULT_CHART_COLORS,
     title: buildTitleOption(spec),
     tooltip: { trigger: 'item' },
-    legend: { top: 8, right: 0, textStyle: { color: '#607185' } },
+    legend: seriesLegend(spec),
     radar: {
       indicator: indicators,
       radius: '62%',

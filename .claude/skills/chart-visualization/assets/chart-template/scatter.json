@@ -15,7 +15,6 @@
     "dataset"
   ],
   "spec_hints": {
-    "x_field_must_be_numeric": true,
-    "max_series": 3
+    "x_field_must_be_numeric": true
   }
 }

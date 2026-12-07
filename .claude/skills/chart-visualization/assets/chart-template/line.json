@@ -16,7 +16,6 @@
     "dataset"
   ],
   "spec_hints": {
-    "max_series": 3,
     "time_order_required": true
   }
 }

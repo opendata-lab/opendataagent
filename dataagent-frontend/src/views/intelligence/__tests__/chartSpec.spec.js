@@ -639,4 +639,45 @@ describe('chartSpec', () => {
     expect(validation.valid).toBe(false)
     expect(validation.errors).toContain('funnel 类型必须且只能提供一个 series')
   })
+
+  it('keeps missing values as gaps and moves a long legend to a scrolling bottom row', () => {
+    const names = ['东', '西', '南', '北', '中', '港']
+    const renderModel = buildChartRenderModel({
+      kind: 'chart_spec',
+      version: 1,
+      chart_type: 'line',
+      title: '各区域月销售额',
+      x_field: 'month',
+      series: names.map((name) => ({ name, field: name, type: 'line' })),
+      dataset: [
+        { month: '2026-01', 东: 1, 西: 2, 南: 3, 北: 4, 中: 5, 港: 6 },
+        { month: '2026-02', 东: 2, 西: null, 南: 3, 北: 4, 中: 5, 港: 6 }
+      ],
+      error: null
+    })
+
+    expect(renderModel.state).toBe('renderable')
+    const { option } = renderModel
+    expect(option.series).toHaveLength(6)
+    expect(option.series[1].data).toEqual([2, null])
+    expect(option.legend).toMatchObject({ type: 'scroll', bottom: 0 })
+    expect(option.grid.bottom).toBeGreaterThan(40)
+    expect(new Set(option.color.slice(0, 12)).size).toBe(12)
+  })
+
+  it('keeps the compact top-right legend for up to three series', () => {
+    const renderModel = buildChartRenderModel({
+      kind: 'chart_spec',
+      version: 1,
+      chart_type: 'bar',
+      title: '对比',
+      x_field: 'k',
+      series: [{ name: 'a', field: 'a', type: 'bar' }, { name: 'b', field: 'b', type: 'bar' }],
+      dataset: [{ k: 'x', a: 1, b: 2 }],
+      error: null
+    })
+
+    expect(renderModel.option.legend).toMatchObject({ top: 8, right: 0 })
+    expect(renderModel.option.grid.bottom).toBe(40)
+  })
 })

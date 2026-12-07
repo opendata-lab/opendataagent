@@ -330,3 +330,106 @@ def test_gauge_chart_allows_missing_x_field():
     assert chart["chart_type"] == "gauge"
     assert "x_field" not in chart or not chart["x_field"]
     assert chart["series"][0]["field"] == "completion_rate"
+
+
+def _numeric_columns(count: int) -> dict:
+    return {f"m{index}": index for index in range(1, count + 1)}
+
+
+def test_wide_table_draws_every_numeric_column_up_to_the_cap():
+    payload = {"rows": [{"day": "2026-11-01", **_numeric_columns(5)}, {"day": "2026-11-02", **_numeric_columns(5)}]}
+
+    chart = _run_chart_spec(payload, "--chart-type", "line")
+
+    assert chart["error"] is None
+    assert [item["field"] for item in chart["series"]] == ["m1", "m2", "m3", "m4", "m5"]
+
+
+def test_more_series_than_the_cap_is_an_error_not_a_truncation():
+    payload = {"rows": [{"k": "x", **_numeric_columns(13)}]}
+
+    chart = _run_chart_spec(payload, "--chart-type", "bar")
+
+    assert chart["series"] == []
+    assert "13" in chart["error"] and "12" in chart["error"] and "--value-fields" in chart["error"]
+
+
+def test_value_fields_selects_and_orders_series():
+    payload = {"rows": [{"k": "x", "a": 1, "b": 2, "c": 3}]}
+
+    chart = _run_chart_spec(payload, "--chart-type", "bar", "--value-fields", "c,a")
+
+    assert [item["field"] for item in chart["series"]] == ["c", "a"]
+
+
+def test_value_fields_rejects_unknown_columns():
+    chart = _run_chart_spec({"rows": [{"k": "x", "a": 1}]}, "--chart-type", "bar", "--value-fields", "a,zz")
+
+    assert "zz" in chart["error"]
+
+
+def test_series_field_pivots_a_long_table_with_gaps_as_null():
+    rows = [
+        {"month": "2026-01", "region": "东", "sales": 1},
+        {"month": "2026-01", "region": "西", "sales": 2},
+        {"month": "2026-02", "region": "东", "sales": 3},
+    ]
+
+    chart = _run_chart_spec({"rows": rows}, "--chart-type", "line", "--series-field", "region")
+
+    assert chart["error"] is None
+    assert chart["x_field"] == "month"
+    assert [item["name"] for item in chart["series"]] == ["东", "西"]
+    assert chart["dataset"] == [
+        {"month": "2026-01", "东": 1, "西": 2},
+        {"month": "2026-02", "东": 3, "西": None},
+    ]
+
+
+def test_series_field_accepts_a_bare_row_array():
+    rows = [{"k": "a", "g": "x", "v": 1}, {"k": "a", "g": "y", "v": 2}]
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--chart-type", "bar", "--series-field", "g", "--input", json.dumps(rows)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    chart = json.loads(result.stdout)
+
+    assert chart["error"] is None
+    assert chart["dataset"] == [{"k": "a", "x": 1, "y": 2}]
+
+
+def test_series_field_rejects_duplicate_cells():
+    rows = [{"k": "a", "g": "x", "v": 1}, {"k": "a", "g": "x", "v": 2}]
+
+    chart = _run_chart_spec({"rows": rows}, "--chart-type", "bar", "--series-field", "g")
+
+    assert "聚合" in chart["error"]
+
+
+def test_series_field_needs_a_single_value_column():
+    rows = [{"k": "a", "g": "x", "v": 1, "w": 2}]
+
+    ambiguous = _run_chart_spec({"rows": rows}, "--chart-type", "bar", "--series-field", "g")
+    chosen = _run_chart_spec({"rows": rows}, "--chart-type", "bar", "--series-field", "g", "--y-field", "w")
+
+    assert "--value-field" in ambiguous["error"]
+    assert chosen["dataset"] == [{"k": "a", "x": 2}]
+
+
+def test_series_field_only_for_line_bar_area():
+    rows = [{"k": "a", "g": "x", "v": 1}]
+
+    chart = _run_chart_spec({"rows": rows}, "--chart-type", "pie", "--series-field", "g")
+
+    assert "line/bar/area" in chart["error"]
+
+
+def test_series_field_caps_distinct_series():
+    rows = [{"k": "a", "g": f"s{index}", "v": index} for index in range(13)]
+
+    chart = _run_chart_spec({"rows": rows}, "--chart-type", "line", "--series-field", "g")
+
+    assert "13" in chart["error"] and "12" in chart["error"]

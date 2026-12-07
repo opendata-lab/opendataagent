@@ -52,6 +52,8 @@
 - `chart_spec.dataset` 必须是传入的完整结果行集，不得抽样或只截取前 N 行；时间序列按完整时间范围渲染，前端可自行做标签抽稀，但不能丢数据点。
 - 如果输入数据已被 `has_more=true`、`truncated_by_size=true` 或 `error_code=result_truncated` 标记为不完整，不得生成图表；必须先把取数收敛到完整有界的结果，再重新生成 `chart_spec`。
 - 对比 / 趋势 / 占比场景，必须显式传 `--chart-type`。
+- 系列上限 12 个：宽表默认画出全部数值列，超过上限时脚本返回错误而不是截断；用 `--value-fields a,b,c` 显式选择系列。
+- 长表用 `--series-field <维度列>` 透视：输出的 `dataset` 每个 x 一行，每个系列取值一列（系列名即取值），缺失组合为 `null`；只支持 `line` / `bar` / `area`，数值列须唯一（多个时用 `--y-field` 指定），同一 (x, 系列值) 多行时报错要求先聚合。
 
 ## 前端渲染边界
 
@@ -63,4 +65,6 @@
 - `combo` 的 `series[].axis` 取 `left`/`right`，`series[].type` 取 `bar`/`line`。
 - `scatter` 的 `x_field` 必须是数值字段。
 - `dataset` 顺序由技能决定，前端按原顺序渲染。
+- 数值为 `null` 时前端画成断点，不当作 0。
+- 系列超过 3 个时图例移到底部并可滚动；调色板 12 色，与系列上限一致。
 - `version` 当前固定为 `1`。
