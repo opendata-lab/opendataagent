@@ -1436,12 +1436,12 @@ watch(
   font-family: 'IBM Plex Sans', 'PingFang SC', 'Hiragino Sans GB', sans-serif;
 }
 
+.v2-workbench.artifacts-open { grid-template-columns: 260px 1fr 340px; }
+
 @media (min-width: 1280px) {
   .v2-workbench { grid-template-columns: 300px 1fr; }
   .v2-workbench.artifacts-open { grid-template-columns: 300px 1fr 360px; }
 }
-
-.v2-workbench.artifacts-open { grid-template-columns: 260px 1fr 340px; }
 
 /* ── Conversation artifacts panel ────────────────────────────────────────── */
 .v2-artifacts-panel {
