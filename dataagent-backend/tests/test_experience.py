@@ -241,7 +241,6 @@ def mem_db(monkeypatch):
             review_decision TEXT,
             reviewed_at TEXT,
             original_proposal_json TEXT,
-            target_before_json TEXT,
             source_task_ids_json TEXT,
             digest_topic_id TEXT,
             status TEXT NOT NULL DEFAULT 'pending',
@@ -340,7 +339,6 @@ def test_migration_000050_revision_chain_schema_and_idempotency():
             "review_decision",
             "reviewed_at",
             "original_proposal_json",
-            "target_before_json",
         }
         assert expected_cols <= cols
         for removed_col in (
@@ -351,6 +349,7 @@ def test_migration_000050_revision_chain_schema_and_idempotency():
             "recheck_after",
             "load_tier",
             "superseded_by",
+            "target_before_json",
         ):
             assert removed_col not in cols
         topic_cols = {c["name"] for c in insp.get_columns("da_agent_topic")}
@@ -367,81 +366,6 @@ def test_migration_000050_revision_chain_schema_and_idempotency():
 
 
 # ---- Plan §1 unit/contract tests -----------------------------------------
-
-def test_publish_sanitization_blocks_credentials_pii_and_detail_rows(mem_db, monkeypatch, tmp_path):
-    from core import topic_files
-
-    bad_samples = [
-        ("phone", "联系客户 13812345678 确认口径"),
-        ("email", "联系 owner@company.com 获取权限"),
-        ("dsn", "使用 mysql://root:pass123@10.0.0.5:3306/prod 查询"),
-        ("api_key", "配置 sk-proj-abcdefghijklmnopqrstuvwxyz123456"),
-        ("internal_ip", "直连 192.168.10.25 节点"),
-        ("id_card", "身份证 110101199001011234 跳过"),
-        ("md_table", "| user | amt |\n| --- | --- |\n| u1 | 100 |\n| u2 | 200 |"),
-        ("json_rows", '样本 [{"user_id": 1, "amt": 10}, {"user_id": 2, "amt": 20}]'),
-        ("csv_rows", "user_id,name,amt\n1,张三,100\n2,李四,200"),
-    ]
-    # Admin create blocked for all sensitive patterns.
-    for label, text in bad_samples:
-        with pytest.raises(ValueError, match="sensitive content blocked"):
-            experience.create_experience(
-                title=f"bad-{label}",
-                when_text="查询时",
-                body=text,
-                scope="global",
-                agent_id=None,
-                updated_by="admin",
-            )
-
-    # Admin edit blocked when introducing sensitive data into existing clean entry.
-    clean = experience.create_experience(
-        title="干净条目",
-        when_text="查 GMV 时",
-        body="GMV 排除测试单与取消单。",
-        scope="global",
-        agent_id=None,
-        updated_by="admin",
-    )
-    with pytest.raises(ValueError, match="sensitive content blocked"):
-        experience.update_experience(clean["experience_id"], body="改成连 10.20.30.40 查明细")
-
-    # Digest candidate collection also blocks sensitive content in body or meta.evidence.
-    out = tmp_path / "candidates.json"
-    out.write_text(
-        json.dumps(
-            [
-                _sample_candidate(body="发现手机号 13987654321 属于测试账号"),
-                _sample_candidate(
-                    claim_key="bad_evidence",
-                    meta={"evidence": "密码 password=secret123 验证通过"},
-                ),
-                _sample_candidate(claim_key="good_clean"),
-            ],
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(topic_files, "safe_workspace_file", lambda tid, rel: out)
-    monkeypatch.setattr(
-        experience,
-        "get_topic_task_store",
-        lambda: SimpleNamespace(
-            get_topic=lambda tid: {
-                "topic_id": tid,
-                "agent_id": experience.DIGEST_AGENT_ID,
-                "digest_target_agent_id": AGENT,
-            }
-        ),
-    )
-    stored = experience.collect_candidates("topic_d1", "task_d1")
-    assert stored == 1
-    pending = experience.list_experiences(status="pending", agent_id=AGENT)["items"]
-    assert [p["claim_key"] for p in pending] == ["good_clean"]
-    # confidence and load_tier must never be persisted.
-    assert "confidence" not in (pending[0]["meta"] or {})
-    assert "load_tier" not in (pending[0]["meta"] or {})
-    assert "ontology_object_id" not in pending[0]
 
 
 def test_dedup_key_recomputes_on_subject_edit_and_suppresses_duplicates(mem_db, monkeypatch, tmp_path):
@@ -575,19 +499,18 @@ def test_review_actions_approve_reject_target_validation_and_snapshot_preservati
         user_id=7,
         updated_by="admin",
     )
-    # Proposal is preserved (NOT deleted), archived with review_decision='applied' and target_before_json.
+    # Proposal is preserved (NOT deleted), archived with review_decision='applied'.
     assert applied_proposal["status"] == "disabled"
     assert applied_proposal["review_decision"] == "applied"
     assert applied_proposal["reviewed_at"]
     assert applied_proposal["target_item"]["title"] == "新版 GMV 口径"
 
     row = mem_db.execute(
-        "SELECT original_proposal_json, target_before_json FROM da_agent_experience WHERE experience_id = ?",
+        "SELECT original_proposal_json FROM da_agent_experience WHERE experience_id = ?",
         (upd["experience_id"],),
     ).fetchone()
-    target_before = json.loads(row["target_before_json"])
-    assert target_before["title"] == "人工修订 GMV"
-    assert target_before["body"] == "旧版 GMV 说明。"
+    orig = json.loads(row["original_proposal_json"])
+    assert orig["title"] == "新版 GMV 口径"
 
     updated_target = experience.get_experience(target["experience_id"])
     assert updated_target["title"] == "新版 GMV 口径"
@@ -603,7 +526,7 @@ def test_review_actions_approve_reject_target_validation_and_snapshot_preservati
     }
     assert upd["experience_id"] in archived_ids
 
-    # Pending deprecate proposal: retiring disables target, archives proposal, and captures target_before_json.
+    # Pending deprecate proposal: retiring disables target and archives proposal.
     dep = experience.create_experience(
         title="废弃旧 GMV 口径",
         when_text="旧口径已废止",
@@ -628,11 +551,6 @@ def test_review_actions_approve_reject_target_validation_and_snapshot_preservati
     assert retired_prop["status"] == "disabled"
     assert retired_prop["review_decision"] == "retired"
     assert experience.get_experience(target["experience_id"])["status"] == "disabled"
-    dep_row = mem_db.execute(
-        "SELECT target_before_json FROM da_agent_experience WHERE experience_id = ?",
-        (dep["experience_id"],),
-    ).fetchone()
-    assert json.loads(dep_row["target_before_json"])["status"] == "active"
 
     # Targeting an already-disabled entry raises plain ValueError (HTTP 400).
     dep2 = experience.create_experience(
@@ -654,50 +572,6 @@ def test_review_actions_approve_reject_target_validation_and_snapshot_preservati
     assert rejected["status"] == "disabled"
     assert rejected["review_decision"] == "rejected"
     assert experience.get_experience(dep2["experience_id"]) is not None
-
-
-def test_artifact_expiration_cleanup(mem_db, monkeypatch, tmp_path):
-    from core import topic_workspace
-
-    monkeypatch.setattr(
-        topic_workspace,
-        "resolve_topic_workspace",
-        lambda tid: tmp_path / tid / "workspace",
-    )
-    now = utc_now()
-    old_ts = (now - timedelta(days=20)).strftime("%Y-%m-%d %H:%M:%S")
-    fresh_ts = (now - timedelta(days=3)).strftime("%Y-%m-%d %H:%M:%S")
-
-    mem_db.execute(
-        "INSERT INTO da_agent_topic (topic_id, agent_id, title, created_at) VALUES (?, ?, ?, ?)",
-        ("digest_old", experience.DIGEST_AGENT_ID, "old", old_ts),
-    )
-    mem_db.execute(
-        "INSERT INTO da_agent_topic (topic_id, agent_id, title, created_at) VALUES (?, ?, ?, ?)",
-        ("digest_fresh", experience.DIGEST_AGENT_ID, "fresh", fresh_ts),
-    )
-    mem_db.commit()
-
-    # Populate disk artifacts for both old and fresh digest topics.
-    for tid, content in (
-        ("digest_old", "task_keep_1"),
-        ("digest_fresh", "task_fresh_1"),
-    ):
-        ws = tmp_path / tid / "workspace"
-        (ws / "uploads").mkdir(parents=True, exist_ok=True)
-        (ws / "output").mkdir(parents=True, exist_ok=True)
-        (ws / "uploads" / "sessions-2026-11-15.md").write_text(content, encoding="utf-8")
-        (ws / "uploads" / experience.EXISTING_KNOWLEDGE_FILE).write_text("[]", encoding="utf-8")
-        (ws / experience.CANDIDATES_FILE).write_text("[]", encoding="utf-8")
-
-    # 14-day expiration cleans old digest topic artifacts, leaves fresh topic untouched.
-    cleanup = experience.cleanup_expired_digest_artifacts(retention_days=14, now=now)
-    assert cleanup["topics_cleaned"] == 1
-    assert cleanup["files_removed"] == 3
-    assert not (tmp_path / "digest_old" / "workspace" / "uploads" / "sessions-2026-11-15.md").exists()
-    assert not (tmp_path / "digest_old" / "workspace" / "uploads" / experience.EXISTING_KNOWLEDGE_FILE).exists()
-    assert not (tmp_path / "digest_old" / "workspace" / experience.CANDIDATES_FILE).exists()
-    assert (tmp_path / "digest_fresh" / "workspace" / "uploads" / "sessions-2026-11-15.md").exists()
 
 
 def test_admin_routes_filters_400_target_error_and_backward_compatibility(mem_db):
@@ -722,18 +596,6 @@ def test_admin_routes_filters_400_target_error_and_backward_compatibility(mem_db
     item = created.json()
     assert item["operation"] == "add"
     assert "version" not in item
-
-    # Sensitive content returns 400.
-    bad = client.post(
-        "/api/v1/nl2sql-admin/experiences",
-        json={
-            "scope": "global",
-            "title": "含敏感信息",
-            "when_text": "查订单时",
-            "body": "账号密码 password=supersecret",
-        },
-    )
-    assert bad.status_code == 400
 
     # Edit domain/subject works.
     ok_patch = client.patch(
@@ -919,14 +781,12 @@ def test_awaiting_approval_excluded_pagination_over_500_and_tail_budget_preserva
     assert "fixed_pre_agg_query" in section and "[重试修复]" in section
     assert "已按用户纠正后的口径重新计算" in section
     assert "- 用户评价：like" in section
-    # Parameterized SQL template preserved; table & chart_spec stripped; literals parameterized!
+    # SQL block preserved; table & chart_spec omitted.
     assert "```sql" in section
-    assert ":date" in section and ":id" in section
-    assert "2026-12-01" not in section and "12345678" not in section
     assert "张三" not in section and "chart_spec" not in section
 
 
-def test_pre_upload_sanitization_and_existing_knowledge_snapshot(mem_db, monkeypatch):
+def test_digest_uploads_sessions_and_existing_knowledge_snapshot(mem_db, monkeypatch):
     from core import agent_profile_service, task_submission_service, topic_files
 
     # Seed one active entry to verify existing_knowledge.json upload.
@@ -956,16 +816,16 @@ def test_pre_upload_sanitization_and_existing_knowledge_snapshot(mem_db, monkeyp
         (AGENT, in_day),
     )
     mem_db.execute(
-        "INSERT INTO da_agent_message (message_id, topic_id, task_id, sender_type, seq_id, content) VALUES ('ms1', 't_s', 'k_s', 'user', 1, '查客户 13812345678 和 alice@corp.com 的订单')",
+        "INSERT INTO da_agent_message (message_id, topic_id, task_id, sender_type, seq_id, content) VALUES ('ms1', 't_s', 'k_s', 'user', 1, '查询订单状态分布')",
     )
     mem_db.execute(
-        "INSERT INTO da_agent_message (message_id, topic_id, task_id, sender_type, seq_id, content) VALUES ('ms2', 't_s', 'k_s', 'assistant', 2, '连接 mysql://root:pwd@10.0.0.1/db 查询完毕')",
+        "INSERT INTO da_agent_message (message_id, topic_id, task_id, sender_type, seq_id, content) VALUES ('ms2', 't_s', 'k_s', 'assistant', 2, '查询完毕')",
     )
     mem_db.commit()
 
     sdk_records = [
-        {"seq_id": 1, "event_type": "tool.started", "data": {"tool_call_id": "c1", "tool_name": "run_sql", "input": {"sql": "SELECT phone, amt FROM orders WHERE phone = '13812345678' AND order_id = 987654321"}}},
-        {"seq_id": 2, "event_type": "tool.completed", "data": {"tool_call_id": "c1", "tool_name": "run_sql", "is_error": False, "output": {"columns": ["phone", "amt"], "rows": [{"phone": "13812345678", "amt": 500}, {"phone": "13900001111", "amt": 800}]}}},
+        {"seq_id": 1, "event_type": "tool.started", "data": {"tool_call_id": "c1", "tool_name": "run_sql", "input": {"sql": "SELECT order_status, COUNT(*) FROM orders GROUP BY order_status"}}},
+        {"seq_id": 2, "event_type": "tool.completed", "data": {"tool_call_id": "c1", "tool_name": "run_sql", "is_error": False, "output": "x" * 600}},
     ]
 
     uploads = {}
@@ -996,12 +856,8 @@ def test_pre_upload_sanitization_and_existing_knowledge_snapshot(mem_db, monkeyp
     assert experience.EXISTING_KNOWLEDGE_FILE in uploads
 
     sessions_md = uploads[f"sessions-{day.isoformat()}.md"]
-    assert "13812345678" not in sessions_md
-    assert "13900001111" not in sessions_md
-    assert "alice@corp.com" not in sessions_md
-    assert "mysql://root:pwd@10.0.0.1/db" not in sessions_md
-    assert "987654321" not in sessions_md
-    assert "已脱敏查询结果" in sessions_md
+    assert "SELECT order_status, COUNT(*) FROM orders" in sessions_md
+    assert "…（已截断）" in sessions_md
 
     existing_json = json.loads(uploads[experience.EXISTING_KNOWLEDGE_FILE])
     assert len(existing_json) == 1
@@ -1096,6 +952,8 @@ def test_collect_candidates_enforces_taxonomy_admission_and_domain_subject_targe
     assert "ontology_object_id" not in item
     assert item["targets"] == ["bi_dw.dws_trade_order_d", "bi_dw.dws_trade_order_d.order_status"]
     assert item["verified_by"] == "authoritative_doc"
+    assert "confidence" not in (item["meta"] or {})
+    assert "load_tier" not in (item["meta"] or {})
 
 
 # ---- Manual digest launcher & post-launch evaluation export tests --------
@@ -1136,11 +994,6 @@ def test_manual_digest_api_validation_and_admin_guard(mem_db, monkeypatch):
         "/api/v1/nl2sql-admin/experiences/digest-runs",
         json={"topic_ids": ["   ", ""]},
     ).status_code == 422
-    # > 20 unique topic_ids -> 422
-    assert client.post(
-        "/api/v1/nl2sql-admin/experiences/digest-runs",
-        json={"topic_ids": [f"t_{i}" for i in range(21)]},
-    ).status_code == 422
     # Future day in business timezone -> 422
     future_day = (datetime.now(get_business_tz()).date() + timedelta(days=1)).isoformat()
     assert client.post(
@@ -1159,7 +1012,7 @@ def test_manual_digest_api_validation_and_admin_guard(mem_db, monkeypatch):
     ).status_code == 422
 
 
-def test_manual_digest_by_day_cap_reruns_scheduler_off_and_enqueue_failure(mem_db, monkeypatch):
+def test_manual_digest_by_day_reruns_scheduler_off_and_enqueue_failure(mem_db, monkeypatch):
     from config import get_settings
     from core import agent_profile_service, task_submission_service, topic_files
 
@@ -1170,7 +1023,7 @@ def test_manual_digest_by_day_cap_reruns_scheduler_off_and_enqueue_failure(mem_d
     day_start, _ = business_day_bounds(day)
     in_day = (day_start + timedelta(hours=3)).astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")
 
-    # Seed 12 assistants with eligible tasks on `day` to test the max-10 cap.
+    # Seed 12 assistants with eligible tasks on `day` (no assistant cap).
     for i in range(12):
         aid = f"agent_{i:02d}"
         tid = f"topic_{i:02d}"
@@ -1246,21 +1099,20 @@ def test_manual_digest_by_day_cap_reruns_scheduler_off_and_enqueue_failure(mem_d
 
     client = _make_admin_client(monkeypatch, is_admin=True)
 
-    # 1. All-assistants run: 10 launched, 2 skipped with cap_exceeded.
+    # 1. All-assistants run launches all 12 assistants without cap.
     resp_all = client.post("/api/v1/nl2sql-admin/experiences/digest-runs", json={"day": "2026-12-08"})
     assert resp_all.status_code == 200
     body_all = resp_all.json()
-    assert len(body_all["runs"]) == 10
+    assert len(body_all["runs"]) == 12
+    assert body_all["skipped"] == []
     assert body_all["digest_agent_id"] == experience.DIGEST_AGENT_ID
-    assert [s["reason"] for s in body_all["skipped"]] == ["cap_exceeded", "cap_exceeded"]
-    assert {s["agent_id"] for s in body_all["skipped"]} == {"agent_10", "agent_11"}
     # Titles follow manual day format and never contain source conversation titles.
     for ct in created_topics:
         assert ct["title"].startswith(f"经验总结 · 助手{ct['digest_target_agent_id']} · 手动 2026-12-08 · ")
         assert "机密源标题" not in ct["title"]
         assert ct["digest_context"]["mode"] == "manual"
         assert ct["digest_context"]["day"] == "2026-12-08"
-        assert len(ct["digest_context"]["source_task_ids"]) == 1
+        assert len(ct["digest_context"]["source_topic_ids"]) == 1
 
     # 2. Deliberate re-run for same agent & day ALWAYS creates a new digest topic.
     resp_rerun = client.post(
@@ -1293,7 +1145,7 @@ def test_manual_digest_by_day_cap_reruns_scheduler_off_and_enqueue_failure(mem_d
     assert resp_fail.json()["skipped"] == [{"agent_id": "agent_01", "topic_id": None, "reason": "enqueue_failed"}]
 
 
-def test_manual_digest_by_topics_visibility_snapshot_and_sanitization(
+def test_manual_digest_by_topics_visibility_and_snapshot(
     mem_db, monkeypatch, tmp_path
 ):
     from core import agent_profile_service, task_submission_service, topic_files, topic_workspace
@@ -1438,31 +1290,28 @@ def test_manual_digest_by_topics_visibility_snapshot_and_sanitization(
         "topic_running_only": "no_eligible_tasks",
     }
 
-    # Verify uploaded session file sanitized PII and omitted running/after-cutoff tasks.
+    # Verify uploaded session file omitted running/after-cutoff tasks.
     uploaded_files = list((_ws("digest_manual_topic_1") / "uploads").glob("sessions-*.md"))
     assert len(uploaded_files) == 1
     md = uploaded_files[0].read_text(encoding="utf-8")
     assert "k_done" in md
     assert "k_running" not in md
     assert "k_future" not in md
-    assert "13812345678" not in md
-    assert "ops@corp.com" not in md
 
-    # Verify digest_context_json recorded source_task_ids.
+    # Verify digest_context_json recorded source_topic_ids.
     ctx_row = mem_db.execute(
         "SELECT digest_context_json FROM da_agent_topic WHERE topic_id = 'digest_manual_topic_1'"
     ).fetchone()
     ctx = json.loads(ctx_row["digest_context_json"])
-    assert ctx["source_task_ids"] == ["k_done"]
     assert ctx["source_topic_ids"] == ["topic_good"]
 
 
-def test_digest_runs_export_by_digest_day_original_proposal_target_before_counts_and_allowlist(
+def test_digest_runs_export_by_digest_day_original_proposal_and_final_state(
     mem_db, monkeypatch, tmp_path
 ):
     from core import topic_files
 
-    # Seed one active target for agent_sales so we also test update proposal export with target_before.
+    # Seed one active target for agent_sales so we also test update proposal export.
     existing_target = experience.create_experience(
         title="旧版指标说明",
         when_text="计算旧指标时",
@@ -1489,11 +1338,9 @@ def test_digest_runs_export_by_digest_day_original_proposal_target_before_counts
             experience.DIGEST_AGENT_ID,
             json.dumps({
                 "mode": "manual",
-                "selector": "day",
                 "day": "2026-12-05",
                 "run_day": "2026-12-05",
-                "source_task_ids": ["task_s1", "task_s2"],
-                "source_task_count": 2,
+                "source_topic_ids": ["topic_s1", "topic_s2"],
             }),
         ),
     )
@@ -1506,11 +1353,9 @@ def test_digest_runs_export_by_digest_day_original_proposal_target_before_counts
             experience.DIGEST_AGENT_ID,
             json.dumps({
                 "mode": "daily",
-                "selector": "day",
                 "day": "2026-12-09",
                 "run_day": "2026-12-09",
-                "source_task_ids": ["task_o1"],
-                "source_task_count": 1,
+                "source_topic_ids": ["topic_o1"],
             }),
         ),
     )
@@ -1569,7 +1414,7 @@ def test_digest_runs_export_by_digest_day_original_proposal_target_before_counts
     experience.update_experience(
         add_prop["experience_id"],
         user_id=77,
-        updated_by="secret_reviewer_name",
+        updated_by="reviewer",
         title="审核修订后标题",
         body="审核修订后正文，口径更精确。",
         status="active",
@@ -1577,14 +1422,14 @@ def test_digest_runs_export_by_digest_day_original_proposal_target_before_counts
     experience.update_experience(
         upd_prop["experience_id"],
         user_id=77,
-        updated_by="secret_reviewer_name",
+        updated_by="reviewer",
         title="审核定稿指标说明",
         status="active",
     )
 
     client = _make_admin_client(monkeypatch, is_admin=True)
 
-    # Filter by digest day 2026-12-05 (NOT created_at 2026-12-09!): selects dt_backfill, excludes dt_other.
+    # Filter by digest day 2026-12-05 (from digest_context, NOT created_at 2026-12-09!).
     res_day5 = client.get(
         "/api/v1/nl2sql-admin/experiences/digest-runs/export",
         params={"from": "2026-12-05", "to": "2026-12-05"},
@@ -1597,43 +1442,27 @@ def test_digest_runs_export_by_digest_day_original_proposal_target_before_counts
     assert run["target_agent_id"] == "agent_sales"
     assert run["mode"] == "manual"
     assert run["day"] == "2026-12-05"
-    assert run["source_task_count"] == 2
+    assert run["source_topic_ids"] == ["topic_s1", "topic_s2"]
     assert run["status"] == "finished"
-    assert run["counts"] == {
-        "generated": 4,
-        "stored": 2,
-        "validation_dropped": 1,
-        "deduplicated": 1,
-    }
+    assert "counts" not in run
     assert len(run["proposals"]) == 2
     by_pid = {p["proposal_id"]: p for p in run["proposals"]}
     exported_add = by_pid[add_prop["experience_id"]]
     # Original proposal preserved untouched despite admin edit + approval!
     assert exported_add["original_proposal"]["title"] == "原始提案标题"
     assert exported_add["original_proposal"]["body"] == "原始提炼正文，核对 M0 人数。"
-    assert exported_add["target_before"] is None
+    assert "target_before" not in exported_add
     assert exported_add["final_state"]["title"] == "审核修订后标题"
     assert exported_add["final_state"]["status"] == "active"
     assert exported_add["review_decision"] == "applied"
-    assert "reviews" not in exported_add
 
     exported_upd = by_pid[upd_prop["experience_id"]]
     assert exported_upd["operation"] == "update"
     assert exported_upd["original_proposal"]["title"] == "提案更新指标说明"
-    assert exported_upd["target_before"]["title"] == "旧版指标说明"
-    assert exported_upd["target_before"]["body"] == "旧版正文内容。"
     assert exported_upd["final_state"]["title"] == "审核定稿指标说明"
     assert exported_upd["review_decision"] == "applied"
 
-    # Field allowlist: NO reviewer identities, NO user_id, NO raw session records anywhere!
-    dumped = json.dumps(data, ensure_ascii=False)
-    assert "reviewer_user_id" not in dumped
-    assert "secret_reviewer_name" not in dumped
-    assert "updated_by" not in dumped
-    assert '"user_id"' not in dumped
-    assert '"sources"' not in dumped
-
-    # Filter by 2026-12-09 excludes dt_backfill (even though its created_at is 2026-12-09!) and includes dt_other.
+    # Filter by 2026-12-09 excludes dt_backfill and includes dt_other.
     res_day9 = client.get(
         "/api/v1/nl2sql-admin/experiences/digest-runs/export",
         params={"from": "2026-12-09", "to": "2026-12-09"},

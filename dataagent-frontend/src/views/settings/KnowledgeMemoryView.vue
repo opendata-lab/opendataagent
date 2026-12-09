@@ -165,7 +165,7 @@
                 :label="agent.name"
                 :value="agent.agent_id"
               />
-              <el-option label="全部助手（单次最多 10 个助手）" :value="ALL_ASSISTANTS_VALUE" />
+              <el-option label="全部助手" :value="ALL_ASSISTANTS_VALUE" />
             </el-select>
           </el-form-item>
         </template>
@@ -175,10 +175,10 @@
               v-model="digestTopicsInput"
               type="textarea"
               :rows="4"
-              placeholder="粘贴会话 ID，支持换行、空格或逗号分隔（最多 20 条）"
+              placeholder="粘贴会话 ID，支持换行、空格或逗号分隔"
             />
-            <div class="digest-hint" :class="{ 'is-error': parsedDigestTopicIds.length > MAX_MANUAL_DIGEST_TOPICS }">
-              已识别 {{ parsedDigestTopicIds.length }} / {{ MAX_MANUAL_DIGEST_TOPICS }} 条（自动去重）
+            <div class="digest-hint">
+              已识别 {{ parsedDigestTopicIds.length }} 条（自动去重）
             </div>
           </el-form-item>
         </template>
@@ -233,7 +233,6 @@ import ExperienceDrawer from '@/components/experience/ExperienceDrawer.vue'
 import { entryForm, entryPayload } from '@/components/experience/entryForm'
 import {
   DIGEST_AGENT_ID,
-  MAX_MANUAL_DIGEST_TOPICS,
   defaultExportDateRange,
   defaultYesterdayDate,
   digestConversationLocation,
@@ -292,7 +291,7 @@ const canSubmitManualDigest = computed(() => {
   if (digestMode.value === 'day') {
     return Boolean(digestDay.value && digestAgentTarget.value)
   }
-  return parsedDigestTopicIds.value.length > 0 && parsedDigestTopicIds.value.length <= MAX_MANUAL_DIGEST_TOPICS
+  return parsedDigestTopicIds.value.length > 0
 })
 let sequence = 0
 let timer
@@ -540,7 +539,6 @@ onBeforeUnmount(() => {
 .library-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; padding: 0 0 12px; }
 .head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .digest-hint { margin-top: 6px; font-size: 12px; color: #64748b; }
-.digest-hint.is-error { color: #dc2626; }
 .digest-result { margin-top: 16px; padding-top: 12px; border-top: 1px solid #eef2f8; }
 .digest-result-group + .digest-result-group { margin-top: 12px; }
 .digest-result h4 { margin: 0 0 8px; font-size: 13px; font-weight: 600; color: #1f2d3d; }

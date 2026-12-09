@@ -1,13 +1,11 @@
 import { conversationLocation } from '@/router/agentContext'
 
 export const DIGEST_AGENT_ID = 'agent_experience_digest'
-export const MAX_MANUAL_DIGEST_TOPICS = 20
 
 export const SKIP_REASON_LABELS = Object.freeze({
   no_eligible_tasks: '没有符合条件的已完成任务',
   not_found: '会话不存在或不可见',
   digest_topic: '总结会话本身不可再总结',
-  cap_exceeded: '超出单次最多 10 个助手上限',
   enqueue_failed: '入队失败，请稍后重试'
 })
 

@@ -48,8 +48,7 @@ def upgrade() -> None:
             sa.Column("meta_json", _MEDIUMTEXT, nullable=True, comment="结构化证据、适用范围与子字段 JSON"),
             sa.Column("review_decision", sa.String(24), nullable=True, comment="applied | retired | rejected"),
             sa.Column("reviewed_at", sa.DateTime(), nullable=True, comment="审核处理时间（UTC）"),
-            sa.Column("original_proposal_json", _MEDIUMTEXT, nullable=True, comment="总结入库时捕获的脱敏原始提案快照 JSON"),
-            sa.Column("target_before_json", _MEDIUMTEXT, nullable=True, comment="update/deprecate 审批前目标条目快照 JSON"),
+            sa.Column("original_proposal_json", _MEDIUMTEXT, nullable=True, comment="总结入库时捕获的原始提案快照 JSON"),
         ]
         for col in new_columns:
             if col.name not in existing_columns:
@@ -76,7 +75,7 @@ def upgrade() -> None:
                     "digest_context_json",
                     _MEDIUMTEXT,
                     nullable=True,
-                    comment="知识总结运行上下文与统计 JSON（mode/day/run_day/source_task_ids/counts）",
+                    comment="知识总结运行上下文 JSON（mode/day/run_day/source_topic_ids）",
                 ),
             )
 

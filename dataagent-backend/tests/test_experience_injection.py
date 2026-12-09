@@ -259,7 +259,7 @@ def test_catalog_enforces_count_char_and_byte_budgets_while_all_files_written(tm
     assert byte_capped["omitted_count"] > 0
 
 
-def test_stable_filename_and_entry_text_sanitized_boundary():
+def test_stable_filename_and_entry_text_fields():
     # Filename depends solely on immutable experience_id, never on title/domain/subject.
     name_before = experience.experience_filename("exp_stable_1")
     assert name_before == experience.experience_filename("exp_stable_1")
@@ -272,7 +272,7 @@ def test_stable_filename_and_entry_text_sanitized_boundary():
         entry_type="fact",
         subtype="enum_mapping",
         when_text="查询订单状态时",
-        body="order_status 10=待支付，20=已支付。联系运维 foo@secret.com 或 13812345678",
+        body="order_status 10=待支付，20=已支付。",
         source_task_ids=["task_secret_999"],
         digest_topic_id="topic_digest_secret",
         meta={
@@ -287,12 +287,9 @@ def test_stable_filename_and_entry_text_sanitized_boundary():
     rendered = experience.entry_text(item)
     assert "技术锚点：bi_dw.dws_trade_order_d, bi_dw.dws_trade_order_d.order_status" in rendered
     assert "复核提示：" not in rendered
-    # Raw task trajectory / digest metadata and PII must never leak into mounted body files.
+    # Raw task trajectory / digest metadata must not be rendered into mounted body files.
     assert "task_secret_999" not in rendered
     assert "topic_digest_secret" not in rendered
-    assert "foo@secret.com" not in rendered
-    assert "13812345678" not in rendered
-    assert "<email>" in rendered and "<phone>" in rendered
 
 
 def test_body_preserves_paragraphs_and_index_metadata_stays_on_one_line():

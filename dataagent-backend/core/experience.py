@@ -1,11 +1,11 @@
 """Knowledge library: daily digest, admin management, semantic catalog & two-layer injection.
 
 See docs/design/2026-12-09-knowledge-digest-design.md. The digest is an ordinary
-conversation of the built-in 经验总结 agent: the backend writes sanitized session
-records and the active knowledge snapshot into its workspace, the agent reads
-them with its skill and writes structured proposals to
-output/experience_candidates.json, and the backend stores those as pending
-knowledge when the task ends. Nothing takes effect until an admin approves it.
+conversation of the built-in 经验总结 agent: the backend writes session records
+and the active knowledge snapshot into its workspace, the agent reads them with
+its skill and writes structured proposals to output/experience_candidates.json,
+and the backend stores those as pending knowledge when the task ends. Nothing
+takes effect until an admin approves it.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ import json
 import logging
 import re
 import uuid
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -31,8 +31,6 @@ EXISTING_KNOWLEDGE_FILE = "existing_knowledge.json"
 
 MAX_TASKS_PER_DIGEST = 40
 MAX_ERROR_TASKS_PER_DIGEST = 5
-MAX_MANUAL_DIGEST_TOPICS = 20
-MAX_MANUAL_DIGEST_ASSISTANTS = 10
 MAX_CANDIDATES = 10
 MAX_CONTENT_CHARS = 20000
 MAX_DIGEST_CONTENT_CHARS = 1200
@@ -45,9 +43,6 @@ INJECTION_ROOT = f"/opt/skills/{INJECTION_FOLDER}"
 MAX_TASK_CHARS = 6500
 MAX_STEP_INPUT_CHARS = 1200
 MAX_STEP_OUTPUT_CHARS = 400
-MAX_STEP_ERROR_OR_SCHEMA_OUTPUT_CHARS = 1000
-MAX_ANSWER_TEMPLATE_CHARS = 1200
-DIGEST_ARTIFACT_RETENTION_DAYS = 14
 SDK_RECORD_PAGE_SIZE = 500
 SDK_RECORD_MAX_PAGES = 20
 
@@ -138,327 +133,6 @@ def manual_digest_title(
         return f"经验总结 · {label} · 手动 {day.isoformat()} · {short_id}"
     count = max(1, int(topic_count or 1))
     return f"经验总结 · {label} · 手动 指定会话 {count} 段 · {short_id}"
-
-
-# ---- sanitization & publish validation -----------------------------------
-
-_PEM_PRIVATE_KEY_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
-    re.S,
-)
-_DSN_RE = re.compile(
-    r"\b(?:mysql|postgres(?:ql)?|redis|rediss|mongodb(?:\+srv)?|amqp|amqps|jdbc:[a-z0-9_+-]+)://[^\s'\"`<>]+",
-    re.I,
-)
-_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}", re.I)
-_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
-_API_KEY_RE = re.compile(
-    r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b"
-)
-_SECRET_KV_RE = re.compile(
-    r"(?i)(\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|"
-    r"refresh[_-]?token|private[_-]?key|client[_-]?secret)\s*[:=]\s*)(['\"]?)([^\s'\",;}\]`]+)\2"
-)
-_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-_CN_PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
-_CN_ID_CARD_RE = re.compile(
-    r"(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)"
-)
-_LONG_ACCOUNT_RE = re.compile(r"(?<!\d)\d{16,19}(?!\d)")
-_PRIVATE_IP_RE = re.compile(
-    r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b"
-)
-
-_ISO_DATETIME_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?\b")
-_SINGLE_QUOTED_STR_RE = re.compile(r"'(?:[^'\\]|\\.|'')*'")
-_LONG_INT_ID_RE = re.compile(r"(?<![A-Za-z0-9_])\d{6,}(?![A-Za-z0-9_])")
-_TABLE_LINE = re.compile(r"^\s*\|.*\|\s*$")
-_TABLE_SEP_LINE = re.compile(r"^\s*\|[\s:\-|]+\|\s*$")
-_FENCE_WITH_LANG = re.compile(r"```([A-Za-z0-9_+-]*)\n(.*?)```", re.S)
-_FENCE = re.compile(r"```.*?```", re.S)
-_SCHEMA_HINT_RE = re.compile(
-    r"\b(?:SHOW\s+(?:CREATE\s+TABLE|TABLES|DATABASES|COLUMNS|FULL\s+COLUMNS|INDEX)|"
-    r"DESCRIBE\s+|DESC\s+[`A-Za-z0-9_.]+|EXPLAIN\s+|INFORMATION_SCHEMA|CREATE\s+TABLE\s+)",
-    re.I,
-)
-_ERROR_HINT_RE = re.compile(
-    r"(?:error|exception|traceback|errno|sqlstate|syntax error|unknown column|doesn't exist|permission denied|timeout|failed)",
-    re.I,
-)
-_PII_COLUMN_HINT_RE = re.compile(
-    r"(?:phone|mobile|tel|email|mail|id_card|idcard|ssn|passport|bank|card_no|"
-    r"customer_name|user_name|username|real_name|realname|address|ip_addr|account_no|password|token|secret)",
-    re.I,
-)
-_CODE_INPUT_KEYS = frozenset({"sql", "query", "command", "cmd", "script", "yaml", "code"})
-_ALLOWED_TEMPLATE_LANGS = frozenset({"sql", "bash", "sh", "shell", "yaml", "yml"})
-_JSON_RECORD_ARRAY_RE = re.compile(r"\[\s*\{[^\]]*\}\s*,\s*\{[^\]]*\}\s*\]", re.S)
-
-
-def _redact_credentials_and_pii(text: str) -> str:
-    value = _PEM_PRIVATE_KEY_RE.sub("<private_key>", text)
-    value = _DSN_RE.sub("<dsn>", value)
-    value = _BEARER_RE.sub("Bearer <token>", value)
-    value = _JWT_RE.sub("<jwt>", value)
-    value = _API_KEY_RE.sub("<api_key>", value)
-    value = _SECRET_KV_RE.sub(r"\1<secret>", value)
-    value = _EMAIL_RE.sub("<email>", value)
-    value = _CN_ID_CARD_RE.sub("<id_card>", value)
-    value = _CN_PHONE_RE.sub("<phone>", value)
-    value = _LONG_ACCOUNT_RE.sub("<account_no>", value)
-    value = _PRIVATE_IP_RE.sub("<internal_ip>", value)
-    return value
-
-
-def _parameterize_code(text: str) -> str:
-    """Replace concrete string/date/ID literals in SQL/shell/YAML templates with placeholders."""
-    value = _redact_credentials_and_pii(text)
-    value = _ISO_DATETIME_RE.sub(":date", value)
-
-    def _replace_quoted(match: re.Match[str]) -> str:
-        raw = match.group(0)
-        inner = raw[1:-1]
-        if inner in (":param", ":date", ":id", "<param>", "<id>"):
-            return raw
-        # Keep short SQL date format tokens like '%Y-%m-%d'.
-        if re.fullmatch(r"[%YmdHMS_/:.-]{2,16}", inner) and "%" in inner:
-            return raw
-        return "':param'"
-
-    value = _SINGLE_QUOTED_STR_RE.sub(_replace_quoted, value)
-    value = _LONG_INT_ID_RE.sub(":id", value)
-    return value
-
-
-def _looks_like_csv_detail(lines: list[str]) -> bool:
-    non_empty = [ln.strip() for ln in lines if ln.strip()]
-    if len(non_empty) < 3:
-        return False
-    first_commas = non_empty[0].count(",")
-    if first_commas < 2:
-        return False
-    matching = sum(1 for ln in non_empty[1:] if ln.count(",") == first_commas)
-    return matching >= 2
-
-
-def _strip_markdown_tables(text: str) -> str:
-    lines = text.splitlines()
-    out: list[str] = []
-    idx = 0
-    while idx < len(lines):
-        if _TABLE_LINE.match(lines[idx]):
-            start = idx
-            while idx < len(lines) and _TABLE_LINE.match(lines[idx]):
-                idx += 1
-            block = lines[start:idx]
-            if len(block) >= 2:
-                out.append("[明细表已省略]")
-            else:
-                out.extend(block)
-        else:
-            out.append(lines[idx])
-            idx += 1
-    return "\n".join(out)
-
-
-def _strip_json_record_arrays(text: str) -> str:
-    return _JSON_RECORD_ARRAY_RE.sub("[明细记录已省略]", text)
-
-
-def _is_scalar_aggregate(val: Any) -> bool:
-    return val is None or isinstance(val, (int, float, bool))
-
-
-def _sanitize_structured_output(obj: Any, *, allow_schema: bool) -> str | None:
-    """Summarize tabular/JSON query results without leaking business detail rows."""
-    if isinstance(obj, list):
-        if obj and all(isinstance(item, dict) for item in obj):
-            cols = list(obj[0].keys())
-            if allow_schema and not any(_PII_COLUMN_HINT_RE.search(str(c)) for c in cols):
-                return _redact_credentials_and_pii(json.dumps(obj[:30], ensure_ascii=False, default=str))
-            if len(obj) == 1 and cols and not any(_PII_COLUMN_HINT_RE.search(str(c)) for c in cols):
-                if all(_is_scalar_aggregate(v) for v in obj[0].values()):
-                    return _redact_credentials_and_pii(json.dumps(obj[0], ensure_ascii=False, default=str))
-            col_list = ", ".join(str(c) for c in cols[:20])
-            return f"[已脱敏查询结果：共 {len(obj)} 行，列：{col_list}]"
-        return None
-    if isinstance(obj, dict):
-        rows = obj.get("rows")
-        if isinstance(rows, list):
-            columns = obj.get("columns")
-            if isinstance(columns, list):
-                col_names = [str(c.get("name") if isinstance(c, dict) else c) for c in columns]
-            elif rows and isinstance(rows[0], dict):
-                col_names = [str(k) for k in rows[0].keys()]
-            else:
-                col_names = []
-            if allow_schema and not any(_PII_COLUMN_HINT_RE.search(c) for c in col_names):
-                return _redact_credentials_and_pii(json.dumps(obj, ensure_ascii=False, default=str))
-            # Single-row pure numeric/boolean aggregate check is safe to keep.
-            if (
-                len(rows) == 1
-                and col_names
-                and not any(_PII_COLUMN_HINT_RE.search(c) for c in col_names)
-            ):
-                row0 = rows[0]
-                if isinstance(row0, dict) and all(_is_scalar_aggregate(v) for v in row0.values()):
-                    return _redact_credentials_and_pii(
-                        json.dumps({"row_count": 1, "aggregate": row0}, ensure_ascii=False, default=str)
-                    )
-                if isinstance(row0, list) and len(row0) == len(col_names) and all(_is_scalar_aggregate(v) for v in row0):
-                    agg = dict(zip(col_names, row0))
-                    return _redact_credentials_and_pii(
-                        json.dumps({"row_count": 1, "aggregate": agg}, ensure_ascii=False, default=str)
-                    )
-            total = obj.get("row_count", len(rows))
-            col_text = ", ".join(col_names[:20]) if col_names else "未知"
-            return f"[已脱敏查询结果：共 {total} 行，列：{col_text}]"
-    return None
-
-
-def sanitize_for_knowledge(value: Any, *, mode: str = "text") -> Any:
-    """Unified pre-upload & pre-export whitelist/redaction pipeline.
-
-    Modes:
-    - ``text``: redacts credentials/DSNs/PII and strips markdown tables & JSON record arrays.
-    - ``code``: parameterizes SQL/shell/YAML literals and redacts credentials/PII.
-    - ``tool_input``: recursively sanitizes structured tool inputs (code-like keys parameterized).
-    """
-    if value is None:
-        return None
-    if isinstance(value, bool) or isinstance(value, (int, float)):
-        return value
-    if isinstance(value, list):
-        return [sanitize_for_knowledge(item, mode=mode) for item in value]
-    if isinstance(value, dict):
-        sanitized: dict[str, Any] = {}
-        for k, v in value.items():
-            key_str = str(k)
-            if mode == "tool_input" and key_str.lower() in _CODE_INPUT_KEYS:
-                sanitized[key_str] = sanitize_for_knowledge(v, mode="code")
-            else:
-                sanitized[key_str] = sanitize_for_knowledge(v, mode=mode)
-        return sanitized
-
-    text = str(value)
-    if mode == "code":
-        return _parameterize_code(text)
-    if mode == "tool_input":
-        return _parameterize_code(text)
-    # Default: prose text
-    cleaned = _redact_credentials_and_pii(text)
-    cleaned = _strip_markdown_tables(cleaned)
-    cleaned = _strip_json_record_arrays(cleaned)
-    return cleaned
-
-
-def _sanitize_tool_output(
-    *,
-    tool_input: Any,
-    output: Any,
-    is_error: bool,
-) -> tuple[str, int]:
-    """Sanitize a tool output and choose its character budget (1000 for errors/schema, 400 otherwise)."""
-    input_str = tool_input if isinstance(tool_input, str) else json.dumps(tool_input, ensure_ascii=False, default=str)
-    raw_str = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False, default=str)
-    is_schema = bool(_SCHEMA_HINT_RE.search(input_str) or _SCHEMA_HINT_RE.search(raw_str[:600]))
-    has_error = is_error or bool(_ERROR_HINT_RE.search(raw_str[:400]))
-    limit = MAX_STEP_ERROR_OR_SCHEMA_OUTPUT_CHARS if (has_error or is_schema) else MAX_STEP_OUTPUT_CHARS
-
-    # Parse JSON string outputs so we can intercept row payloads cleanly.
-    parsed: Any = output if isinstance(output, (dict, list)) else None
-    if parsed is None and isinstance(output, str):
-        stripped = output.strip()
-        if stripped and stripped[0] in "[{":
-            try:
-                parsed = json.loads(stripped)
-            except ValueError:
-                parsed = None
-
-    if parsed is not None:
-        summarized = _sanitize_structured_output(parsed, allow_schema=is_schema)
-        if summarized is not None:
-            return summarized, limit
-
-    # String / non-tabular output
-    cleaned = _redact_credentials_and_pii(raw_str)
-    if not is_schema:
-        cleaned = _strip_markdown_tables(cleaned)
-        cleaned = _strip_json_record_arrays(cleaned)
-        lines = cleaned.splitlines()
-        if _looks_like_csv_detail(lines):
-            cleaned = f"[已脱敏明细数据：共 {len([ln for ln in lines if ln.strip()])} 行]"
-    return cleaned, limit
-
-
-def find_sensitive_violations(value: Any, *, path: str = "") -> list[str]:
-    """Detect credentials, PII, or detail-row samples that must never be published into knowledge."""
-    violations: list[str] = []
-    if value is None or isinstance(value, (bool, int, float)):
-        return violations
-    if isinstance(value, list):
-        if len(value) >= 2 and all(isinstance(item, dict) and len(item) >= 2 for item in value):
-            violations.append(f"{path or 'value'}: contains tabular JSON record rows")
-            return violations
-        for idx, item in enumerate(value):
-            violations.extend(find_sensitive_violations(item, path=f"{path}[{idx}]"))
-        return violations
-    if isinstance(value, dict):
-        for k, v in value.items():
-            sub_path = f"{path}.{k}" if path else str(k)
-            violations.extend(find_sensitive_violations(v, path=sub_path))
-        return violations
-
-    text = str(value)
-    label = path or "content"
-    if _PEM_PRIVATE_KEY_RE.search(text):
-        violations.append(f"{label}: private key")
-    if _DSN_RE.search(text):
-        violations.append(f"{label}: connection DSN")
-    if _BEARER_RE.search(text) or _JWT_RE.search(text):
-        violations.append(f"{label}: auth token/JWT")
-    if _API_KEY_RE.search(text):
-        violations.append(f"{label}: API key")
-    if _SECRET_KV_RE.search(text):
-        violations.append(f"{label}: plaintext secret")
-    if _EMAIL_RE.search(text):
-        violations.append(f"{label}: email address")
-    if _CN_ID_CARD_RE.search(text):
-        violations.append(f"{label}: ID card number")
-    if _CN_PHONE_RE.search(text):
-        violations.append(f"{label}: phone number")
-    if _LONG_ACCOUNT_RE.search(text):
-        violations.append(f"{label}: account/card number")
-    if _PRIVATE_IP_RE.search(text):
-        violations.append(f"{label}: internal IP address")
-    if _JSON_RECORD_ARRAY_RE.search(text):
-        violations.append(f"{label}: embedded JSON detail rows")
-
-    # Reject markdown tables with >= 2 data rows (4+ table lines including header & separator).
-    lines = text.splitlines()
-    table_run = 0
-    has_sep = False
-    for line in lines:
-        if _TABLE_LINE.match(line):
-            table_run += 1
-            if _TABLE_SEP_LINE.match(line):
-                has_sep = True
-            if has_sep and table_run >= 4:
-                violations.append(f"{label}: embedded markdown detail table")
-                break
-        else:
-            table_run = 0
-            has_sep = False
-    if _looks_like_csv_detail(lines):
-        violations.append(f"{label}: embedded CSV detail rows")
-    return violations
-
-
-def assert_publishable_knowledge(payload: dict[str, Any]) -> None:
-    """Unified publish-time privacy gate used by both digest collection and admin writes."""
-    violations = find_sensitive_violations(payload)
-    if violations:
-        raise ValueError(f"sensitive content blocked: {'; '.join(violations[:5])}")
 
 
 # ---- taxonomy & dedup helpers --------------------------------------------
@@ -661,28 +335,6 @@ def _row_to_item(row: dict[str, Any]) -> dict[str, Any]:
         "updated_by": resolved_updater,
         "created_at": _safe_rfc3339(row.get("created_at")),
         "updated_at": _safe_rfc3339(row.get("updated_at")),
-    }
-
-
-def _snapshot_for_export(item: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "experience_id": item["experience_id"],
-        "title": item["title"],
-        "when_text": item["when_text"],
-        "body": item["body"],
-        "scope": item["scope"],
-        "agent_id": item["agent_id"],
-        "status": item["status"],
-        "domain": item.get("domain"),
-        "canonical_subject": item.get("canonical_subject"),
-        "claim_key": item.get("claim_key"),
-        "entry_type": item.get("entry_type"),
-        "subtype": item.get("subtype"),
-        "operation": item.get("operation", "add"),
-        "target_experience_id": item.get("target_experience_id"),
-        "meta": _allowlist_export_meta(item.get("meta")),
-        "source_task_ids": item.get("source_task_ids", []),
-        "review_decision": item.get("review_decision"),
     }
 
 
@@ -967,16 +619,6 @@ def create_experience(
         strict=strict_meta,
     )
 
-    assert_publishable_knowledge({
-        "title": title,
-        "when_text": when_text,
-        "body": body,
-        "domain": clean_domain,
-        "canonical_subject": clean_subject,
-        "claim_key": clean_claim_key,
-        "meta": clean_meta,
-    })
-
     dedup_key = compute_dedup_key(scope, agent_id, clean_subject, clean_claim_key)
     experience_id = _new_id("exp")
     original_proposal_json: str | None = None
@@ -1167,19 +809,9 @@ def _approve_update_proposal(
         "body",
         MAX_CONTENT_CHARS,
     )
-    assert_publishable_knowledge({
-        "title": fields["title"],
-        "when_text": cleaned_when,
-        "body": cleaned_body,
-        "domain": fields["domain"],
-        "canonical_subject": fields["canonical_subject"],
-        "claim_key": fields["claim_key"],
-        "meta": fields["meta"],
-    })
     new_dedup = compute_dedup_key(fields["scope"], fields["agent_id"], fields["canonical_subject"], fields["claim_key"])
     merged_sources = _merge_source_task_ids(target["source_task_ids"], current["source_task_ids"])
     meta_json = json.dumps(fields["meta"], ensure_ascii=False) if fields["meta"] is not None else None
-    target_before_json = json.dumps(_snapshot_for_export(target), ensure_ascii=False)
     now_dt = utc_now()
 
     cur.execute(
@@ -1209,7 +841,7 @@ def _approve_update_proposal(
             target["experience_id"],
         ),
     )
-    # Keep the proposal row with final applied fields and target_before_json for evaluation export.
+    # Keep the proposal row with its final applied fields for evaluation export.
     cur.execute(
         """
         UPDATE da_agent_experience
@@ -1217,7 +849,7 @@ def _approve_update_proposal(
             domain = %s, canonical_subject = %s, claim_key = %s,
             entry_type = %s, subtype = %s, dedup_key = %s, meta_json = %s,
             status = 'disabled', review_decision = 'applied', reviewed_at = %s,
-            target_before_json = %s, user_id = %s, updated_by = %s,
+            user_id = %s, updated_by = %s,
             updated_at = CURRENT_TIMESTAMP
         WHERE experience_id = %s
         """,
@@ -1233,7 +865,6 @@ def _approve_update_proposal(
             new_dedup,
             meta_json,
             now_dt,
-            target_before_json,
             uid,
             updated_by,
             current["experience_id"],
@@ -1250,7 +881,6 @@ def _approve_deprecate_proposal(
     updated_by: str,
 ) -> None:
     target = _load_active_target(cur, current, fields["scope"], fields["agent_id"])
-    target_before_json = json.dumps(_snapshot_for_export(target), ensure_ascii=False)
     now_dt = utc_now()
 
     cur.execute(
@@ -1265,11 +895,11 @@ def _approve_deprecate_proposal(
         """
         UPDATE da_agent_experience
         SET status = 'disabled', review_decision = 'retired', reviewed_at = %s,
-            target_before_json = %s, user_id = %s, updated_by = %s,
+            user_id = %s, updated_by = %s,
             updated_at = CURRENT_TIMESTAMP
         WHERE experience_id = %s
         """,
-        (now_dt, target_before_json, uid, updated_by, current["experience_id"]),
+        (now_dt, uid, updated_by, current["experience_id"]),
     )
 
 
@@ -1332,20 +962,6 @@ def _edit_experience(
     if "meta" in changes:
         updates.append("meta_json = %s")
         params.append(json.dumps(fields["meta"], ensure_ascii=False) if fields["meta"] is not None else None)
-
-    content_touched = any(
-        k in changes for k in ("title", "when_text", "body", "domain", "canonical_subject", "claim_key", "meta")
-    )
-    if content_touched or approving_add:
-        assert_publishable_knowledge({
-            "title": fields["title"],
-            "when_text": next_when,
-            "body": next_body if ("body" in changes or approving_add) else "",
-            "domain": fields["domain"],
-            "canonical_subject": fields["canonical_subject"],
-            "claim_key": fields["claim_key"],
-            "meta": fields["meta"],
-        })
 
     if any(k in changes for k in ("scope", "agent_id", "canonical_subject", "claim_key")):
         updates.append("dedup_key = %s")
@@ -1456,66 +1072,6 @@ def active_experiences_for(agent_id: str) -> list[dict[str, Any]]:
         conn.close()
 
 
-# ---- retention cleanup ---------------------------------------------------
-
-def _remove_digest_workspace_artifacts(topic_id: str) -> int:
-    """Remove uploaded session files, existing_knowledge.json, and candidates JSON from a digest workspace."""
-    from core.topic_workspace import resolve_topic_workspace
-
-    workspace = resolve_topic_workspace(topic_id)
-    if not workspace.is_dir():
-        return 0
-    removed = 0
-    uploads = workspace / "uploads"
-    if uploads.is_dir():
-        for candidate in list(uploads.glob("sessions-*.md")) + [uploads / EXISTING_KNOWLEDGE_FILE]:
-            if candidate.is_file():
-                try:
-                    candidate.unlink()
-                    removed += 1
-                except OSError:
-                    logger.warning("experience.cleanup.unlink_failed path=%s", candidate, exc_info=True)
-    cand_file = workspace / CANDIDATES_FILE
-    if cand_file.is_file():
-        try:
-            cand_file.unlink()
-            removed += 1
-        except OSError:
-            logger.warning("experience.cleanup.unlink_failed path=%s", cand_file, exc_info=True)
-    return removed
-
-
-def cleanup_expired_digest_artifacts(
-    *,
-    retention_days: int = DIGEST_ARTIFACT_RETENTION_DAYS,
-    now: datetime | None = None,
-) -> dict[str, int]:
-    """Delete digest workspace files older than `retention_days` while keeping sanitized DB entries."""
-    cutoff = (now or utc_now()) - timedelta(days=max(1, int(retention_days)))
-    conn = _connect()
-    try:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT topic_id FROM da_agent_topic
-                WHERE agent_id = %s AND created_at < %s
-                """,
-                (DIGEST_AGENT_ID, cutoff),
-            )
-            topic_ids = [str(row["topic_id"]) for row in cur.fetchall() or [] if row.get("topic_id")]
-    finally:
-        conn.close()
-
-    files_removed = 0
-    topics_cleaned = 0
-    for tid in topic_ids:
-        n = _remove_digest_workspace_artifacts(tid)
-        if n > 0:
-            topics_cleaned += 1
-            files_removed += n
-    return {"topics_scanned": len(topic_ids), "topics_cleaned": topics_cleaned, "files_removed": files_removed}
-
-
 # ---- semantic catalog & two-layer injection ------------------------------
 
 def experience_filename(experience_id: str) -> str:
@@ -1527,7 +1083,7 @@ def experience_file_path(experience_id: str) -> str:
 
 
 def entry_text(item: dict[str, Any]) -> str:
-    """Body layer file content: only sanitized shareable fields and technical anchors.
+    """Body layer file content: shareable fields and technical anchors.
 
     Never includes raw source_task_ids, source_ref trajectories, digest_topic_id, or user identifiers.
     """
@@ -1555,13 +1111,13 @@ def entry_text(item: dict[str, Any]) -> str:
         meta_parts.append(f"类型：{type_desc}")
     lines.append(" | ".join(meta_parts))
     if condition and condition != when_text:
-        lines.append(f"适用条件：{sanitize_for_knowledge(condition, mode='text')}")
+        lines.append(f"适用条件：{condition}")
     if checked_scope:
-        lines.append(f"验证范围：{sanitize_for_knowledge(checked_scope, mode='text')}")
+        lines.append(f"验证范围：{checked_scope}")
     if clean_targets:
         lines.append(f"技术锚点：{', '.join(clean_targets)}")
 
-    body = _redact_credentials_and_pii(str(item.get("body") or ""))
+    body = str(item.get("body") or "")
     return "\n".join(lines) + f"\n\n{body}\n"
 
 
@@ -1730,6 +1286,11 @@ def prepare_injection(items: list[dict[str, Any]], directory: Path) -> tuple[str
 
 # ---- session records & unified task selection ----------------------------
 
+_TABLE_LINE = re.compile(r"^\s*\|.*\|\s*$")
+_FENCE = re.compile(r"```([A-Za-z0-9_+-]*)\n?(.*?)```", re.S)
+_ALLOWED_TEMPLATE_LANGS = frozenset({"sql", "bash", "sh", "shell", "yaml", "yml"})
+
+
 def _clip(text: Any, limit: int) -> str:
     value = text if isinstance(text, str) else json.dumps(text, ensure_ascii=False, default=str)
     value = value.strip()
@@ -1737,40 +1298,14 @@ def _clip(text: Any, limit: int) -> str:
 
 
 def _answer_summary(content: str) -> str:
-    """Keep parameterized sql/bash/yaml template blocks (<=1200 chars), drop tables/charts/other code."""
-    raw = content or ""
-    template_budget = MAX_ANSWER_TEMPLATE_CHARS
+    """Keep sql/shell/yaml blocks; drop other code/chart blocks and markdown tables."""
+    def _keep_or_omit(match: re.Match[str]) -> str:
+        lang = match.group(1).strip().lower()
+        return match.group(0) if lang in _ALLOWED_TEMPLATE_LANGS else "[代码或图表已省略]"
 
-    def _replace_fence(match: re.Match[str]) -> str:
-        nonlocal template_budget
-        lang = str(match.group(1) or "").strip().lower()
-        body = str(match.group(2) or "").strip()
-        if lang in _ALLOWED_TEMPLATE_LANGS and body and template_budget > 0:
-            sanitized = sanitize_for_knowledge(body, mode="code")
-            clipped = _clip(sanitized, template_budget)
-            template_budget = max(0, template_budget - len(clipped))
-            return f"```{lang}\n{clipped}\n```"
-        return "[代码或图表已省略]"
-
-    with_templates = _FENCE_WITH_LANG.sub(_replace_fence, raw)
-    # Catch any fence without newline after ```
-    with_templates = _FENCE.sub(
-        lambda m: m.group(0) if any(m.group(0).lower().startswith(f"```{lang}\n") for lang in _ALLOWED_TEMPLATE_LANGS) else "[代码或图表已省略]",
-        with_templates,
-    )
-    kept = [line for line in with_templates.splitlines() if not _TABLE_LINE.match(line)]
-    # Sanitize prose outside allowed template blocks.
-    cleaned_parts: list[str] = []
-    pos = 0
-    joined = "\n".join(kept)
-    for m in _FENCE_WITH_LANG.finditer(joined):
-        if m.start() > pos:
-            cleaned_parts.append(sanitize_for_knowledge(joined[pos:m.start()], mode="text"))
-        cleaned_parts.append(m.group(0))
-        pos = m.end()
-    if pos < len(joined):
-        cleaned_parts.append(sanitize_for_knowledge(joined[pos:], mode="text"))
-    return _clip("".join(cleaned_parts), 1800)
+    cleaned = _FENCE.sub(_keep_or_omit, content or "")
+    kept = [line for line in cleaned.splitlines() if not _TABLE_LINE.match(line)]
+    return _clip("\n".join(kept), 1800)
 
 
 def _fetch_all_sdk_records(store, task_id: str) -> list[dict[str, Any]]:
@@ -1796,7 +1331,7 @@ def _fetch_all_sdk_records(store, task_id: str) -> list[dict[str, Any]]:
 
 
 def _structured_steps(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Build sanitized step entries, excluding awaiting_approval/not_executed from success & retry-fix pairing."""
+    """Build step entries, excluding awaiting_approval/not_executed from success & retry-fix pairing."""
     steps: list[dict[str, Any]] = []
     started: dict[str, dict[str, Any]] = {}
     had_prior_error = False
@@ -1808,8 +1343,7 @@ def _structured_steps(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         elif event in ("tool.completed", "tool.denied"):
             call = started.get(str(data.get("tool_call_id") or ""), {})
             name = str(data.get("tool_name") or call.get("tool_name") or "tool")
-            sanitized_input = sanitize_for_knowledge(call.get("input"), mode="tool_input")
-            input_text = _clip(sanitized_input, MAX_STEP_INPUT_CHARS)
+            input_text = _clip(call.get("input"), MAX_STEP_INPUT_CHARS)
 
             if event == "tool.completed" and (bool(data.get("awaiting_approval")) or bool(data.get("not_executed"))):
                 # Explicitly excluded from success evidence and [重试修复] pairing.
@@ -1821,12 +1355,7 @@ def _structured_steps(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
             failed = event == "tool.denied" or bool(data.get("is_error"))
             raw_output = data.get("reason") if event == "tool.denied" else data.get("output")
-            output_sanitized, output_limit = _sanitize_tool_output(
-                tool_input=call.get("input"),
-                output=raw_output,
-                is_error=failed,
-            )
-            output_text = _clip(output_sanitized, output_limit)
+            output_text = _clip(raw_output, MAX_STEP_OUTPUT_CHARS)
 
             if failed:
                 had_prior_error = True
@@ -1850,17 +1379,15 @@ def _structured_steps(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 })
         elif event == "run.retrying":
             had_prior_error = True
-            msg = sanitize_for_knowledge(data.get("error_message"), mode="text")
             steps.append({
                 "kind": "error",
-                "text": f"- 模型调用重试：{_clip(msg, 200)}",
+                "text": f"- 模型调用重试：{_clip(data.get('error_message'), 200)}",
             })
         elif event == "run.failed":
             had_prior_error = True
-            detail = sanitize_for_knowledge(data.get("detail") or data.get("message"), mode="text")
             steps.append({
                 "kind": "error",
-                "text": f"- 运行失败：{data.get('error_code') or ''} {_clip(detail, 400)}",
+                "text": f"- 运行失败：{data.get('error_code') or ''} {_clip(data.get('detail') or data.get('message'), 400)}",
             })
     return steps
 
@@ -1874,7 +1401,7 @@ def _format_task_section(index: int, task: dict[str, Any], records: list[dict[st
     status_label = "完成" if str(task.get("task_status") or "finished") == "finished" else "失败"
     raw_feedback = str(task.get("feedback") or "").strip().lower()
     feedback_label = raw_feedback if raw_feedback in ("like", "dislike") else "无"
-    question_clean = _clip(sanitize_for_knowledge(str(task.get("question") or ""), mode="text"), 800)
+    question_clean = _clip(str(task.get("question") or ""), 800)
     answer_clean = _answer_summary(str(task.get("answer") or ""))
 
     header_lines = [
@@ -1978,19 +1505,21 @@ def _group_tasks_by_topic(tasks: list[dict[str, Any]]) -> list[tuple[str, list[d
     return grouped
 
 
-_ERROR_SIGNAL_SQL = """(
-    (k.error_json IS NOT NULL AND k.error_json <> '' AND k.error_json <> '{}')
-    OR EXISTS (
-        SELECT 1 FROM da_agent_sdk_record r
-        WHERE r.task_id = k.task_id
-          AND (
-              r.event_type IN ('tool.denied', 'run.failed')
-              OR (
-                  r.event_type = 'tool.completed'
-                  AND (r.data LIKE '%%"is_error": true%%' OR r.data LIKE '%%"is_error":true%%')
-              )
+_SDK_ERROR_EXISTS_SQL = """EXISTS (
+    SELECT 1 FROM da_agent_sdk_record r
+    WHERE r.task_id = k.task_id
+      AND (
+          r.event_type IN ('tool.denied', 'run.failed')
+          OR (
+              r.event_type = 'tool.completed'
+              AND (r.data LIKE '%%"is_error": true%%' OR r.data LIKE '%%"is_error":true%%')
           )
-    )
+      )
+)"""
+
+_ERROR_SIGNAL_SQL = f"""(
+    (k.error_json IS NOT NULL AND k.error_json <> '' AND k.error_json <> '{{}}')
+    OR {_SDK_ERROR_EXISTS_SQL}
 )"""
 
 
@@ -2105,17 +1634,7 @@ def eligible_digest_tasks(
                            SELECT 1 FROM da_agent_sdk_record rt
                            WHERE rt.task_id = k.task_id AND rt.event_type IN ('tool.completed', 'tool.denied')
                        ) AS has_tool_call,
-                       EXISTS (
-                           SELECT 1 FROM da_agent_sdk_record re
-                           WHERE re.task_id = k.task_id
-                             AND (
-                                 re.event_type IN ('tool.denied', 'run.failed')
-                                 OR (
-                                     re.event_type = 'tool.completed'
-                                     AND (re.data LIKE '%%"is_error": true%%' OR re.data LIKE '%%"is_error":true%%')
-                                 )
-                             )
-                       ) AS has_error_signal
+                       {_SDK_ERROR_EXISTS_SQL} AS has_error_signal
                 FROM da_agent_task k
                 JOIN da_agent_topic t ON t.topic_id = k.topic_id
                 WHERE {' AND '.join(where)}
@@ -2216,12 +1735,11 @@ def build_session_records(agent_id: str, day: date) -> tuple[str, int]:
 
 
 def build_existing_knowledge_snapshot(agent_id: str) -> list[dict[str, Any]]:
-    """Build sanitized existing active knowledge snapshot for incremental digest deduplication."""
+    """Build active knowledge snapshot for incremental digest deduplication."""
     items = active_experiences_for(agent_id)
     snapshot: list[dict[str, Any]] = []
     for item in items:
         meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
-        body_sanitized = sanitize_for_knowledge(str(item.get("body") or ""), mode="text")
         snapshot.append({
             "experience_id": item["experience_id"],
             "scope": item["scope"],
@@ -2231,10 +1749,10 @@ def build_existing_knowledge_snapshot(agent_id: str) -> list[dict[str, Any]]:
             "entry_type": item.get("entry_type"),
             "subtype": item.get("subtype"),
             "targets": list(item.get("targets") or []),
-            "title": sanitize_for_knowledge(item["title"], mode="text"),
-            "when_text": sanitize_for_knowledge(item["when_text"], mode="text"),
+            "title": item["title"],
+            "when_text": item["when_text"],
             "verified_by": meta.get("verified_by"),
-            "body_preview": _clip(body_sanitized, 300),
+            "body_preview": _clip(str(item.get("body") or ""), 300),
         })
     return snapshot
 
@@ -2271,7 +1789,6 @@ async def _launch_digest_for_tasks(
     agent_id: str,
     tasks: list[dict[str, Any]],
     mode: str,
-    selector: str,
     day: date | None = None,
     cutoff: datetime | None = None,
     title: str | None = None,
@@ -2314,12 +1831,9 @@ async def _launch_digest_for_tasks(
     )
     digest_context = {
         "mode": mode,
-        "selector": selector,
         "day": day.isoformat() if day is not None else None,
         "run_day": run_day,
-        "source_task_ids": selected_task_ids,
         "source_topic_ids": selected_topic_ids,
-        "source_task_count": len(selected_task_ids),
     }
 
     existing_snapshot = build_existing_knowledge_snapshot(agent_id)
@@ -2405,7 +1919,6 @@ async def _start_digest(store, digest_agent: dict[str, Any], agent_id: str, day:
         agent_id=agent_id,
         tasks=eligible,
         mode="daily",
-        selector="day",
         day=day,
         title=title,
     )
@@ -2452,33 +1965,15 @@ async def start_manual_digest_runs(
     digest_agent = get_agent_profile(DIGEST_AGENT_ID)
     runs: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
-    grouped_tasks: dict[str, list[dict[str, Any]]] = {}
 
     if day is not None:
         clean_agent_id = str(agent_id or "").strip() or None
         tasks = eligible_digest_tasks(day=day, agent_id=clean_agent_id, cutoff=snapshot_cutoff)
-        for task in tasks:
-            eff_agent = str(task.get("agent_id") or "").strip()
-            if eff_agent and eff_agent != DIGEST_AGENT_ID:
-                grouped_tasks.setdefault(eff_agent, []).append(task)
-
-        if clean_agent_id is not None:
-            if clean_agent_id not in grouped_tasks:
-                skipped.append({"agent_id": clean_agent_id, "reason": "no_eligible_tasks"})
-                return {"runs": runs, "skipped": skipped, "digest_agent_id": DIGEST_AGENT_ID}
-            candidate_agents = [clean_agent_id]
-        else:
-            all_agents = sorted(grouped_tasks.keys())
-            candidate_agents = all_agents[:MAX_MANUAL_DIGEST_ASSISTANTS]
-            for overflow_aid in all_agents[MAX_MANUAL_DIGEST_ASSISTANTS:]:
-                skipped.append({"agent_id": overflow_aid, "reason": "cap_exceeded"})
-        selector = "day"
     else:
+        clean_agent_id = None
         normalized_topics = normalize_topic_ids(topic_ids or [])
         if not normalized_topics:
             raise ValueError("topic_ids must contain at least one topic_id")
-        if len(normalized_topics) > MAX_MANUAL_DIGEST_TOPICS:
-            raise ValueError(f"topic_ids cannot exceed {MAX_MANUAL_DIGEST_TOPICS}")
 
         valid_topic_ids: list[str] = []
         for tid in normalized_topics:
@@ -2500,18 +1995,17 @@ async def start_manual_digest_runs(
             if tid not in topics_with_eligible:
                 skipped.append({"topic_id": tid, "reason": "no_eligible_tasks"})
 
-        for task in tasks:
-            eff_agent = str(task.get("agent_id") or "").strip()
-            if eff_agent and eff_agent != DIGEST_AGENT_ID:
-                grouped_tasks.setdefault(eff_agent, []).append(task)
+    grouped_tasks: dict[str, list[dict[str, Any]]] = {}
+    for task in tasks:
+        eff_agent = str(task.get("agent_id") or "").strip()
+        if eff_agent and eff_agent != DIGEST_AGENT_ID:
+            grouped_tasks.setdefault(eff_agent, []).append(task)
 
-        all_agents = sorted(grouped_tasks.keys())
-        candidate_agents = all_agents[:MAX_MANUAL_DIGEST_ASSISTANTS]
-        for overflow_aid in all_agents[MAX_MANUAL_DIGEST_ASSISTANTS:]:
-            skipped.append({"agent_id": overflow_aid, "reason": "cap_exceeded"})
-        selector = "topic_ids"
+    if clean_agent_id is not None and clean_agent_id not in grouped_tasks:
+        skipped.append({"agent_id": clean_agent_id, "reason": "no_eligible_tasks"})
+        return {"runs": runs, "skipped": skipped, "digest_agent_id": DIGEST_AGENT_ID}
 
-    for aid in candidate_agents:
+    for aid in sorted(grouped_tasks.keys()):
         if not digest_agent:
             logger.warning("experience.digest.manual.no_agent agent_id=%s", DIGEST_AGENT_ID)
             skipped.append({"agent_id": aid, "reason": "enqueue_failed"})
@@ -2523,7 +2017,6 @@ async def start_manual_digest_runs(
                 agent_id=aid,
                 tasks=grouped_tasks[aid],
                 mode="manual",
-                selector=selector,
                 day=day,
                 cutoff=snapshot_cutoff,
             )
@@ -2578,51 +2071,11 @@ def _existing_dedup_keys(agent_id: str) -> tuple[set[str], set[str]]:
         conn.close()
 
 
-def _record_digest_collection_counts(
-    topic_id: str,
-    *,
-    generated: int,
-    stored: int,
-    validation_dropped: int,
-    deduplicated: int,
-) -> None:
-    """Persist per-run candidate collection stats onto the digest topic's digest_context_json."""
-    conn = _connect()
-    try:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT digest_context_json FROM da_agent_topic WHERE topic_id = %s",
-                (topic_id,),
-            )
-            row = cur.fetchone()
-            if not row:
-                return
-            raw_ctx = _safe_json_load(row.get("digest_context_json"))
-            ctx = dict(raw_ctx) if isinstance(raw_ctx, dict) else {}
-            prev = ctx.get("counts") if isinstance(ctx.get("counts"), dict) else {}
-            ctx["counts"] = {
-                "generated": int(prev.get("generated") or 0) + int(generated),
-                "stored": int(prev.get("stored") or 0) + int(stored),
-                "validation_dropped": int(prev.get("validation_dropped") or 0) + int(validation_dropped),
-                "deduplicated": int(prev.get("deduplicated") or 0) + int(deduplicated),
-            }
-            cur.execute(
-                "UPDATE da_agent_topic SET digest_context_json = %s WHERE topic_id = %s",
-                (json.dumps(ctx, ensure_ascii=False), topic_id),
-            )
-        conn.commit()
-    except Exception:
-        logger.warning("experience.digest.record_counts_failed topic_id=%s", topic_id, exc_info=True)
-    finally:
-        conn.close()
-
-
 def collect_candidates(topic_id: str, task_id: str) -> int:
     """Store validated digest proposals as `pending` (never auto-promoted/auto-applied).
 
-    Deduplicates strictly by `dedup_key` (scope + agent + canonical_subject + claim_key),
-    captures a sanitized original proposal snapshot per stored entry, and records
-    per-run generated / validation-dropped / deduplicated counts on the digest topic.
+    Deduplicates strictly by `dedup_key` (scope + agent + canonical_subject + claim_key)
+    and captures `original_proposal_json` per stored entry for later evaluation export.
     """
     from core.topic_files import safe_workspace_file
 
@@ -2643,44 +2096,34 @@ def collect_candidates(topic_id: str, task_id: str) -> int:
         return 0
 
     raw_items = items if isinstance(items, list) else []
-    generated = len(raw_items)
-    validation_dropped = max(0, generated - MAX_CANDIDATES)
-    deduplicated = 0
     pending_keys, active_keys = _existing_dedup_keys(target_agent)
     stored = 0
     for item in raw_items[:MAX_CANDIDATES]:
         if not isinstance(item, dict):
-            validation_dropped += 1
             continue
         content = str(item.get("body") or "").strip()
         if not content or len(content) > MAX_DIGEST_CONTENT_CHARS:
-            validation_dropped += 1
             continue
 
         operation = str(item.get("operation") or "").strip()
         if operation not in OPERATIONS:
-            validation_dropped += 1
             continue
 
         domain = str(item.get("domain") or "").strip()
         canonical_subject = str(item.get("canonical_subject") or "").strip()
         claim_key = str(item.get("claim_key") or "").strip()
         if not domain or not canonical_subject or not claim_key:
-            validation_dropped += 1
             continue
 
         sources = item.get("source_task_ids")
         if not isinstance(sources, list):
-            validation_dropped += 1
             continue
         source_ids = [str(s).strip() for s in sources if str(s or "").strip()][:20]
         if not source_ids:
-            validation_dropped += 1
             continue
 
         meta = item.get("meta")
         if not isinstance(meta, dict):
-            validation_dropped += 1
             continue
 
         proposal_scope = "agent"
@@ -2689,14 +2132,11 @@ def collect_candidates(topic_id: str, task_id: str) -> int:
         if operation in ("update", "deprecate"):
             target_exp_id = str(item.get("target_experience_id") or "").strip() or None
             if not target_exp_id:
-                validation_dropped += 1
                 continue
             target_row = get_experience(target_exp_id)
             if not target_row or target_row.get("status") != "active":
-                validation_dropped += 1
                 continue
             if target_row["scope"] == "agent" and target_row.get("agent_id") != target_agent:
-                validation_dropped += 1
                 continue
             proposal_scope = target_row["scope"]
             proposal_agent_id = target_row["agent_id"]
@@ -2706,7 +2146,6 @@ def collect_candidates(topic_id: str, task_id: str) -> int:
             dedup_key in pending_keys
             or (operation == "add" and dedup_key in active_keys)
         ):
-            deduplicated += 1
             continue
 
         try:
@@ -2736,24 +2175,13 @@ def collect_candidates(topic_id: str, task_id: str) -> int:
             if dedup_key:
                 pending_keys.add(dedup_key)
         except ValueError:
-            validation_dropped += 1
             continue
 
-    _record_digest_collection_counts(
-        topic_id,
-        generated=generated,
-        stored=stored,
-        validation_dropped=validation_dropped,
-        deduplicated=deduplicated,
-    )
     logger.info(
-        "experience.digest.collected topic_id=%s task_id=%s generated=%s stored=%s validation_dropped=%s deduplicated=%s",
+        "experience.digest.collected topic_id=%s task_id=%s stored=%s",
         topic_id,
         task_id,
-        generated,
         stored,
-        validation_dropped,
-        deduplicated,
     )
     return stored
 
@@ -2765,110 +2193,14 @@ def _digest_target_agent(topic: dict[str, Any]) -> str | None:
 
 # ---- post-launch evaluation export ---------------------------------------
 
-_TITLE_DAY_RE = re.compile(r"·\s*(?:手动\s+)?(\d{4}-\d{2}-\d{2})\b")
-_ALLOWED_EXPORT_META_KEYS = frozenset({
-    "verified_by",
-    "source_ref",
-    "checked_scope",
-    "applicability",
-    "targets",
-    "evidence",
-    "feedback_signal",
-    "fields",
-})
-_ALLOWED_EXPORT_SNAPSHOT_KEYS = (
-    "experience_id",
-    "proposal_id",
-    "operation",
-    "target_experience_id",
-    "scope",
-    "agent_id",
-    "status",
-    "domain",
-    "canonical_subject",
-    "claim_key",
-    "entry_type",
-    "subtype",
-    "title",
-    "when_text",
-    "body",
-    "source_task_ids",
-    "meta",
-    "review_decision",
-)
-
-
-def _allowlist_export_meta(meta: Any) -> dict[str, Any] | None:
-    if not isinstance(meta, dict):
-        return None
-    cleaned = {k: meta[k] for k in _ALLOWED_EXPORT_META_KEYS if k in meta}
-    return cleaned or None
-
-
-def _allowlist_export_snapshot(snapshot: Any) -> dict[str, Any] | None:
-    if not isinstance(snapshot, dict):
-        return None
-    out: dict[str, Any] = {}
-    for key in _ALLOWED_EXPORT_SNAPSHOT_KEYS:
-        if key not in snapshot:
-            continue
-        if key == "meta":
-            out["meta"] = _allowlist_export_meta(snapshot.get("meta"))
-        elif key == "source_task_ids":
-            raw_ids = snapshot.get("source_task_ids")
-            out["source_task_ids"] = [str(x) for x in raw_ids] if isinstance(raw_ids, list) else []
-        else:
-            out[key] = snapshot[key]
-    return out
-
-
-def _resolve_digest_topic_day(
-    row: dict[str, Any],
-    ctx: dict[str, Any] | None,
-) -> tuple[date | None, str | None, str]:
-    """Resolve ``(effective_run_date, digest_day_str, mode)`` without relying on topic creation time."""
-    mode = str((ctx or {}).get("mode") or "").strip()
-    raw_day = str((ctx or {}).get("day") or "").strip() or None
-    raw_run_day = str((ctx or {}).get("run_day") or "").strip() or None
-
-    if not mode:
-        title = str(row.get("title") or "")
-        mode = "manual" if "· 手动 " in title else "daily"
-
-    if raw_day:
+def _context_run_date(ctx: dict[str, Any]) -> date | None:
+    raw = ctx.get("day") or ctx.get("run_day")
+    if isinstance(raw, str) and raw.strip():
         try:
-            return date.fromisoformat(raw_day), raw_day, mode
+            return date.fromisoformat(raw.strip())
         except ValueError:
-            pass
-    if raw_run_day:
-        try:
-            return date.fromisoformat(raw_run_day), None, mode
-        except ValueError:
-            pass
-
-    title = str(row.get("title") or "")
-    match = _TITLE_DAY_RE.search(title)
-    if match:
-        parsed_str = match.group(1)
-        try:
-            return date.fromisoformat(parsed_str), parsed_str, mode
-        except ValueError:
-            pass
-
-    created = row.get("created_at")
-    if isinstance(created, datetime):
-        aware = created if created.tzinfo else created.replace(tzinfo=UTC)
-        fallback = aware.astimezone(get_business_tz()).date()
-        return fallback, None, mode
-    if isinstance(created, str) and created.strip():
-        try:
-            dt = datetime.fromisoformat(created.replace("Z", "+00:00"))
-            aware = dt if dt.tzinfo else dt.replace(tzinfo=UTC)
-            fallback = aware.astimezone(get_business_tz()).date()
-            return fallback, None, mode
-        except ValueError:
-            pass
-    return None, None, mode
+            return None
+    return None
 
 
 def export_digest_runs(
@@ -2877,12 +2209,7 @@ def export_digest_runs(
     to_day: date | None = None,
     agent_id: str | None = None,
 ) -> dict[str, Any]:
-    """Export digest runs, original proposals, target-before snapshots, and final states for evaluation.
-
-    Selects digest topics by their digest day / run day (not topic creation time),
-    reads directly from proposal rows in da_agent_experience, applies a strict field
-    allowlist, and omits raw session records and reviewer identities.
-    """
+    """Export digest runs with each proposal's original snapshot, final state, and review decision."""
     if from_day is not None and to_day is not None and from_day > to_day:
         raise ValueError("from date must be <= to date")
 
@@ -2898,8 +2225,8 @@ def export_digest_runs(
         with conn.cursor() as cur:
             cur.execute(
                 f"""
-                SELECT t.topic_id, t.title, t.digest_target_agent_id,
-                       t.current_task_status, t.digest_context_json, t.created_at
+                SELECT t.topic_id, t.digest_target_agent_id,
+                       t.current_task_status, t.digest_context_json
                 FROM da_agent_topic t
                 WHERE {' AND '.join(where)}
                 ORDER BY t.created_at DESC, t.topic_id DESC
@@ -2908,11 +2235,11 @@ def export_digest_runs(
             )
             topic_rows = list(cur.fetchall() or [])
 
-            selected_topics: list[tuple[date, dict[str, Any], dict[str, Any] | None, str | None, str]] = []
+            selected_topics: list[tuple[date, dict[str, Any], dict[str, Any]]] = []
             for row in topic_rows:
                 raw_ctx = _safe_json_load(row.get("digest_context_json"))
-                ctx = raw_ctx if isinstance(raw_ctx, dict) else None
-                eff_date, day_str, mode = _resolve_digest_topic_day(row, ctx)
+                ctx = raw_ctx if isinstance(raw_ctx, dict) else {}
+                eff_date = _context_run_date(ctx)
                 if eff_date is None:
                     if from_day is not None or to_day is not None:
                         continue
@@ -2921,7 +2248,7 @@ def export_digest_runs(
                     continue
                 if to_day is not None and eff_date > to_day:
                     continue
-                selected_topics.append((eff_date, row, ctx, day_str, mode))
+                selected_topics.append((eff_date, row, ctx))
 
             selected_topics.sort(key=lambda item: (item[0], str(item[1].get("topic_id") or "")), reverse=True)
             topic_ids = [str(item[1]["topic_id"]) for item in selected_topics]
@@ -2945,74 +2272,43 @@ def export_digest_runs(
         conn.close()
 
     exported_runs: list[dict[str, Any]] = []
-    for eff_date, row, ctx, day_str, mode in selected_topics:
+    for _eff_date, row, ctx in selected_topics:
         topic_id = str(row["topic_id"])
-        ctx_dict = ctx or {}
-        raw_counts = ctx_dict.get("counts") if isinstance(ctx_dict.get("counts"), dict) else {}
-        topic_prop_rows = proposals_by_topic.get(topic_id, [])
-
         exported_proposals: list[dict[str, Any]] = []
-        for prow in topic_prop_rows:
+        for prow in proposals_by_topic.get(topic_id, []):
             item = _row_to_item(prow)
-            pid = item["experience_id"]
             raw_original = _safe_json_load(prow.get("original_proposal_json"))
-            original_proposal = _allowlist_export_snapshot(
-                raw_original if isinstance(raw_original, dict) else {**item, "proposal_id": pid}
-            )
-            target_before = _allowlist_export_snapshot(_safe_json_load(prow.get("target_before_json")))
-            final_state = _allowlist_export_snapshot({
-                "status": item["status"],
-                "scope": item["scope"],
-                "agent_id": item["agent_id"],
-                "domain": item["domain"],
-                "canonical_subject": item["canonical_subject"],
-                "claim_key": item["claim_key"],
-                "entry_type": item["entry_type"],
-                "subtype": item["subtype"],
-                "title": item["title"],
-                "when_text": item["when_text"],
-                "body": item["body"],
-                "source_task_ids": item["source_task_ids"],
-                "meta": item["meta"],
-            })
             exported_proposals.append({
-                "proposal_id": pid,
+                "proposal_id": item["experience_id"],
                 "operation": item["operation"],
                 "target_experience_id": item["target_experience_id"],
-                "original_proposal": original_proposal,
-                "target_before": target_before,
-                "final_state": final_state,
+                "original_proposal": raw_original if isinstance(raw_original, dict) else None,
+                "final_state": {
+                    "status": item["status"],
+                    "scope": item["scope"],
+                    "agent_id": item["agent_id"],
+                    "domain": item["domain"],
+                    "canonical_subject": item["canonical_subject"],
+                    "claim_key": item["claim_key"],
+                    "entry_type": item["entry_type"],
+                    "subtype": item["subtype"],
+                    "title": item["title"],
+                    "when_text": item["when_text"],
+                    "body": item["body"],
+                    "source_task_ids": item["source_task_ids"],
+                    "meta": item["meta"],
+                },
                 "review_decision": item["review_decision"],
                 "reviewed_at": item["reviewed_at"],
             })
 
-        stored_count = int(raw_counts.get("stored")) if "stored" in raw_counts else len(exported_proposals)
-        validation_dropped = int(raw_counts.get("validation_dropped") or 0)
-        deduplicated = int(raw_counts.get("deduplicated") or 0)
-        generated = (
-            int(raw_counts.get("generated"))
-            if "generated" in raw_counts
-            else (stored_count + validation_dropped + deduplicated)
-        )
-        source_task_count = ctx_dict.get("source_task_count")
-        if source_task_count is None and isinstance(ctx_dict.get("source_task_ids"), list):
-            source_task_count = len(ctx_dict["source_task_ids"])
-
         exported_runs.append({
             "topic_id": topic_id,
             "target_agent_id": str(row.get("digest_target_agent_id") or "") or None,
-            "mode": mode,
-            "selector": str(ctx_dict.get("selector") or ("day" if day_str else "topic_ids")),
-            "day": day_str,
-            "run_day": eff_date.isoformat() if eff_date != date.min else None,
-            "source_task_count": int(source_task_count) if source_task_count is not None else None,
+            "mode": ctx.get("mode") or None,
+            "day": ctx.get("day") or None,
+            "source_topic_ids": ctx.get("source_topic_ids") or [],
             "status": str(row.get("current_task_status") or "unknown"),
-            "counts": {
-                "generated": generated,
-                "stored": stored_count,
-                "validation_dropped": validation_dropped,
-                "deduplicated": deduplicated,
-            },
             "proposals": exported_proposals,
         })
 

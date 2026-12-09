@@ -699,8 +699,8 @@ class DigestRunCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     day: Optional[str] = Field(default=None, description="业务日 YYYY-MM-DD（不可晚于今天）")
-    agent_id: Optional[str] = Field(default=None, description="仅按日总结时可选，省略表示全部助手（上限 10 个）")
-    topic_ids: Optional[List[str]] = Field(default=None, description="指定会话 ID 列表（去重后最多 20 条）")
+    agent_id: Optional[str] = Field(default=None, description="仅按日总结时可选，省略表示全部助手")
+    topic_ids: Optional[List[str]] = Field(default=None, description="指定会话 ID 列表")
 
     @model_validator(mode="after")
     def _validate_selector(self) -> "DigestRunCreateRequest":
@@ -720,8 +720,6 @@ class DigestRunCreateRequest(BaseModel):
                     normalized.append(tid)
             if not normalized:
                 raise ValueError("topic_ids must contain at least one topic_id")
-            if len(normalized) > 20:
-                raise ValueError("topic_ids must contain at most 20 unique topic_ids")
             self.topic_ids = normalized
         else:
             raw_day = str(self.day or "").strip()
@@ -752,7 +750,7 @@ class DigestRunAcceptedItem(BaseModel):
 class DigestRunSkippedItem(BaseModel):
     agent_id: Optional[str] = None
     topic_id: Optional[str] = None
-    reason: Literal["no_eligible_tasks", "not_found", "digest_topic", "cap_exceeded", "enqueue_failed"]
+    reason: Literal["no_eligible_tasks", "not_found", "digest_topic", "enqueue_failed"]
 
 
 class DigestRunCreateResponse(BaseModel):

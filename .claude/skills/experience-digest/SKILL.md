@@ -1,6 +1,6 @@
 ---
 name: experience-digest
-description: "内置知识总结助手专用：先读取存量知识快照 uploads/existing_knowledge.json，再分段读取脱敏后的会话记录 uploads/sessions-<日期>.md，从工具实测、权威文档与用户纠正确认中提炼强证据、按业务语义归类的增量候选知识（add/update/deprecate），写入 output/experience_candidates.json 供管理员审核。只在被要求总结会话记录时使用。"
+description: "内置知识总结助手专用：先读取存量知识快照 uploads/existing_knowledge.json，再分段读取会话记录 uploads/sessions-<日期>.md，从工具实测、权威文档与用户纠正确认中提炼强证据、按业务语义归类的增量候选知识（add/update/deprecate），写入 output/experience_candidates.json 供管理员审核。只在被要求总结会话记录时使用。"
 compatibility: "只读工作区文件、写 output/experience_candidates.json；不需要数据平台、MCP 或网络。"
 tools: [read, write]
 ---
@@ -47,10 +47,9 @@ tools: [read, write]
 - **表名、数据源、服务名、字段名只能写入 `meta.targets`**（用于检索与关联展示），**严禁**作为 `canonical_subject`。
 - `claim_key`（≤ 80 字）：该业务对象下的具体结论或方法标识（建议英文小写下划线，如 `monthly_new_buyer_retention`、`order_status_code_dict`），同一业务对象下不同方法/字典/规则必须使用不同 `claim_key`。
 
-## 4. 参数化与防污染规则
+## 4. 防污染与质量规则
 
-- **保留不变量，参数化变量**：SQL/Shell/YAML 模板中的具体日期、客户/订单 ID、过滤字面量须替换为 `:param`、`:date`、`<id>` 等占位符。
-- **严禁写入**：任何查询明细行、CSV/JSON 业务记录、具体客户名、手机号、邮箱、证件号、账号、内网 IP、密码/令牌/DSN 等敏感信息。
+- **不抄明细与凭据**：严禁将查询明细行、CSV/JSON 业务记录、具体客户名、手机号、邮箱、证件号、账号、IP 地址、密码/令牌/DSN 等单次任务明细或敏感信息写入知识，SQL/Shell/YAML 示例只保留可复用模板。
 - **宁缺毋滥**：只收对未来不同问题有复用价值、且有明确实证的条目；没有值得写的就输出空数组 `[]`，绝不凑数。
 
 ## 5. 增量三操作（`add` / `update` / `deprecate`）

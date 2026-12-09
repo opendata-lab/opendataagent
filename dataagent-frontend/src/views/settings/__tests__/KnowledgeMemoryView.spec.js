@@ -266,14 +266,14 @@ describe('Knowledge management page', () => {
 
     resolveRun({
       runs: [{ agent_id: 'a', topic_id: 'digest-topic-9', task_id: 'dtask-9', source_task_count: 3 }],
-      skipped: [{ agent_id: 'b', reason: 'cap_exceeded' }],
+      skipped: [{ agent_id: 'b', reason: 'no_eligible_tasks' }],
       digest_agent_id: 'digest-agent'
     })
     await submitPromise
     await flushPromises()
     expect(wrapper.vm.digestSubmitting).toBe(false)
     expect(wrapper.text()).toContain('共 3 个任务')
-    expect(wrapper.text()).toContain('超出单次最多 10 个助手上限')
+    expect(wrapper.text()).toContain('没有符合条件的已完成任务')
 
     // Link navigates to the digest conversation via conversationLocation.
     wrapper.vm.openDigestRun({ agent_id: 'a', topic_id: 'digest-topic-9' })
@@ -289,11 +289,11 @@ describe('Knowledge management page', () => {
     await wrapper.vm.submitManualDigest()
     expect(api.createExperienceDigestRuns).toHaveBeenLastCalledWith({ day: wrapper.vm.digestDay })
 
-    // Topic IDs mode: deduplicates input and blocks > 20 IDs.
+    // Topic IDs mode: deduplicates input without a topic count cap.
     wrapper.vm.digestMode = 'topics'
-    wrapper.vm.digestTopicsInput = Array.from({ length: 21 }, (_, idx) => `t_${idx}`).join('\n')
+    wrapper.vm.digestTopicsInput = Array.from({ length: 25 }, (_, idx) => `t_${idx}`).join('\n')
     await flushPromises()
-    expect(wrapper.vm.canSubmitManualDigest).toBe(false)
+    expect(wrapper.vm.canSubmitManualDigest).toBe(true)
 
     api.createExperienceDigestRuns.mockResolvedValueOnce({
       runs: [],

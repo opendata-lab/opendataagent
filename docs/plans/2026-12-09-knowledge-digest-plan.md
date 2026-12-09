@@ -4,30 +4,31 @@
 
 ## 0. 上线后评估（替代离线 A/B 门禁）
 
-- **评估方式**：取消独立 `tools/digest-ab/` 前置门禁；用户将版本部署至内网后，通过 `POST /api/v1/nl2sql-admin/experiences/digest-runs`（知识页「手动总结」按日期或指定会话、会话菜单「总结这段会话」）触发真实会话总结，经管理员审核后，使用「导出评估」或 `GET /api/v1/nl2sql-admin/experiences/digest-runs/export` 导出脱敏 JSON，交由 Claude 评估提炼质量（证据、分类、脱敏、去重）与审核结果（通过/编辑/拒绝）。
+- **评估方式**：取消独立 `tools/digest-ab/` 前置门禁；上线后，管理员通过 `POST /api/v1/nl2sql-admin/experiences/digest-runs`（知识页「手动总结」按日期或指定会话、会话菜单「总结这段会话」）触发真实会话总结，经管理员审核后，使用「导出评估」或 `GET /api/v1/nl2sql-admin/experiences/digest-runs/export` 导出 JSON（含运行信息及每条提案的 `original_proposal`、`final_state`、`review_decision`），交由 Claude 评估提炼质量与审核结果。
 - **范围说明**：复用正确率与探索性工具调用步数节省仍需留出回放验证，本次不做，记入 `docs/TODO.md`。
 
 ## 1. 数据库迁移、简化审批与接口扩展
 
 - **改动文件**：
-  - 迁移 `dataagent-backend/alembic/versions/20261209_000050_knowledge_digest_schema.py`（`down_revision = "20261203_000049"`）：在 `da_agent_experience` 增量可空/带默认值新增 `domain`、`canonical_subject`、`claim_key`、`entry_type`、`subtype`、`operation`、`target_experience_id`、`dedup_key`、`meta_json`、`review_decision`、`reviewed_at`、`original_proposal_json`、`target_before_json` 及索引（`(status, domain, canonical_subject)`、`(target_experience_id)`、`(scope, agent_id, dedup_key)`）；在 `da_agent_topic` 新增 `digest_context_json`。不建独立审核表，不加版本号/复核时间/指纹/本体预留列。
-  - `dataagent-backend/core/experience.py`：实现统一脱敏/发布校验 `sanitize_for_knowledge`、仅按 `(scope_key, canonical_subject, claim_key)` 的 `dedup_key` 去重（修改 `canonical_subject` 时同步重算 `dedup_key`）、拆分为小函数的审批/拒绝/编辑逻辑（目标不存在或非活跃返回 `400`，保留已审提案行并在 `update`/`deprecate` 时记录 `target_before_json`）、14 天总结工件过期清理；不引入自动晋升、并发锁或源会话删除传播。
+  - 迁移 `dataagent-backend/alembic/versions/20261209_000050_knowledge_digest_schema.py`（`down_revision = "20261203_000049"`）：在 `da_agent_experience` 增量可空/带默认值新增 `domain`、`canonical_subject`、`claim_key`、`entry_type`、`subtype`、`operation`、`target_experience_id`、`dedup_key`、`meta_json`、`review_decision`、`reviewed_at`、`original_proposal_json` 及索引（`(status, domain, canonical_subject)`、`(target_experience_id)`、`(scope, agent_id, dedup_key)`）；在 `da_agent_topic` 新增 `digest_context_json`。不建独立审核表，不加版本号/复核时间/指纹/本体预留列。
+  - `dataagent-backend/core/experience.py`：仅按 `(scope_key, canonical_subject, claim_key)` 的 `dedup_key` 去重（修改 `canonical_subject` 时同步重算 `dedup_key`）、拆分为小函数的审批/拒绝/编辑逻辑（目标不存在或非活跃返回 `400`，保留已审提案行与 `original_proposal_json`）、手动总结（无条数/助手数上限）与精简评估导出；不引入自动晋升、并发锁、自动脱敏、源会话删除传播或工件过期清理。
   - `dataagent-backend/models/schemas.py`、`dataagent-backend/api/admin_routes.py`：扩展 `domain`/`canonical_subject`/`entry_type`/`verified_by`/`operation`/`review_decision` 筛选与编辑及目录预览载荷，保持旧字段向后兼容。
-- **测试**：`dataagent-backend/tests/test_experience.py` 覆盖发布脱敏拦截（候选与管理员编辑）、`dedup_key` 区分同业务对象不同方法及修改 `canonical_subject` 重算与重试去重、跨作用域/不存在或已停用目标返回 `400`、已审提案保留及 `original_proposal_json`/`target_before_json` 导出、14 天工件清理。
+- **测试**：`dataagent-backend/tests/test_experience.py` 覆盖 `dedup_key` 区分同业务对象不同方法及修改 `canonical_subject` 重算与重试去重、跨作用域/不存在或已停用目标返回 `400`、已审提案保留及 `original_proposal`/`final_state`/`review_decision` 导出。
 
-## 2. 隐私白名单上传、统一入选与新 `SKILL.md`
+## 2. 统一入选、提取与新 `SKILL.md`
 
+- **隐私边界**：本次不做自动脱敏，候选由管理员审核。
 - **改动文件**：
-  - `dataagent-backend/core/experience.py`：抽出统一入选查询 `eligible_digest_tasks(day)` 供 `agents_with_tasks`、每日总结与手动总结共用（覆盖 `finished`、`error` 报错任务与当日 `feedback_at`）；分页读取完整 SDK 记录；`_steps` 识别 `awaiting_approval`/`not_executed` 并排除出成功证据；上传 `sessions-*.md` 与 `existing_knowledge.json`（含存量 `domain`、`canonical_subject`、`targets`）前执行白名单参数化与脱敏；截断前为问题、决定性校验/最后修复与最终纠正预留预算；`collect_candidates` 接收模型提议的 `domain` + `canonical_subject`（无 `confidence` 与 `load_tier`），全部落为 `pending`。
+  - `dataagent-backend/core/experience.py`：抽出统一入选查询 `eligible_digest_tasks(day)` 供 `agents_with_tasks`、每日总结与手动总结共用（覆盖 `finished`、`error` 报错任务与当日 `feedback_at`）；分页读取完整 SDK 记录；`_structured_steps` 识别 `awaiting_approval`/`not_executed` 并排除出成功证据，工具输出保持按 400 字截断；同写 `sessions-*.md` 与 `existing_knowledge.json`（含存量 `domain`、`canonical_subject`、`targets`）；截断前为问题、决定性校验/最后修复与最终纠正预留预算；`collect_candidates` 接收模型提议的 `domain` + `canonical_subject`（无 `confidence` 与 `load_tier`），全部落为 `pending`。
   - `.claude/skills/experience-digest/SKILL.md`：按设计重写为 6 类 + 数据子类型、强证据（含 `authoritative_doc`）、语义归类（业务域 + 业务对象，表/服务/字段仅放 `targets`）、`analysis_method` 四要素、`troubleshooting` 修复后验证与增量三操作规范。
-- **测试**：`dataagent-backend/tests/test_experience.py` 覆盖**纯失败日**与**纯晚到评价日**的助手发现与提取、未执行/待审批调用排除、>500 条 SDK 记录分页、长任务尾部纠正不被截丢、上传前明细行/PII/凭据拦截及 `domain`/`canonical_subject` 与 `targets` 分离入库。
+- **测试**：`dataagent-backend/tests/test_experience.py` 覆盖**纯失败日**与**纯晚到评价日**的助手发现与提取、未执行/待审批调用排除、>500 条 SDK 记录分页、长任务尾部纠正不被截丢及 `domain`/`canonical_subject` 与 `targets` 分离入库。
 
 ## 3. 语义目录与两层加载（会话启动目录 + 按需正文）
 
 - **改动文件**：
-  - `dataagent-backend/core/experience.py`：保持稳定文件名（基于不可变 `experience_id` 的 `sha256(experience_id).md`）；`entry_text` 仅输出脱敏可共享字段与 `targets` 锚点；`build_injection` 保持既有优先级文案，将全部活跃条目按 `domain → canonical_subject` 语义分组渲染目录（未填写归入 `未分类`，条数 ≤ 100 且总长 ≤ 4000 字 / 12 KB 双上限，溢出走正文层 `grep`），并加入「确认业务对象或锚点后主动检索」与「压缩后复用前先重读正文」指引；`injection_preview` 返回分组目录文本、条数、字节占用与溢出数。
+  - `dataagent-backend/core/experience.py`：保持稳定文件名（基于不可变 `experience_id` 的 `sha256(experience_id).md`）；`entry_text` 输出可共享字段与 `targets` 锚点（不含原始任务 ID 与总结话题 ID）；`build_injection` 保持既有优先级文案，将全部活跃条目按 `domain → canonical_subject` 语义分组渲染目录（未填写归入 `未分类`，条数 ≤ 100 且总长 ≤ 4000 字 / 12 KB 双上限，溢出走正文层 `grep`），并加入「确认业务对象或锚点后主动检索」与「压缩后复用前先重读正文」指引；`injection_preview` 返回分组目录文本、条数、字节占用与溢出数。
   - 核对 `core/task_executor.py`、主站 `toolPresentation.js`、Widget 与 OntoFoundry（vendored SDK）对 `/opt/skills/_knowledge_memory` 路径的实时与重载渲染兼容性。
-- **测试**：`dataagent-backend/tests/test_experience_injection.py` 覆盖优先级文案保留、`domain → canonical_subject` 语义分组（不按 `entry_type` 或表名分组）、`未分类` 兜底、目录条数/字节预算溢出、稳定文件名与脱敏字段边界。
+- **测试**：`dataagent-backend/tests/test_experience_injection.py` 覆盖优先级文案保留、`domain → canonical_subject` 语义分组（不按 `entry_type` 或表名分组）、`未分类` 兜底、目录条数/字节预算溢出、稳定文件名与字段边界。
 
 ## 4. 管理与审核 UI
 
@@ -38,11 +39,11 @@
 ## 5. 本地全链路冒烟与多端兼容验收（按 `AGENTS.md`）
 
 - 启动本地 Docker MySQL（`127.0.0.1:3326`）、Redis（`127.0.0.1:6379`）、编译后 `dataagent-runtime-pi`、`oda-sandbox:latest`，执行 `alembic upgrade head`，启动 `uvicorn main:app` 与前端。
-- 闭环验证：① 制造含工具报错修复、晚到点踩/点赞与敏感字面量的真实会话；② 触发总结，核对工作区上传文件已参数化脱敏、产出含 `domain`/`canonical_subject` 且表/服务仅在 `targets` 的 `pending` 提案（无 `confidence` 与 `load_tier`）；③ 管理员审核时编辑域/对象、应用 `update`、用现有停用动作处理 `deprecate`，核对目录预览按业务域 → 业务对象分组；④ 在主站、**Widget** 与 **OntoFoundry（vendored SDK）** 入口分别验证知识 `read`/`grep` 的实时流式与刷新重载展示。
+- 闭环验证：① 制造含工具报错修复与晚到点踩/点赞的真实会话；② 触发总结，核对产出含 `domain`/`canonical_subject` 且表/服务仅在 `targets` 的 `pending` 提案（无 `confidence` 与 `load_tier`）；③ 管理员审核时编辑域/对象、应用 `update`、用现有停用动作处理 `deprecate`，核对目录预览按业务域 → 业务对象分组；④ 在主站、**Widget** 与 **OntoFoundry（vendored SDK）** 入口分别验证知识 `read`/`grep` 的实时流式与刷新重载展示。
 
 ## 6. 发布与回退
 
-- **发布**：CI 全绿后合入；升级前执行 `scripts/backup-db.sh`，再应用 Alembic 迁移、滚动更新后端与前端静态资源；上线后在内网使用手动总结与导出接口开展上线后评估（见 §0）。
+- **发布**：CI 全绿后合入；升级前执行 `scripts/backup-db.sh`，再应用 Alembic 迁移、滚动更新后端与前端静态资源；上线后使用手动总结与导出接口开展上线后评估（见 §0）。
 - **常规回退（不删表，保留升级后其他业务写入）**：
   1. 关闭 `DATAAGENT_EXPERIENCE_DIGEST_ENABLED`（停定时调度）并等待运行中的总结任务完成。
   2. 将尚未处理的 `status='pending'` 且 `operation IN ('update', 'deprecate')` 的提案置为 `status='disabled'`、`review_decision='rejected'`，防止旧版后端把它们当普通新增候选展示或批准。

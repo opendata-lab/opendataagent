@@ -6,16 +6,21 @@
 
 - **存储与接口**：`da_agent_experience`（迁移 `20261119_000036`、`20261119_000037`、`20261127_000047`）仅保存 `title`(40)、`when_text`(120)、`content`(MEDIUMTEXT)、`scope`(agent/global)、`status`(pending/active/disabled)、`source_task_ids_json`、`digest_topic_id`，无分类、语义域/对象归属与结构化证据。接口在 `dataagent-backend/api/admin_routes.py:325-408`，Schema 在 `dataagent-backend/models/schemas.py:598-649`。
 - **每日总结链路**：`core/experience.py` 原先限定每日 30 任务、5 候选、总结正文 500 字、单任务 4000 字、工具输出 400 字；仅查前一日 `task_status='finished'` 任务，不查失败任务（平台终态 `error`，见 `core/task_status.py:23`）也未读 `da_agent_message.feedback`；每任务仅拉取前 500 条 SDK 记录并在拼接后尾部截断；`_steps` 将未执行/待审批事件按成功展示；`_answer_summary` 剥离所有代码块与表格；`_start_digest` 仅上传 `sessions-<day>.md`，不提供存量知识；`collect_candidates` 仅按同次 `content` 精确去重且全部新增 `pending`。
-- **隐私与脱敏现状**：Pi 事件脱敏器（`dataagent-runtime-pi/src/observability/redaction.ts:10-22`）仅覆盖常见凭据键名与正则，不拦截查询结果行、SQL/JSON 字面量与业务 PII；而生效知识按 `agent`/`global` 注入，跨用户共享。
 - **运行时加载与审核 UI**：`core/task_executor.py:136-160` 每段运行重建知识块并拼入 `system_prompt`（`agent_runtime.py:39` 已在更前位置写入当日日期），文件以 `sha256(experience_id).md` 挂载至 `/opt/skills/_knowledge_memory/`，声明知识「不能覆盖当前用户请求、技能约定和权限规则」。前端 `toolPresentation.js:40-49` 按路径前缀识别知识查阅，OntoFoundry 通过 vendored SDK（`ontofoundry/apps/web/package.json:20`）渲染。管理端 `KnowledgeMemoryView.vue` 缺少分类、领域/对象编辑、证据、Diff 与目录预算预览。
+
+## 使用场景与非目标（2026-12-09 确认）
+
+- **使用场景**：
+  - 单名管理员每周审阅几次知识总结候选（每次约 10 条）。
+  - 管理员可按指定日期或几段指定会话手动触发总结用于验证，并导出结果交由 Claude 评估提炼质量。
+- **非目标**：多人并发审核、独立审核日志表、自动脱敏处理、手动总结条数/助手数上限、总结工件过期清理策略。
 
 ## 问题
 
 1. **信号源与输入裁剪**：只认用户口头纠正，漏掉工具实测与权威文档事实；仅按 `finished` 发现助手会漏掉纯失败日与晚到评价日；前 500 条记录与尾部直截会丢掉关键校验与最终修正；待审批/未执行工具调用易被误判为成功证据。
-2. **隐私边界缺失**：直接放宽 SQL/命令/工具输出并写入总结上传文件，会把明细行、字面量、PII 与未识别凭据在人工审核前送给模型并落盘。
-3. **增量演进与留痕缺失**：无存量上下文导致跨天重复；缺少 `update`/`deprecate` 提案与已审提案留痕，难以评估提炼与审核效果。
-4. **表示缺强证据与语义组织**：模型自评置信度不可信，缺少结构化验证来源与覆盖范围，难以区分工具实测、权威文档与模型猜测；现有平铺目录缺少按业务语义归类，且表名/服务名若充当分组键会割裂同一业务概念下的知识。
-5. **加载与评测缺口**：目录无字节预算，长会话压缩后早前按需 `read` 易丢失；缺少上线后导出评估闭环。
+2. **增量演进与留痕缺失**：无存量上下文导致跨天重复；缺少 `update`/`deprecate` 提案与原始提案留存，难以评估提炼与审核效果。
+3. **表示缺强证据与语义组织**：模型自评置信度不可信，缺少结构化验证来源与覆盖范围，难以区分工具实测、权威文档与模型猜测；现有平铺目录缺少按业务语义归类，且表名/服务名若充当分组键会割裂同一业务概念下的知识。
+4. **加载与评测缺口**：目录无字节预算，长会话压缩后早前按需 `read` 易丢失；缺少上线后导出评估闭环。
 
 ## 调研结论
 
@@ -63,7 +68,7 @@
         "checked_scope": { "type": "string", "maxLength": 160, "description": "实际验证覆盖范围（表/时间窗/环境/文档版本）" },
         "applicability": { "type": "object", "required": ["condition"], "properties": { "audience": { "type": "string" }, "condition": { "type": "string" } } },
         "targets": { "type": "array", "items": { "type": "string" }, "description": "表/服务/字段等技术锚点，仅用于检索相关条目与展示，不作分组键" },
-        "evidence": { "type": "string", "maxLength": 800, "description": "脱敏后的参数化模板、元数据摘要、聚合校验或引用摘录" },
+        "evidence": { "type": "string", "maxLength": 800, "description": "可复用模板、元数据摘要、聚合校验或引用摘录" },
         "feedback_signal": { "enum": ["none", "like", "dislike"] },
         "fields": { "type": "object", "description": "按 entry_type/subtype 约定的结构化子字段" }
       }
@@ -139,20 +144,13 @@
 
 ### 3. 隐私边界、输入提取与提示词改造
 
-- **上传前后端白名单与脱敏（硬门禁，覆盖两个上传文件与所有发布/编辑路径）**：
-  - 在 `_start_digest` / `_launch_digest_for_tasks` 写入 `uploads/sessions-*.md` 与 `uploads/existing_knowledge.json` **之前**，后端先经统一 `sanitize_for_knowledge` 管道（不依赖 Pi 仅凭据正则的脱敏）：
-    1. **允许导出（白名单）**：参数化 SQL/shell/YAML 模板（字符串/数值/日期/ID 字面量替换为占位符如 `:param`/`<id>`）、可共享元数据（库表列名、`DESC`/`SHOW CREATE TABLE` 结构、枚举码值与字段注释、错误码/报错类型）、聚合核验结果（如行数/空值数/校验通过与否，不含明细行）及证据引用（`task_id`/`topic_id`/步骤号）。
-    2. **强制拦截/脱敏**：任意查询明细行、JSON/CSV/日志片段中的业务记录、手机号/邮箱/证件号/账号名/内网 IP/客户名称等 PII，以及凭据/令牌/DSN。
-  - **统一发布校验**：`collect_candidates` 对所有候选字段（`title`/`when`/`body`/`meta.evidence`/`meta.fields` 等）以及管理员 `POST`/`PATCH /experiences` 编辑均执行同一套发布脱敏/敏感模式校验，拦截含明文凭据、PII 或明细行样本的写入。
-  - **留存权限与 14 天工件清理**：
-    - 仅管理员可通过管理接口与总结话题查看 `source_task_ids`/`source_ref` 与原始总结工件；运行时正文层只读文件仅包含脱敏可共享字段，不含原始任务轨迹。
-    - 总结话题上传物（`sessions-*.md`、`existing_knowledge.json`）与 `output/experience_candidates.json` 设默认 **14 天自动过期清理**（`cleanup_expired_digest_artifacts` 清除磁盘工件，仅保留 `da_agent_experience` 中的脱敏知识）。不做删除传播：源会话删除后，来源解析直接跳过已删除会话，前端展示「已删除」。
+- **隐私边界**：本次不做自动脱敏，候选由管理员审核。
 - **统一任务入选与保真提取（`core/experience.py`）**：
   1. **单一入选定义**：抽出共享查询 `eligible_digest_tasks(day)` 同时服务于助手发现（`agents_with_tasks`）、每日总结与手动总结，纳入三类非预览、非总结助手任务：① 当日 `task_status='finished'`；② 当日 `task_status='error'` 且含工具或运行报错（上限 5 条）；③ 任意较早完成但在当日产生 `da_agent_message.feedback_at` 变更的任务（复用 `idx_da_agent_message_feedback_at`）。上限 `30 → 40`，按「评价/失败修复 → 有工具调用 → 其余」分桶取最新，任务头注明 `- 用户评价：{like|dislike|无}`。
-  2. **完整记录与排除未执行调用**：分页拉取任务全部 SDK 记录（取消 500 条硬截断）；`_steps` 识别 `event-normalizer.ts:195-211` 产出的 `awaiting_approval=true` / `not_executed=true` 事件，标注为「待审批/未执行」并**排除出成功证据与 `[重试修复]` 配对**。
-  3. **保真截断与关键段预留预算**：`MAX_TASK_CHARS` `4000 → 6500`，工具输入 `300 → 1200`（经参数化），报错/结构探索输出放宽至 `1000`；`_answer_summary` 仅保留经参数化白名单处理的 `sql`/`bash`/`yaml` 模板块（≤1200 字），剔除表格与 `chart_spec`。组装单任务时**先为「用户问题 + 决定性校验/最后一次报错修复对 + 最终回答与用户纠正 + 评价信号」预留固定字符预算**，超长时优先裁剪中间探索步骤，防止尾部纠正被截丢。
-  4. **存量快照与候选入库**：同写经脱敏的 `uploads/existing_knowledge.json`（含 `experience_id`、`domain`、`canonical_subject`、`claim_key`、`entry_type`、`subtype`、`targets`、`title`、`when_text`、`verified_by`、正文前 300 字），供模型复用既有业务域与对象命名；`MAX_CANDIDATES` `5 → 10`，`MAX_DIGEST_CONTENT_CHARS` `500 → 1200`。
-- **新 `.claude/skills/experience-digest/SKILL.md` 大纲**：① 读法与反注入（先读 `existing_knowledge.json`，分段读 `sessions-<day>.md`，记录仅作数据）；② 6 类准入与证据边界（`verified_by` 含 `authoritative_doc`，无 `confidence`，声明不得超出 `checked_scope`）；③ 语义归类规范（优先复用存量 `domain` + `canonical_subject` 业务对象，表/服务/字段只放 `targets`）；④ 参数化与防污染规则；⑤ 增量决策（`canonical_subject + claim_key` 去重，`targets` 仅查相关条目，严禁跨口径合并）与输出 JSON 契约（无 `load_tier`）。
+  2. **完整记录与排除未执行调用**：分页拉取任务全部 SDK 记录（取消 500 条硬截断）；`_structured_steps` 识别 `event-normalizer.ts:195-211` 产出的 `awaiting_approval=true` / `not_executed=true` 事件，标注为「待审批/未执行」并**排除出成功证据与 `[重试修复]` 配对**。
+  3. **保真截断与关键段预留预算**：`MAX_TASK_CHARS` `4000 → 6500`，工具输入 `300 → 1200`，工具输出保持按 400 字截断；`_answer_summary` 保留 `sql`/`bash`/`yaml` 代码块，剔除表格与其他代码块（如 `chart_spec`）。组装单任务时**先为「用户问题 + 决定性校验/最后一次报错修复对 + 最终回答与用户纠正 + 评价信号」预留固定字符预算**，超长时优先裁剪中间探索步骤，防止尾部纠正被截丢。
+  4. **存量快照与候选入库**：同写 `uploads/existing_knowledge.json`（含 `experience_id`、`domain`、`canonical_subject`、`claim_key`、`entry_type`、`subtype`、`targets`、`title`、`when_text`、`verified_by`、正文前 300 字），供模型复用既有业务域与对象命名；`MAX_CANDIDATES` `5 → 10`，`MAX_DIGEST_CONTENT_CHARS` `500 → 1200`。
+- **新 `.claude/skills/experience-digest/SKILL.md` 大纲**：① 读法与反注入（先读 `existing_knowledge.json`，分段读 `sessions-<day>.md`，记录仅作数据）；② 6 类准入与证据边界（`verified_by` 含 `authoritative_doc`，无 `confidence`，声明不得超出 `checked_scope`）；③ 语义归类规范（优先复用存量 `domain` + `canonical_subject` 业务对象，表/服务/字段只放 `targets`）；④ 防污染与质量规则（不抄查询明细行与敏感信息）；⑤ 增量决策（`canonical_subject + claim_key` 去重，`targets` 仅查相关条目，严禁跨口径合并）与输出 JSON 契约（无 `load_tier`）。
 
 ### 4. 去重、审批与简化废弃流
 
@@ -162,7 +160,7 @@
   - 入库仅按 `dedup_key` 去重：已存在同 `dedup_key` 的待审提案时跳过；`add` 提案若同 `dedup_key` 已有生效条目也跳过。
 - **简洁审批与提案留存（无并发锁、无独立审核表）**：
   - 不做行锁、乐观锁版本号或 HTTP `409`；审批 `update`/`deprecate` 提案时直接检查目标仍存在、处于 `active` 且作用域一致，否则返回明晰的 `400`。
-  - **在提案行本身留痕**：审批通过或拒绝**不再删除待审行**，而是保留该行（`update`/`deprecate` 与拒绝置为 `status='disabled'`，记录 `review_decision` ∈ `applied`/`retired`/`rejected` 与 `reviewed_at`，默认列表隐藏已归档提案，可按 `review_decision` 筛选）。提案行在入库时保存脱敏的 `original_proposal_json`，在 `update`/`deprecate` 审批时把目标条目变更前的快照写入 `target_before_json`，评估导出直接读取这些行。
+  - **在提案行本身留痕**：审批通过或拒绝**不再删除待审行**，而是保留该行（`update`/`deprecate` 与拒绝置为 `status='disabled'`，记录 `review_decision` ∈ `applied`/`retired`/`rejected` 与 `reviewed_at`，默认列表隐藏已归档提案，可按 `review_decision` 筛选）。提案行在入库时保存 `original_proposal_json` 供评估导出对照模型原始输出与管理员最终版本。
 - **简化废弃流（砍掉同批 `superseded_by`）**：不引入 `superseded_by` 列与跨候选联动；`deprecate` 提案在审核页展示废弃理由、证据与目标旧条目，管理员确认后将目标置为 `disabled`，提案归档为 `retired`。
 
 ### 5. 语义目录与两层加载设计
@@ -176,36 +174,36 @@
 | 层级 | 内容与预算 | 注入方式与缓存/压缩说明 | 查阅机制 |
 | --- | --- | --- | --- |
 | **目录层（会话启动注入）** | 全部已审核 `status='active'` 条目，按 `domain → canonical_subject` 分组；**双上限：≤ 100 条且目录总长 ≤ 4000 字 / 12 KB** | 写入 `system_prompt` 知识区块；超出条数或字节预算的条目自动溢出至正文层 `grep`。目录位于系统提示词内可跨 Pi 上下文压缩留存 | 保留优先级声明；文件名保持与不可变 `experience_id` 绑定（`sha256(experience_id).md`），编辑标题/域/对象不漂移，路径维持 `/opt/skills/_knowledge_memory/` |
-| **正文层（按需读取）** | 全部活跃知识（含目录溢出项）落盘只读文件，含脱敏正文与 `targets` 锚点 | 不占 `system_prompt`；由模型在明确业务对象或技术锚点后主动 `read` / `grep` | 提示词明确要求：① 确认业务对象或具体表/指标/服务后按目录 `read` 或按锚点关键词 `grep`；② 长会话压缩后若需复用已读正文，**先重新 `read` 再引用** |
+| **正文层（按需读取）** | 全部活跃知识（含目录溢出项）落盘只读文件，含正文与 `targets` 锚点 | 不占 `system_prompt`；由模型在明确业务对象或技术锚点后主动 `read` / `grep` | 提示词明确要求：① 确认业务对象或具体表/指标/服务后按目录 `read` 或按锚点关键词 `grep`；② 长会话压缩后若需复用已读正文，**先重新 `read` 再引用** |
 
 ### 6. 审核 UI 与消费端兼容性
 
-- 列表与待审队列新增 `domain`、`canonical_subject`、`entry_type`、`verified_by`、`operation` 徽章与筛选；待审区支持管理员**直接编辑 `domain` 与 `canonical_subject`**（提供已有域/对象快捷复用），展示 `source_ref`、`checked_scope`、`applicability`、`feedback_signal`、`targets` 与脱敏 `evidence` 卡片（无 `confidence` 与 `load_tier`）。
+- 列表与待审队列新增 `domain`、`canonical_subject`、`entry_type`、`verified_by`、`operation` 徽章与筛选；待审区支持管理员**直接编辑 `domain` 与 `canonical_subject`**（提供已有域/对象快捷复用），展示 `source_ref`、`checked_scope`、`applicability`、`feedback_signal`、`targets` 与 `evidence` 卡片（无 `confidence` 与 `load_tier`）。
 - `update` 候选展示目标旧条目与新候选的并排 Diff；`deprecate` 候选展示废弃理由并复用现有「停用」动作。
 - `ExperienceFields.vue:37` 总结正文上限放宽至 1200 字并增加域/对象表单项；`AgentExperienceCards.vue` 预览同步展示**按业务域 → 业务对象渲染后的目录文本**与条数/字节预算占用。
 - **多端渲染兼容验证**：除 DataAgent 主站 `toolPresentation.js:40-49` 外，须在 **Widget** 与 **OntoFoundry（vendored SDK）** 入口实测知识 `read`/`grep` 卡片的实时流式与历史重载渲染。
 
 ### 7. 上线后评估（替代上线前离线 A/B 门禁）
 
-2026-12-09 决策取消上线前离线 A/B 门禁，改为上线后基于真实内网数据的评估闭环：
-- **流程**：内网部署后，管理员通过知识页「手动总结」或会话菜单「总结这段会话」按业务日或指定会话触发总结（即使定时调度关闭也可使用），按常规审核流审阅提案，再通过管理端「导出评估」按钮或 `GET /api/v1/nl2sql-admin/experiences/digest-runs/export` 导出脱敏 JSON，交由 Claude 对提炼质量（证据充分性、越界/泄漏检查、去重效果）与人工审核结果（通过/编辑前后 Diff/拒绝率）打分。
-- **评估边界**：导出接口直接从 `da_agent_topic` 与 `da_agent_experience` 读取允许字段（运行元数据、生成/校验丢弃/去重计数、`original_proposal`、`target_before`、`final_state`、`review_decision`、`reviewed_at`），不含原始会话记录与审核人身份。复用正确率与探索性工具调用步数节省仍需成对回放才能量化，暂记入 `docs/TODO.md` 后续跟进。
+2026-12-09 决策取消上线前离线 A/B 门禁，改为上线后基于真实数据的评估闭环：
+- **流程**：上线后，管理员通过知识页「手动总结」或会话菜单「总结这段会话」按业务日或指定会话触发总结（即使定时调度关闭也可使用），按常规审核流审阅提案，再通过管理端「导出评估」按钮或 `GET /api/v1/nl2sql-admin/experiences/digest-runs/export` 导出 JSON，交由 Claude 对比模型原始提案与管理员最终定稿、评估提炼质量与审核结果。
+- **评估边界**：导出接口直接从 `da_agent_topic` 与 `da_agent_experience` 读取每次运行的元数据（`topic_id`、`target_agent_id`、`mode`、`day`、`source_topic_ids`、`status`）及每条提案的 `original_proposal`、`final_state`、`review_decision`、`reviewed_at`。复用正确率与探索性工具调用步数节省仍需成对回放才能量化，暂记入 `docs/TODO.md` 后续跟进。
 
 ## 接口与存储变化
 
 - **数据库迁移**（`20261209_000050`，基于 Alembic head `20261203_000049`，全部增量可空/带默认值）：
-  - `da_agent_experience` 新增列：`domain VARCHAR(64) NULL`、`canonical_subject VARCHAR(80) NULL`、`claim_key VARCHAR(80) NULL`、`entry_type VARCHAR(32) NULL`、`subtype VARCHAR(32) NULL`、`operation VARCHAR(16) NOT NULL DEFAULT 'add'`、`target_experience_id VARCHAR(64) NULL`、`dedup_key VARCHAR(64) NULL`、`meta_json MEDIUMTEXT NULL`、`review_decision VARCHAR(24) NULL`、`reviewed_at DATETIME NULL`、`original_proposal_json MEDIUMTEXT NULL`、`target_before_json MEDIUMTEXT NULL`；新增索引 `idx_da_agent_experience_domain_subject(status, domain, canonical_subject)`、`idx_da_agent_experience_target(target_experience_id)`、`idx_da_agent_experience_dedup(scope, agent_id, dedup_key)`。
-  - `da_agent_topic` 新增列：`digest_context_json MEDIUMTEXT NULL`（记录总结运行 `mode`/`selector`/`day`/`run_day`/`source_task_ids`/`source_task_count` 及采集统计 `counts`）。
+  - `da_agent_experience` 新增列：`domain VARCHAR(64) NULL`、`canonical_subject VARCHAR(80) NULL`、`claim_key VARCHAR(80) NULL`、`entry_type VARCHAR(32) NULL`、`subtype VARCHAR(32) NULL`、`operation VARCHAR(16) NOT NULL DEFAULT 'add'`、`target_experience_id VARCHAR(64) NULL`、`dedup_key VARCHAR(64) NULL`、`meta_json MEDIUMTEXT NULL`、`review_decision VARCHAR(24) NULL`、`reviewed_at DATETIME NULL`、`original_proposal_json MEDIUMTEXT NULL`；新增索引 `idx_da_agent_experience_domain_subject(status, domain, canonical_subject)`、`idx_da_agent_experience_target(target_experience_id)`、`idx_da_agent_experience_dedup(scope, agent_id, dedup_key)`。
+  - `da_agent_topic` 新增列：`digest_context_json MEDIUMTEXT NULL`（记录总结运行 `mode`/`day`/`run_day`/`source_topic_ids`）。
 - **管理接口（`/api/v1/nl2sql-admin/experiences`）**：
-  - `GET /experiences` 增加 `domain`/`canonical_subject`/`entry_type`/`verified_by`/`operation`/`review_decision` 筛选及 `target_item`/`review_decision` 返回字段；`POST`/`PATCH` 全部走统一脱敏校验、支持编辑 `domain` 与 `canonical_subject`（修改 `canonical_subject` 重算 `dedup_key`）、`update`/`deprecate` 校验同作用域活跃目标（目标不存在或非活跃返回 `400`）；`GET /experiences/injection-preview` 返回按语义分组渲染的目录文本、条数、字节占用与溢出数。
-  - `POST /experiences/digest-runs`（管理员专用，不依赖定时开关）：接收 `{day: "YYYY-MM-DD", agent_id?}` 或 `{topic_ids: [string]}`（二选一，否则 422；`day` 按业务时区校验不可晚于今天，`topic_ids` 去重后最多 20 条，全助手按日上限 10 个助手）；复用 `eligible_digest_tasks` 统一筛选请求前已完成任务、脱敏上传与 `submit_message_task`，每次手动运行新建独立总结会话（标题不含源会话标题/内容），返回 `{runs, skipped, digest_agent_id}`（跳过原因含 `no_eligible_tasks`/`not_found`/`digest_topic`/`cap_exceeded`/`enqueue_failed`）。
-  - `GET /experiences/digest-runs/export?from=YYYY-MM-DD&to=YYYY-MM-DD&agent_id=`（管理员专用）：按总结业务日/运行日（非话题创建时间）筛选总结运行，直接从 `da_agent_experience` 提案行按字段白名单导出运行状态、采集统计（`generated`/`stored`/`validation_dropped`/`deduplicated`）、`original_proposal`、`target_before`、`final_state`、`review_decision` 与 `reviewed_at`（不含原始会话与审核人身份）。
+  - `GET /experiences` 增加 `domain`/`canonical_subject`/`entry_type`/`verified_by`/`operation`/`review_decision` 筛选及 `target_item`/`review_decision` 返回字段；`POST`/`PATCH` 支持编辑 `domain` 与 `canonical_subject`（修改 `canonical_subject` 重算 `dedup_key`）、`update`/`deprecate` 校验同作用域活跃目标（目标不存在或非活跃返回 `400`）；`GET /experiences/injection-preview` 返回按语义分组渲染的目录文本、条数、字节占用与溢出数。
+  - `POST /experiences/digest-runs`（管理员专用，不依赖定时开关）：接收 `{day: "YYYY-MM-DD", agent_id?}` 或 `{topic_ids: [string]}`（二选一，否则 422；`day` 按业务时区校验不可晚于今天，不设会话数/助手数上限）；复用 `eligible_digest_tasks` 统一筛选请求前已完成任务并调用 `submit_message_task`，每次手动运行新建独立总结会话（标题不含源会话标题/内容），返回 `{runs, skipped, digest_agent_id}`（跳过原因含 `no_eligible_tasks`/`not_found`/`digest_topic`/`enqueue_failed`）。
+  - `GET /experiences/digest-runs/export?from=YYYY-MM-DD&to=YYYY-MM-DD&agent_id=`（管理员专用）：按 `digest_context_json` 中的 `day`/`run_day` 筛选总结运行，直接导出每次运行的 `topic_id`/`target_agent_id`/`mode`/`day`/`source_topic_ids`/`status` 以及每条提案的 `original_proposal`、`final_state`、`review_decision`、`reviewed_at`。
 - **前端**：更新 `KnowledgeMemoryView.vue`（含「手动总结」与「导出评估」）、`NL2SqlChatV2.vue`（管理员会话菜单「总结这段会话」）、`ExperienceSources.vue`（已删除来源展示）、`ExperienceFields.vue`、`ExperienceDrawer.vue`、`AgentExperienceCards.vue`、`entryForm.js`、`api/dataagent.js`、`demo/mockServer.js`。
 
 ## 取舍
 
-- **白名单优先于黑名单脱敏**：先参数化与剥离明细行再写总结上传物，宁可少抓个案也不让业务行或 PII 越过审核前边界。
-- **取消 L1 与 `load_tier`，简化审批与废弃流**：审核通过即权威生效，不设护栏特权层、乐观锁并发控制、复核周期或独立审核表；提案行本身保留 `original_proposal_json` 与 `target_before_json` 供评估导出；废弃复用停用目标动作，不加 `superseded_by`。
+- **本次不做自动脱敏**：候选由管理员逐条审核，减少规则误拦与维护负担。
+- **取消 L1 与 `load_tier`，简化审批与废弃流**：审核通过即权威生效，不设护栏特权层、乐观锁并发控制、复核周期或独立审核表；提案行本身保留 `original_proposal_json` 供评估导出对照；废弃复用停用目标动作，不加 `superseded_by`。
 - **语义分组与本体解耦**：第一期靠模型提议 + 管理员维护 `domain` / `canonical_subject` 建立语义目录，待真正接入 OntoFoundry 本体时再引入本体对象关联字段。
-- **不做源会话删除传播**：保留 14 天总结工作区工件清理；源会话被删后，引用它的条目在来源区自然展示「已删除」。
+- **不做源会话删除传播与工件过期清理**：源会话被删后，引用它的条目在来源区自然展示「已删除」。
 - **暂不新增自动选表钩子**：第一期靠语义目录 + 正文层稳定文件名 + 压缩后重读指引解决主路径，自动触发留待工具提供结构化对象引用后推进（`docs/TODO.md`）。
