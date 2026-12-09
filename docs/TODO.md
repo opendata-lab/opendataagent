@@ -65,6 +65,12 @@
 - **身份**：定时消息以所属会话的所有者（`da_agent_topic.user_id`）身份执行，和手动发消息走同一条路径。2026-11-10 起 OpenDataWorks MCP 只按服务账号 Token 授权，用户标识只记审计，不再有"人 EXPLAIN"检查（[服务令牌模式设计](https://github.com/opendata-lab/opendataworks/blob/main/docs/design/2026-11-09-mcp-service-token-mode-design.md)）。
 - **要做**：决定是否正式提供定时任务。若提供，需要单独的定时任务菜单（列表、创建/编辑 cron、启停、执行记录），并按中大型变更先写设计和计划；若不提供，删除后端接口、定时循环、两张表和前端封装。
 
+### 知识总结提质：通用分类、语义目录、两层加载与评测
+
+- **现状**（2026-12-09）：已完成设计与实施计划修订（响应 Codex 8 项评审意见及 2026-12-09 用户决策，未改代码）。明确本能力为多用户共享的管理员审核知识库（非个人记忆，不自动晋升或自动应用），取消 L1 护栏与 `load_tier`，改为「按业务域 → 业务对象语义分组的会话启动目录 + 正文按需读取」两层加载并预留 `ontology_object_id`（第一期不依赖 OntoFoundry）。现有每日总结仅按 `finished` 发现助手、截断工具输入/输出并剥离 SQL 代码块、缺少上传前隐私白名单脱敏、未向总结智能体提供存量知识，且运行时目录平铺、无字节预算（核实 `core/experience.py`、`core/task_status.py`、`core/agent_runtime.py`、`.claude/skills/experience-digest/SKILL.md`、`KnowledgeMemoryView.vue`）。
+- **要做**：先用脱敏内网真实会话跑通双阶段离线 A/B 评测（同预算/发布预算盲评提取 + 隔离成对端到端回放含邻近负样本），再单步交付上传前隐私白名单与 14 天工件清理、统一任务入选与保真提取、6 类通用分类（含 7 个数据子类型与强证据契约）、基于 `(scope, canonical_subject, claim_key)` 的去重与版本校验留痕审批、按 `domain → canonical_subject` 语义分组的预算目录 + 稳定文件名正文层、多端（主站/Widget/OntoFoundry）兼容验收及增量 Schema 无损回退。
+- **来源**：用户 2026-12-09 提出；2026-12-09 Codex 评审与用户架构决策修订。[设计](design/2026-12-09-knowledge-digest-design.md) · [计划](plans/2026-12-09-knowledge-digest-plan.md)
+
 ### 知识运行前检索与钩子注入（知识修订的后续）
 
 - **现状**（2026-11-26）：知识修订第一期只有“系统提示词中的知识目录 + 模型自行扩展关键词 grep/read”，没有运行前检索。Pi 以空扩展列表运行（`dataagent-runtime-pi/src/kernel/sdk-session.ts`）。
