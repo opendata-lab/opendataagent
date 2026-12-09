@@ -147,7 +147,7 @@ function mountChat(options = {}) {
   return { wrapper, state }
 }
 
-const convEl = (wrapper) => wrapper.element.querySelector('dataagent-conversation')
+const convEl = (wrapper) => wrapper.element.querySelector('dataagent-widget-conversation')
 const convShadow = (wrapper) => convEl(wrapper)?.shadowRoot
 const convText = (wrapper) => convShadow(wrapper)?.textContent || ''
 
@@ -431,7 +431,7 @@ describe('WidgetChat unified conversation', () => {
     expect(mounted.state.topicId).toBe(ids[0])
     if (finalStatus === 'waiting_permission') {
       // Simulate parked permission transition on the live run
-      mounted.wrapper.element.querySelector('dataagent-conversation').dispatchEvent(
+      mounted.wrapper.element.querySelector('dataagent-widget-conversation').dispatchEvent(
         new CustomEvent('dataagent-run-change', {
           detail: { taskId: `task-${ids[0]}`, status: 'waiting_permission', detail: '' },
           bubbles: true,
@@ -1057,6 +1057,21 @@ describe('WidgetChat unified conversation', () => {
     expect(doneAfterCancel).toHaveLength(0)
   })
 
+  it('emits message:done when a run ends with backend error status', async () => {
+    apiMocks.taskApi.getTask.mockResolvedValue({
+      task_id: 'task-1',
+      task_status: 'error',
+      detail: '模型执行失败'
+    })
+    const { wrapper } = mountChat({ config: { displayMode: 'inline' } })
+    await settle(false)
+
+    await typeAndSend(wrapper, '触发后端错误')
+
+    const doneEvents = (wrapper.emitted('event') || []).filter(([e]) => e.name === 'message:done')
+    expect(doneEvents).toContainEqual([{ name: 'message:done', payload: { taskId: 'task-1' } }])
+  })
+
   it('deduplicates terminal events for the same run', async () => {
     const { wrapper } = mountChat({ config: { displayMode: 'inline' } })
     await settle(false)
@@ -1179,6 +1194,83 @@ describe('WidgetChat unified conversation', () => {
     expect(apiMocks.taskApi.deliverMessage.mock.calls.map(([req]) => req.content)).toEqual(['第一条', 'UI排队消息', '宿主待发消息'])
 
     streamResolvers.get('task-3')?.()
+  })
+
+  it('delivers host outbound message after an in-flight composer send completes instead of dropping it', async () => {
+    let resolveFirstDeliver
+    const streamResolvers = new Map()
+    let taskSeq = 0
+    apiMocks.taskApi.deliverMessage.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveFirstDeliver = () => resolve({ task_id: `task-${++taskSeq}` })
+    })).mockImplementation(async () => ({ task_id: `task-${++taskSeq}` }))
+    apiMocks.taskApi.streamSdkEvents.mockImplementation((taskId) => new Promise((resolve) => {
+      streamResolvers.set(taskId, resolve)
+    }))
+    apiMocks.taskApi.getTask.mockImplementation(async (taskId) => ({
+      task_id: taskId,
+      task_status: 'finished'
+    }))
+
+    const { wrapper, state } = mountChat({ config: { displayMode: 'inline' } })
+    await settle(false)
+
+    // Start composer send whose deliverMessage is still unresolved (SDK preparing phase, no taskId yet)
+    convEl(wrapper).value = '用户输入首条'
+    await nextTick()
+    convShadow(wrapper).querySelector('[part~="send-button"]').click()
+    await flushPromises()
+    await nextTick()
+    expect(apiMocks.taskApi.deliverMessage).toHaveBeenCalledTimes(1)
+
+    // Host invokes sendMessage while the first send is still preparing
+    state.outboundMessage = '宿主跟进消息'
+    await flushPromises()
+    await nextTick()
+    expect(apiMocks.taskApi.deliverMessage).toHaveBeenCalledTimes(1)
+
+    // First send accepts and starts task-1; outbound must wait until task-1 finishes
+    resolveFirstDeliver()
+    await settle()
+    expect(apiMocks.taskApi.deliverMessage).toHaveBeenCalledTimes(1)
+
+    // Finish task-1 -> pending outbound message is delivered now
+    streamResolvers.get('task-1')()
+    await settle()
+    expect(apiMocks.taskApi.deliverMessage.mock.calls.map(([req]) => req.content)).toEqual([
+      '用户输入首条',
+      '宿主跟进消息',
+    ])
+    streamResolvers.get('task-2')?.()
+  })
+
+  it('delivers host outbound message after an in-flight composer send fails', async () => {
+    let rejectFirstDeliver
+    apiMocks.taskApi.deliverMessage
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectFirstDeliver = reject }))
+      .mockResolvedValue({ task_id: 'task-2' })
+    apiMocks.taskApi.getTask.mockResolvedValue({ task_id: 'task-2', task_status: 'finished' })
+
+    const { wrapper, state } = mountChat({ config: { displayMode: 'inline' } })
+    await settle(false)
+
+    convEl(wrapper).value = '失败的首条'
+    await nextTick()
+    convShadow(wrapper).querySelector('[part~="send-button"]').click()
+    await flushPromises()
+    await nextTick()
+
+    state.outboundMessage = '失败后的宿主消息'
+    await flushPromises()
+    await nextTick()
+    expect(apiMocks.taskApi.deliverMessage).toHaveBeenCalledTimes(1)
+
+    // First send rejects -> send-end clears in-flight state and triggers delivery of pending outbound message
+    rejectFirstDeliver(new Error('network error'))
+    await settle()
+    expect(apiMocks.taskApi.deliverMessage.mock.calls.map(([req]) => req.content)).toEqual([
+      '失败的首条',
+      '失败后的宿主消息',
+    ])
   })
 
   it('shows answer finish time after streaming and after history reload', async () => {

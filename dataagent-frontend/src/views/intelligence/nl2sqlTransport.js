@@ -90,14 +90,16 @@ export function createNl2SqlTransport(api, topicId, context = {}) {
         : null
 
       // Reconcile the topic header against the freshly loaded assistant rows:
-      // 1) A newest assistant row with an active status resumes even when the
-      //    topic header lagged behind or was empty.
+      // 1) A newest assistant row with an active status resumes when the topic
+      //    header has no active run (empty or lagged behind). Never replace an
+      //    active header run with an older assistant row's different task_id,
+      //    because messages are fetched before the topic header.
       // 2) A topic header still claiming active is overridden when the message
       //    row for that same task_id has already reached a terminal status.
       const latestAssistant = [...messages].reverse().find((item) => item.role === 'assistant')
       const latestStatus = String(latestAssistant?.status || '')
       if (latestAssistant?.taskId && ACTIVE_MESSAGE_STATUSES.has(latestStatus)) {
-        if (!run || run.taskId !== latestAssistant.taskId || !ACTIVE_RUN_STATUSES.has(run.status)) {
+        if (!run || !ACTIVE_RUN_STATUSES.has(run.status)) {
           run = toRunRef({ task_id: latestAssistant.taskId, task_status: latestStatus })
         }
       } else if (run && ACTIVE_RUN_STATUSES.has(run.status)) {

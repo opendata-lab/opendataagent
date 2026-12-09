@@ -29,7 +29,7 @@ const deepShadowText = (root) => {
   return out
 }
 
-const findConversation = (host) => host?.shadowRoot?.querySelector('dataagent-conversation') || null
+const findConversation = (host) => host?.shadowRoot?.querySelector('dataagent-widget-conversation') || null
 const findComposerInput = (host) => findConversation(host)?.shadowRoot?.querySelector('.dac-input') || null
 
 /** Poll until the nested shadow roots show `needle`, rather than guessing tick counts. */
@@ -593,5 +593,29 @@ describe('installWidget', () => {
 
     a.destroy()
     b.destroy()
+  })
+
+  it('does not reuse a host pre-registered dataagent-conversation element and still emits message:sent', async () => {
+    class LegacyHostConversation extends HTMLElement {}
+    if (!customElements.get('dataagent-conversation')) {
+      customElements.define('dataagent-conversation', LegacyHostConversation)
+    }
+
+    const controller = installWidget({ websiteId: 'demo', userId: 'u1', agentId: 'demo' })
+    const root = document.querySelector('[data-odw-widget-root]')
+    const sent = vi.fn()
+    controller.on('message:sent', sent)
+
+    controller.sendMessage('coexistence check')
+    await waitForText(root, 'coexistence check')
+
+    const conv = findConversation(root)
+    expect(conv).toBeTruthy()
+    expect(conv.tagName.toLowerCase()).toBe('dataagent-widget-conversation')
+    expect(conv instanceof LegacyHostConversation).toBe(false)
+    expect(customElements.get('dataagent-conversation')).toBe(LegacyHostConversation)
+    expect(sent).toHaveBeenCalledWith(expect.objectContaining({ text: 'coexistence check' }))
+
+    controller.destroy()
   })
 })

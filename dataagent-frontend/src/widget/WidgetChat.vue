@@ -102,7 +102,7 @@
         </div>
 
         <!-- `.prop` writes camelCase JS properties directly on the custom element. -->
-        <dataagent-conversation
+        <dataagent-widget-conversation
           ref="conversationRef"
           class="widget-conversation"
           :endpoint="topicId"
@@ -113,6 +113,7 @@
           @dataagent-ready="handleConversationReady"
           @dataagent-send-start="handleSendStart"
           @dataagent-send-accepted="handleSendAccepted"
+          @dataagent-send-end="handleSendEnd"
           @dataagent-run-change="handleConversationRunChange"
           @dataagent-complete="handleConversationComplete"
           @dataagent-error="handleConversationError"
@@ -128,7 +129,7 @@
             <div class="query-landing-greeting">您好，我是<span class="query-landing-agent-name">{{ agentName }}</span>。</div>
             <div class="query-landing-suggestions-title">您可以问我以下问题</div>
           </div>
-        </dataagent-conversation>
+        </dataagent-widget-conversation>
       </template>
     </main>
   </div>
@@ -146,8 +147,10 @@ import { formatRelativeTime } from '@/utils/time'
 import { isWidgetLoginRequired, normalizePermissionMode } from './config'
 import { createWidgetDemoStore, DEMO_PROVIDERS } from './demoTransport'
 
+const WIDGET_CONVERSATION_TAG = 'dataagent-widget-conversation'
+
 if (typeof customElements !== 'undefined') {
-  defineAgentConversation()
+  defineAgentConversation(WIDGET_CONVERSATION_TAG)
 }
 
 const props = defineProps({
@@ -197,6 +200,7 @@ const requireLogin = () => {
   props.state.historyOpen = false
   activeTaskId.value = ''
   activeRunStatus.value = ''
+  sendInFlight.value = false
   emit('event', { name: 'login:required' })
 }
 
@@ -216,6 +220,7 @@ const conversationRef = ref(null)
 const topicId = ref('')
 const activeTaskId = ref('')
 const activeRunStatus = ref('')
+const sendInFlight = ref(false)
 const errorText = ref('')
 const copyNotice = ref('')
 const demoMode = ref(false)
@@ -378,6 +383,7 @@ function handleConversationReady() {
 }
 
 function handleSendStart(event) {
+  sendInFlight.value = true
   const detail = event?.detail || {}
   const rawSource = String(detail.source || 'typed')
   let inputSource = 'typed'
@@ -416,6 +422,10 @@ function handleSendAccepted(event) {
     updateTopicOnAcceptedSend(targetTopicId, text, taskId)
   }
   emit('event', { name: 'message:sent', payload: { taskId, text } })
+}
+
+function handleSendEnd() {
+  sendInFlight.value = false
 }
 
 function handleConversationRunChange(event) {
@@ -467,8 +477,9 @@ function handleConversationComplete(event) {
     setTopicTaskStatus(currentTopicId, SDK_TO_TOPIC_STATUS[status] || status)
   }
 
-  // Explicit cancellation never emitted message:done in the legacy engine.
-  if (status === 'finished' && !demoMode.value) {
+  // Emit message:done for finished and backend failed terminal states;
+  // explicit cancellation (cancelled/suspended) never emitted it in the legacy engine.
+  if ((status === 'finished' || status === 'failed') && !demoMode.value) {
     emit('event', { name: 'message:done', payload: { taskId } })
   }
 
@@ -544,6 +555,7 @@ const canDeliverPendingOutbound = computed(() => (
   && configLoaded.value
   && hasAvailableModel.value
   && !isBusy.value
+  && !sendInFlight.value
   && !deliveringOutbound.value
   && (queueCount.value === 0 || queuePaused.value)
 ))
@@ -556,14 +568,18 @@ const deliverPendingOutbound = async () => {
   deliveringOutbound.value = true
   try {
     // Wait for Vue to flush updated `.prop` bindings (e.g. composerConfig.providers)
-    // onto `<dataagent-conversation>` before calling `sendMessage()`.
+    // onto `<dataagent-widget-conversation>` before calling `sendMessage()`.
     await nextTick()
     if (unmounted || loginRequired.value) return
+    if (isBusy.value || sendInFlight.value || (queueCount.value > 0 && !queuePaused.value)) {
+      if (!pendingOutboundMessage.value) pendingOutboundMessage.value = text
+      return
+    }
     const el = conversationRef.value
     if (!el || typeof el.sendMessage !== 'function') return
     const accepted = await el.sendMessage(text, { source: 'outbound', clearDraft: false })
     if (!accepted && !unmounted && !loginRequired.value && !pendingOutboundMessage.value) {
-      if (isBusy.value || (queueCount.value > 0 && !queuePaused.value)) {
+      if (isBusy.value || sendInFlight.value || (queueCount.value > 0 && !queuePaused.value)) {
         pendingOutboundMessage.value = text
       }
     }

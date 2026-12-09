@@ -283,7 +283,7 @@ widget.deleteConversation('topic-id-xxx')
 
 #### 附件上传与消息队列
 
-Widget 对话区与 DataAgent 主站共用同一套对话组件（`<dataagent-conversation>`），支持：
+Widget 对话区与 DataAgent 主站共用同一套对话组件（`@opendataagent/agent-conversation`，Widget 内以私有标签 `<dataagent-widget-conversation>` 隔离注册），支持：
 
 - **附件上传**：点击输入框工具栏的 `+` 按钮上传文件到当前会话工作区；在空白会话中首次上传会自动创建会话并绑定文件。生成的附件、Markdown 工作区链接、思考区链接与工具导出均通过带站点与用户身份头的 `fetch` 下载，并支持在面板内沙箱预览。
 - **消息队列**：任务运行或等待卡片确认期间仍可继续输入并点击发送，消息会按顺序进入当前会话的内存队列；当前运行成功后自动依次发出，运行失败或手动取消后队列自动暂停。

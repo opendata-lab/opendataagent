@@ -133,7 +133,7 @@
           part="send-button"
           :title="active ? '加入队列' : '发送'"
           :aria-label="active ? '加入队列' : '发送'"
-          :disabled="disabled || !hasConfiguredModel || uploading || !hasContent"
+          :disabled="!canSend"
           @click="$emit('send')"
         >
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="15" height="15" aria-hidden="true">
@@ -457,6 +457,7 @@ defineExpose({
 })
 
 const hasContent = computed(() => Boolean(props.modelValue.trim() || attachments.value.length))
+const canSend = computed(() => !props.disabled && hasConfiguredModel.value && !uploading.value && hasContent.value)
 
 const onKeydown = (event) => {
   // The menu gets first refusal: while it is open, Enter and Tab pick a
@@ -466,6 +467,7 @@ const onKeydown = (event) => {
   // input Enter commits the candidate rather than sending.
   if (!isPlainEnterSubmit(event)) return
   event.preventDefault()
+  if (!canSend.value) return
   emit('send')
 }
 </script>

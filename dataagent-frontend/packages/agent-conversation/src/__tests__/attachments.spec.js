@@ -158,6 +158,76 @@ describe('attachments', () => {
     el.remove()
   })
 
+  it('blocks Enter from sending or queueing while an upload is still in progress', async () => {
+    let resolveUpload
+    const uploadFiles = vi.fn(() => new Promise((resolve) => { resolveUpload = resolve }))
+    let endStream
+    const transport = makeTransport({
+      uploadFiles,
+      streamEvents: async function* ({ taskId }) {
+        const status = await new Promise((resolve) => { endStream = resolve })
+        yield { type: 'terminal', run: { taskId, status, detail: '' } }
+      },
+    })
+    const el = await mount(transport)
+    const pressEnter = () => {
+      const textarea = el.shadowRoot.querySelector('.dac-input')
+      const event = new KeyboardEvent('keydown', { key: 'Enter', cancelable: true, bubbles: true })
+      textarea.dispatchEvent(event)
+      return event
+    }
+
+    // 1. Idle state: Enter during upload must NOT send or drop the pending upload
+    const input = el.shadowRoot.querySelector('input[type="file"]')
+    Object.defineProperty(input, 'files', { value: [file('第一份.csv')], configurable: true })
+    input.dispatchEvent(new Event('change'))
+    await settle()
+    el.value = '先分析第一份'
+    await settle()
+    expect(el.shadowRoot.querySelector('.dac-send').disabled).toBe(true)
+
+    const enterWhileIdleUpload = pressEnter()
+    await settle()
+    expect(enterWhileIdleUpload.defaultPrevented).toBe(true)
+    expect(transport.sendMessage).not.toHaveBeenCalled()
+    expect(el.shadowRoot.querySelector('.dac-chip.is-pending')).toBeTruthy()
+
+    // Upload completes -> Enter now sends with the attachment
+    resolveUpload([{ name: '第一份.csv', relPath: 'uploads/第一份.csv' }])
+    await settle()
+    pressEnter()
+    await settle()
+    expect(transport.sendMessage).toHaveBeenCalledTimes(1)
+    expect(transport.sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+      content: '先分析第一份',
+      attachments: [{ name: '第一份.csv', relPath: 'uploads/第一份.csv' }],
+    }))
+
+    // 2. Active run state: Enter during upload must NOT queue without the file or invalidate the upload
+    Object.defineProperty(input, 'files', { value: [file('追问附件.csv')], configurable: true })
+    input.dispatchEvent(new Event('change'))
+    await settle()
+    el.value = '运行中追问'
+    await settle()
+    expect(el.shadowRoot.querySelector('.dac-send').disabled).toBe(true)
+
+    pressEnter()
+    await settle()
+    expect(el.shadowRoot.querySelectorAll('[part~="queue-item"]')).toHaveLength(0)
+    expect(el.shadowRoot.querySelector('.dac-chip.is-pending')).toBeTruthy()
+
+    // Upload completes -> Enter queues the follow-up WITH the uploaded attachment
+    resolveUpload([{ name: '追问附件.csv', relPath: 'uploads/追问附件.csv' }])
+    await settle()
+    pressEnter()
+    await settle()
+    expect(el.shadowRoot.querySelectorAll('[part~="queue-item"]')).toHaveLength(1)
+    expect(el.shadowRoot.querySelector('.dac-queue-files')?.textContent).toContain('1 个附件')
+
+    endStream?.('finished')
+    el.remove()
+  })
+
   it('displays human-readable attachment size on messages', async () => {
     const transport = makeTransport({
       loadConversation: async () => ({

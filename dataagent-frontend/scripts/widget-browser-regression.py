@@ -811,7 +811,7 @@ def run_suite(screenshots_dir: Path | None = None):
               ctrl.open({ draft: '预填草稿' });
               await new Promise(r => setTimeout(r, 350));
               const host = document.querySelector('[data-odw-widget-root]');
-              const conv = host.shadowRoot.querySelector('dataagent-conversation');
+              const conv = host.shadowRoot.querySelector('dataagent-widget-conversation');
               const draftOk = conv?.value === '预填草稿';
               // Ask modal standalone path
               ctrl.ask('最近30天工作流发布次数趋势');
@@ -858,14 +858,19 @@ def run_suite(screenshots_dir: Path | None = None):
               b.open({{ draft: 'B草稿' }});
               await new Promise(r => setTimeout(r, 300));
               const roots = [...document.querySelectorAll('[data-odw-widget-root]')];
-              const convA = roots[0].shadowRoot.querySelector('dataagent-conversation');
-              const convB = roots[1].shadowRoot.querySelector('dataagent-conversation');
+              const convA = roots[0].shadowRoot.querySelector('dataagent-widget-conversation');
+              const convB = roots[1].shadowRoot.querySelector('dataagent-widget-conversation');
               const isolated = convA.value === 'A草稿' && convB.value === 'B草稿';
+              const distinctTags = Boolean(
+                customElements.get('dataagent-conversation')
+                && customElements.get('dataagent-widget-conversation')
+                && customElements.get('dataagent-conversation') !== customElements.get('dataagent-widget-conversation')
+              );
               a.destroy();
               b.destroy();
-              return {{ count: roots.length, isolated, innerShadows: Boolean(convA.shadowRoot && convB.shadowRoot) }};
+              return {{ count: roots.length, isolated, distinctTags, innerShadows: Boolean(convA.shadowRoot && convB.shadowRoot) }};
             }}""")
-            assert coexist_res["count"] == 2 and coexist_res["isolated"] and coexist_res["innerShadows"] and not page_errors
+            assert coexist_res["count"] == 2 and coexist_res["isolated"] and coexist_res["distinctTags"] and coexist_res["innerShadows"] and not page_errors
             report["scenarios"]["coexist_multi_instance"] = {"ok": True, "page_errors": page_errors, **coexist_res}
             page.close()
 
@@ -904,7 +909,7 @@ def run_suite(screenshots_dir: Path | None = None):
               const outer = host.shadowRoot;
               outer.querySelector('[data-testid="history-topic-topic-rich"]').click();
               await new Promise(r => setTimeout(r, 500));
-              const conv = outer.querySelector('dataagent-conversation');
+              const conv = outer.querySelector('dataagent-widget-conversation');
               const inner = conv.shadowRoot;
 
               const msgCount = inner.querySelectorAll('.dac-message').length;
@@ -985,7 +990,7 @@ def run_suite(screenshots_dir: Path | None = None):
               const outer = host.shadowRoot;
               outer.querySelector('[data-testid="new-conversation"]').click();
               await new Promise(r => setTimeout(r, 150));
-              const conv = outer.querySelector('dataagent-conversation');
+              const conv = outer.querySelector('dataagent-widget-conversation');
               const inner = conv.shadowRoot;
 
               // Upload on empty topic -> lazy topic creation + upload
@@ -1050,7 +1055,7 @@ def run_suite(screenshots_dir: Path | None = None):
               const outer = host.shadowRoot;
               outer.querySelector('[data-testid="new-conversation"]').click();
               await new Promise(r => setTimeout(r, 150));
-              const conv = outer.querySelector('dataagent-conversation');
+              const conv = outer.querySelector('dataagent-widget-conversation');
               const inner = conv.shadowRoot;
 
               // Start a held run

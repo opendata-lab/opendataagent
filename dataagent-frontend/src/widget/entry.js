@@ -7,6 +7,7 @@ import { createWidgetTracker } from './tracking'
 import { getPanelLayout, normalizePanelMode, PANEL_MODES } from './panelLayout'
 
 const GLOBAL_NAME = 'DataAgentWidget'
+const WIDGET_CONVERSATION_TAG = 'dataagent-widget-conversation'
 const MIN_INLINE_PARENT_HEIGHT = 320
 const INLINE_VIEWPORT_BOTTOM_GAP = 8
 const ASK_MODAL_STYLE_ID = 'odw-ask-modal-style'
@@ -664,7 +665,7 @@ export function installWidget(scriptOrConfig = resolveCurrentScript()) {
   }
 
   if (typeof customElements !== 'undefined') {
-    defineAgentConversation()
+    defineAgentConversation(WIDGET_CONVERSATION_TAG)
   }
   const app = createApp(DataAgentWidget, { config, state, emit })
   app.mount(mountPoint)

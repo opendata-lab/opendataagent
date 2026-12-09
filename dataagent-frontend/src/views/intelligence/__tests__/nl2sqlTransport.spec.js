@@ -355,6 +355,24 @@ describe('mixed snapshot reconciliation and HTTP error mapping', () => {
     expect(run).toMatchObject({ taskId: 'task-done', status: 'finished' })
   })
 
+  it('keeps a newer active topic header run instead of overriding it with an older active assistant message', async () => {
+    const api = makeApi({
+      topicApi: {
+        getTopicMessages: vi.fn(async () => ({
+          items: [
+            { message_id: 'u1', sender_type: 'user', content: '问题 A' },
+            { message_id: 'a1', sender_type: 'assistant', task_id: 'task-a', status: 'running', resume_after_seq: 4 },
+          ],
+          total: 2,
+        })),
+        getTopic: vi.fn(async () => ({ current_task_id: 'task-b', current_task_status: 'running' })),
+      }
+    })
+
+    const { run } = await createNl2SqlTransport(api, TOPIC).loadConversation()
+    expect(run).toMatchObject({ taskId: 'task-b', status: 'running' })
+  })
+
   it('preserves HTTP 409 status from axios-shaped deliverMessage errors for SDK queue retries', async () => {
     const axios409 = Object.assign(new Error('busy'), { response: { status: 409 } })
     const api = makeApi({
