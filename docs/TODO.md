@@ -10,6 +10,12 @@
 - **要做**：上下文容量环上线后观察内网真实会话的上下文大小，再决定是否把压缩点改为 `min(模型窗口, 预算)` 或接入水位配置；同时删除或接上这两个未使用的水位字段；配置页新增模型的默认窗口不宜是 1M。
 - **来源**：用户 2026-12-08 反馈，Claude 核对代码与 eval 配置。
 
+### 一个会话路由到所有助手（新功能，待评审）
+
+- **现状**（2026-12-08 核实）：会话创建时绑定一个助手，发送时 `agent_id` 与话题绑定不同会被拒绝（`dataagent-backend/core/task_submission_service.py:84-87`）；对外 MCP 按助手各有一个地址 `/api/v1/remote-agents/{agent_id}/mcp`。跨两个业务域的问题要换会话并转述中间结果，外部客户端要逐个配置助手。
+- **要做**：默认「自动」由主助手通过 `delegate_agent` 调用用户可用的专业助手（同一任务内串行切换 Pi 段，卡片在同一会话出现，权限模式不超过父级，共用一个运行预算），支持一轮有效的 `@助手`；新增全局 MCP 入口 `/api/v1/remote-agents/mcp`（`list_agents`、`ask(question, agent_id?)` 等）。大型变更，去掉逐助手「MCP 访问」开关，MCP 与网页使用同一份可见目录（用户 2026-12-08 决定）。旧会话不转换、撤权不追溯（新动作按当前权限）、每轮最多委派 3 次（全局配置、串行）亦已决定。依赖 Widget 统一（PR #116）。
+- **来源**：用户 2026-12-08 提出（参考 Muse 的 personal agent 方式），Codex 调研并起草设计与计划，已按 Codex 设计与架构两轮评审修订，待用户评审。[设计](design/2026-12-08-agent-routing-design.md) · [计划](plans/2026-12-08-agent-routing-plan.md)
+
 ### 独立登录 Widget 的统一账号与续聊
 
 - **现状**（2026-11-24）：DataAgent 仓库侧（计划第 1、2、3、5 步）已在分支 `feat/user-accounts` 完成：新增 `da_user` / `da_user_identity` / `da_role` / `da_user_role` / `da_agent_grant` 及整数 `user_id` 外键迁移 `20261123_000042`（Alembic 只建表并重建 MCP 令牌表；旧数据由手动执行的 `scripts/migrate-accounts.sh` 迁移；迁移只能向前，回退用 `scripts/backup-db.sh` / `scripts/restore-db.sh`），统一 `core/accounts` 模块（移除 `core/auth.py` 与关闭认证/匿名 Widget 旁路），上线用户管理（仅停用不物理删除）、角色管理、个人资料、助手独立授权及服务端受信任代理配置页，并同步更新本地冒烟、评测脚本、部署配置与手册。
