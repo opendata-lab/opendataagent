@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import sys
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -123,6 +124,41 @@ def test_oauth_callback_auto_registers_and_ignores_hook_role_claim(monkeypatch):
     assert body["is_admin"] is False
     assert [r["role_key"] for r in body["roles"]] == [ROLE_USER]
     assert client.get("/api/v1/dataagent/profile").json()["login_method"] == "oauth"
+
+
+def test_oauth_callback_logs_rejected_invalid_username_without_leaking_it(monkeypatch, caplog):
+    _setup_oauth()
+    chinese_username = "张三"
+
+    async def fake_exchange(code: str) -> dict:
+        return {
+            "sub": "u-901",
+            "preferred_username": chinese_username,
+            "display_name": "Zhang San",
+        }
+
+    monkeypatch.setattr(auth_routes, "_exchange_code_for_userinfo", fake_exchange)
+    client = TestClient(app, follow_redirects=False)
+
+    auth_resp = client.get("/api/v1/nl2sql/auth/oauth/authorize?redirect=/chat")
+    assert auth_resp.status_code == 302
+    state = parse_qs(urlparse(auth_resp.headers["location"]).query)["state"][0]
+
+    with caplog.at_level(logging.ERROR, logger=auth_routes.logger.name):
+        cb = client.get(f"/oauth-authorized/SSO?code=abc&state={state}")
+
+    assert cb.status_code == 302
+    assert cb.headers["location"] == "/login?error=oauth_user_info_failed"
+    error_messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == auth_routes.logger.name and record.levelno == logging.ERROR
+    ]
+    assert any(
+        "OAuth account link rejected provider=SSO reason=" in msg
+        for msg in error_messages
+    )
+    assert all(chinese_username not in msg and "u-901" not in msg for msg in error_messages)
 
 
 def test_oauth_callback_rejects_csrf_mismatch_and_disabled(monkeypatch):
