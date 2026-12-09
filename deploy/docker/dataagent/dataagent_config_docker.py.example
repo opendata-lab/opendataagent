@@ -45,7 +45,6 @@ OAUTH_PROVIDERS = [
     #     "name": "SSO",
     #     # Font Awesome 4 class，如 fa-github / fa-google；留空则不显示图标。
     #     "icon": "fa-github",
-    #     "token_key": "access_token",
     #     "remote_app": {
     #         "client_id": "your-client-id",
     #         "client_secret": "your-client-secret",
@@ -64,14 +63,16 @@ OAUTH_PROVIDERS = [
 
 # ---------------------------------------------------------------------------
 # UserInfo 获取与归一化钩子（OAuth 启用时必填）。
-# 仅返回身份和资料字段（sub / username / display_name），
-# 不再由 OAuth 钩子下发 role；角色统一在后台「角色管理 / 用户管理」维护。
+# 仅返回身份和资料字段（sub / preferred_username / display_name）：
+# preferred_username 必须是英文/数字等 ASCII 登录名（与 OpenDataWorks 一致），
+# 中文姓名请放到 display_name；不再由 OAuth 钩子下发 role，角色统一在后台
+# 「角色管理 / 用户管理」维护。
 #
 #   from custom_sso_user_info import oauth_user_info
 #   OAUTH_USER_INFO = oauth_user_info
 # ---------------------------------------------------------------------------
 OAUTH_USER_INFO = None
-# OAuth 返回的用户名就是 DataAgent 的同名账号：首次登录绑定同名账号，没有则注册普通用户。
+# DataAgent 按 preferred_username 匹配同名账号：首次登录绑定同名账号，没有则注册普通用户。
 
 # ---------------------------------------------------------------------------
 # 其他运行时配置覆盖（可选）：键为 dataagent-backend/config.py 中 Settings 的

@@ -13,27 +13,48 @@ access token，因此可像 FAB 一样直接 ``.get("userinfo")``。
        from custom_sso_user_info import oauth_user_info
        OAUTH_USER_INFO = oauth_user_info
 
+OIDC 标准 Claims 与映射说明：
+- 按 OIDC Core 5.1 Standard Claims
+  （https://openid.net/specs/openid-connect-core-1_0.html#StandardClaims），
+  标准 UserInfo 字段为 ``sub``（稳定唯一标识）、``preferred_username``（登录名）、
+  ``name``（全名/显示名）——OIDC 规范里没有 ``username`` 标准字段；自研 IdP 则常使用
+  ``uid`` / ``username`` / ``name``。
+- 钩子负责把 IdP 字段映射到 DataAgent 约定的三个键：
+  ``sub`` ← ``sub`` 或 ``uid``，``preferred_username`` ← ``preferred_username`` 或
+  ``username``，``display_name`` ← ``name`` 或 ``nickname``。
+- 切勿把中文 ``name``（如「张三」）填入 ``preferred_username``：DataAgent 登录名必须满足
+  ``^[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}$``（与 OpenDataWorks 的 ASCII 登录名一致），
+  中文姓名应放到 ``display_name``，否则首次登录建号会失败。
+
 契约：
 - 入参 ``provider``：``OAUTH_PROVIDERS[0]["name"]``。
 - 入参 ``token_response``：token endpoint 返回的完整 dict。
 - 入参 ``oauth_remotes``：provider → 已绑定 token 的同步 HTTP client；相对 URL
   基于 ``remote_app.api_base_url`` 解析，单次 HTTP 请求超时固定为 15 秒。
 - 返回 dict 只读三个字段，由钩子把 IdP 自己的字段翻译过来：
-  ``sub``（必填，稳定的身份标识）、``preferred_username``（登录用户名，英文、数字或
-  ``. _ @ + -``，与 OpenDataWorks 的用户名一致；缺省用 ``sub``）、``display_name``
-  （显示名，可为中文；缺省为用户名）。其他字段（``username``、``name`` 等）不读取。
+  ``sub``（必填，稳定的身份标识）、``preferred_username``（登录用户名，1-128 位英文、
+  数字或 ``. _ @ + -``，以字母或数字开头，与 OpenDataWorks 一致；缺省用 ``sub``）、
+  ``display_name``（显示名，可为中文；缺省为用户名）。其他字段（``username``、
+  ``name`` 等）不读取。
 - 显示名只在账号的显示名为空或等于用户名时写入，用户自己改过的不覆盖。
 - 不要返回 ``role``：角色和管理员权限统一在 DataAgent 后台「用户管理 / 角色管理」
   维护，OAuth 钩子不再决定角色。
 - 钩子必须同步，DataAgent 会在线程中执行，避免阻塞 FastAPI 事件循环。
 - 同一钩子可能被并发调用；不要使用未加锁的共享可变状态，也不要记录
   ``token_response``、access token 或 refresh token。
-- 抛异常、超时或返回非 dict：仅该次登录失败，服务继续运行。
+- 抛异常、超时或返回非 dict：仅该次登录失败，服务继续运行（在钩子内主动抛
+  ``ValueError`` 会在后端日志中记录 ``OAUTH_USER_INFO failed ... error_type=ValueError``，
+  便于排查字段映射错误）。
 """
+
+import re
+
+# 与 dataagent-backend/core/accounts/store.py 中 validate_username 保持一致
+_USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}$")
 
 
 def oauth_user_info(provider: str, token_response: dict, oauth_remotes: dict) -> dict:
-    """示例：自研 IdP 返回 {"code":0,"data":{"uid":...,"username":...,"name":"张三"}}。"""
+    """示例：兼容标准 OIDC（sub/preferred_username/name）与常见自研 IdP（uid/username/name）。"""
     if provider != "SSO":
         raise ValueError(f"unsupported OAuth provider: {provider}")
 
@@ -42,9 +63,25 @@ def oauth_user_info(provider: str, token_response: dict, oauth_remotes: dict) ->
     raw = response.json()
     payload = raw.get("data") or raw
 
+    # 唯一标识优先取标准 sub，自研 IdP 回退 uid；不要用邮箱/昵称等可变值。
+    sub = str(payload.get("sub") or payload.get("uid") or "").strip()
+    if not sub:
+        raise ValueError("UserInfo 缺少稳定的用户标识（sub / uid）")
+
+    # 登录名优先取标准 preferred_username，自研 IdP 回退 username；切勿填入中文 name。
+    preferred_username = str(
+        payload.get("preferred_username") or payload.get("username") or ""
+    ).strip()
+    if not _USERNAME_RE.fullmatch(preferred_username or sub):
+        raise ValueError(
+            "preferred_username（缺省回退 sub）必须为 1-128 位英文、数字或 . _ @ + -，"
+            "且以字母或数字开头；请勿将中文姓名填入 preferred_username"
+        )
+
+    display_name = str(payload.get("name") or payload.get("nickname") or "").strip()
+
     return {
-        # 唯一标识优先取不可变字段（uid/sub），不要用邮箱/昵称等可变值。
-        "sub": str(payload.get("uid") or payload.get("sub") or ""),
-        "preferred_username": str(payload.get("username") or payload.get("preferred_username") or ""),
-        "display_name": str(payload.get("name") or payload.get("nickname") or ""),
+        "sub": sub,
+        "preferred_username": preferred_username,
+        "display_name": display_name,
     }
