@@ -1,0 +1,15 @@
+# 一个会话路由到所有助手实施计划
+
+日期 2026-12-08，待评审。先定稿 [2026-12-08-agent-routing-design.md](../design/2026-12-08-agent-routing-design.md)。以下任务在一次交付中完成。
+
+1. **验证 Pi 段切换。** 在 `dataagent-runtime-pi/src/protocol/frames.ts`、`src/main.ts`、`src/kernel/cell.ts`、`src/kernel/sdk-session.ts` 与 `dataagent-backend/core/pi_runtime.py` 验证最小委派链。主助手发委派工具调用并保存 checkpoint，专家触发卡片，重启后恢复专家，再把结果作为对应原调用的工具结果恢复主助手。验证并列工具调用在段切换时的收尾、事件顺序、帧及 checkpoint 大小限制，以及每次切换后旧进程和沙箱释放。闸门通过后锁定协议。
+2. **落地话题、提交与授权。** 修改 `models/schemas.py`、`api/routes.py`、`core/task_submission_service.py`、`core/topic_task_store.py`，增加 Alembic 加法迁移，复用 `core/accounts/service.py` 与现有目录。实现自动话题、每轮目标、事务级在途限制、文件引用与全局 MCP 的请求幂等。定向测旧数据和旧请求、Widget 站点隔离、并发发送、撤权、禁用账号及同键重试。保留固定助手的队列、调度、预览及经验总结入口。
+3. **实现委派生命周期。** 修改 `core/task_coordinator.py`、`core/task_executor.py`、`core/session_checkpoint.py`、`core/pi_event_writer.py`，以及 Pi 段协议、沙箱工具与运行时配置。落实总预算、权限上限、工作区清单、卡片事务、审计和取消。扩展 `test_session_checkpoint.py`、`test_task_executor.py`、`test_task_coordinator.py`、`test_pi_runtime_contract.py` 及 Pi 定向用例。覆盖等待期间撤权、重复答卡、额度耗尽、取消与审批竞态，以及外部写入结果未知时不重放。
+4. **接入共享 SDK。** 以 Widget 对话统一设计为集成依赖。修改 `dataagent-frontend/packages/agent-conversation/src/ui/Composer.vue`、`ConversationRoot.vue`、`MessageItem.vue`、`core/streamParser.js`、`core/agentEvents/reducer.js`、`core/useConversation.js`，以及宿主 `NL2SqlChatV2.vue`、`WidgetChat.vue`、`nl2sqlTransport.js` 和 API 客户端。扩展 `contracts/sdk-block-projection/cases.json` 及两端投影测试。验收 `@` 键盘／IME、队列、附件、卡片重连、折叠区状态和固定话题回归。
+5. **接入全局 MCP。** 修改 `api/remote_mcp.py`、`core/remote_mcp_policy.py` 和 `main.py` 的挂载与生命周期。复用个人令牌与结果读取逻辑。更新 `ChatMcpConfigDialog.vue`、`McpTokenCreateDialog.vue`、配置生成工具及 API 文档。扩展 `tests/test_remote_mcp.py`，覆盖授权目录、自动和显式目标、同线程跨助手续问、同键并发、同步进度／后台轮询、撤销令牌、撤销助手授权、附件、跨账号拒绝以及旧 URL。
+6. **定向验证与真实冒烟。** 先执行 Python 3.13 定向 pytest，按 `.nvmrc` 执行 `nvm use` 后运行 Pi 协议用例、共享 SDK／宿主 Vitest 和所需构建。再按 `AGENTS.md:81–189` 走真实入口。
+   - 使用 Docker MySQL `127.0.0.1:3326` 的 `dataagent` schema、本地 Redis `127.0.0.1:6379`、`dataagent-backend/.venv-py313`。迁移，配置真实 provider，构建 Pi 和 `oda-sandbox:latest`，启动 `main:app` 和前端，验证登录以及真实 `POST /api/v1/nl2sql/topics`。
+   - 用具备两个授权专家的普通用户提一轮真实跨域问数，例如查询最近 30 天工作流发布趋势并生成图表或报告。再在同一话题 `@` 专家追问。核对 `deliver-message` 返回 `accepted=true`、协调器接手、状态 `waiting → running → finished`、SDK SSE、最终消息持久化、附件和 `engine_kind=pi_agent_core`。在真正等待的专家卡片处刷新并重启后端，分别验证问答、确认／拒绝、权限撤销和取消。取消后核对 `suspended` 及无法重复提交卡片。另验 Widget 登录站点、会话恢复和同组件卡片。
+   - 通过 Nginx 和标准 MCP 客户端，使用一枚个人令牌连接统一 URL，验证目录、实问、同一 `thread_id` 下跨专家续聊、断线同键恢复、`get_run` 和文件下载。覆盖超过 30 秒的同步工具调用、后台调用和令牌吊销。目标 ZCode 桌面端长等待已列在 `docs/TODO.md:27`，若验收环境仍无法运行，记录具体未覆盖范围。
+   - 报告 MySQL schema、Redis 启动方式、解释器、模型及凭据类型、通过与跳过的用例。清理冒烟话题，停止本次启动的服务。确认的延期项和未完成的环境验证记入 `docs/TODO.md`，附日期、依据和关联报告。
+7. **部署和回退。** 同一次发布更新迁移、后端、Pi、主站及 Widget。保留 `/api/v1/remote-agents/` 代理前缀，核对两处 Nginx 读写超时和关闭缓冲。更新 `docs/handbook/api.md` 与 `deploy/README.md`。发布前验证迁移与回退镜像都认识新增 Alembic revision，当前容器入口会自动执行迁移。回退时先停止新自动提交，用新版协调器完成或取消活跃自动任务，再切回携带兼容迁移的上一版应用。保留自动话题、事件和文件，新功能恢复后可读取历史。验收旧应用对保留的内部编排器 ID 拒绝执行，并验证固定话题及旧 MCP URL 可用。`dataagent-backend/docker-entrypoint.sh:27`
