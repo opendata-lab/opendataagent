@@ -547,33 +547,44 @@ const onKeydown = (event) => {
 .dac-input::placeholder { color: #A0AABF; }
 .dac-composer-side {
   display: flex;
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
   align-items: center;
   gap: 4px;
   margin-left: auto;
 }
-.dac-composer-side .dac-send-control { margin-left: 2px; }
+.dac-composer-side .dac-send-control { flex: none; margin-left: 2px; }
 .dac-perm-icon.is-default { color: #409eff; }
 .dac-perm-icon.is-acceptEdits { color: #e6a23c; }
 .dac-perm-icon.is-plan { color: #909399; }
 .dac-perm-icon.is-bypassPermissions { color: #c0392b; }
 .dac-composer-footer {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 8px;
   align-items: center;
   justify-content: space-between;
   margin-top: 6px;
   padding-inline: 0;
 }
+/* In a narrow panel the permission picker keeps only its shield, whose colour
+   already tells the mode, so the model name keeps its room. */
+.dac-composer-footer { container-type: inline-size; }
+@container (max-width: 320px) {
+  .dac-composer-actions .dac-option-picker[part~="permission-picker"] .dac-option-label { display: none; }
+}
+/* One row at any width: the pickers give up label width (ellipsis) before
+   anything wraps. A wrapped footer pushed "+" onto a line of its own in the
+   narrow widget once the permission label was "Bypass permissions". */
 .dac-composer-actions {
   display: flex;
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
 }
+.dac-composer-actions > .dac-action-btn { flex: none; }
 .dac-slash {
   margin: 0 0 8px;
   padding: 4px;

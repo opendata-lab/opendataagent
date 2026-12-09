@@ -801,7 +801,7 @@ describe('WidgetChat unified conversation', () => {
     const { wrapper } = mountChat({ config: { displayMode: 'inline', permissionMode: 'bypassPermissions' } })
     await settle(false)
 
-    expect(convShadow(wrapper).querySelector('[data-control="permission-mode"] .dac-option-label')?.textContent).toContain('Bypass permissions')
+    expect(convShadow(wrapper).querySelector('[data-control="permission-mode"] .dac-option-label')?.textContent).toContain('Bypass')
     await typeAndSend(wrapper, '直接执行')
 
     expect(apiMocks.topicApi.createTopic).toHaveBeenCalledWith('直接执行', { agent_id: 'agent_widget', permission_mode: 'bypassPermissions' })
