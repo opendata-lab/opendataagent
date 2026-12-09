@@ -406,7 +406,7 @@ const { topicApi, agentApi } = api
 
 // ── State ────────────────────────────────────────────────────────────────────
 const agents = ref([])
-const settings = reactive({ providers: [], default_provider_id: '', default_model: '' })
+const settings = reactive({ providers: [], default_provider_id: '', default_model: '', default_context_window: 0 })
 const agentSelectValue = ref('')
 const agentLoading = ref(true)
 const agentLoadError = ref('')
@@ -651,6 +651,7 @@ async function loadSettings() {
     settings.providers = enabledProviders
     settings.default_provider_id = String(config?.default_provider_id || enabledProviders[0]?.provider_id || '')
     settings.default_model = String(config?.default_model || enabledProviders[0]?.default_model || enabledProviders[0]?.models?.[0] || '')
+    settings.default_context_window = Number(config?.default_context_window) || 0
   } catch {
     // non-fatal
   }
@@ -1027,6 +1028,7 @@ const conversationComposerConfig = computed(() => ({
   providers: settings.providers,
   default_provider_id: settings.default_provider_id,
   default_model: settings.default_model,
+  defaultContextWindow: settings.default_context_window,
   permissionModes: PERMISSION_MODE_OPTIONS,
   permissionMode: currentTopic.value?.permission_mode || permissionMode.value,
   slashCommands: slashCommands.value,

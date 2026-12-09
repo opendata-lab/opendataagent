@@ -27,6 +27,7 @@ const toConversationMessage = (row) => ({
   status: row?.status ? String(row.status) : undefined,
   error: row?.error ?? undefined,
   feedback: row?.feedback ? String(row.feedback) : '',
+  usage: row?.usage || undefined,
   resumeAfterSeq: Number(row?.resume_after_seq) || 0,
 })
 

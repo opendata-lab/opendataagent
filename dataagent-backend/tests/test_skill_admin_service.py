@@ -524,6 +524,35 @@ def test_resolve_runtime_provider_selection_carries_the_models_output_ceiling(mo
     assert flash["context_window"] is None
 
 
+def test_runtime_provider_configs_expose_configured_context_windows(monkeypatch):
+    payload = {
+        "provider_id": "deepseek",
+        "model": "deepseek-v4-pro",
+        "provider_settings": {
+            "deepseek": {
+                "provider_id": "deepseek",
+                "provider_enabled": True,
+                "auth_token": "token",
+                "base_url": "https://api.example.invalid/anthropic",
+                "api_format": "/v1/messages",
+                "enabled_models": ["deepseek-v4-pro", "deepseek-v4-flash"],
+                "models": [
+                    {"id": "deepseek-v4-pro", "max_output_tokens": 32000, "context_window": 1000000},
+                    {"id": "deepseek-v4-flash", "max_output_tokens": None},
+                ],
+                "model_detections": {},
+            }
+        },
+    }
+
+    configs = skill_admin_service.list_provider_configs(payload=payload, enabled_only=True, runtime_only=True)
+
+    deepseek = next(item for item in configs if item["provider_id"] == "deepseek")
+    assert deepseek["models"] == ["deepseek-v4-pro", "deepseek-v4-flash"]
+    # Only configured windows are listed; the composer falls back for the rest.
+    assert deepseek["context_windows"] == {"deepseek-v4-pro": 1000000}
+
+
 def test_delete_current_provider_persists_fallback_selection(monkeypatch):
     captured = {}
 

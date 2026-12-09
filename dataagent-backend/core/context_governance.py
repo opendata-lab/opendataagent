@@ -61,6 +61,11 @@ def resolve_prune_watermarks(cfg: Any) -> tuple[float, float]:
     return high, target
 
 
+def max_context_tokens(cfg: Any) -> int:
+    """Window Pi assumes for a model without a configured one (cell.ts)."""
+    return int(getattr(cfg, "dataagent_context_max_context_tokens", 64_000))
+
+
 def build_governance_settings(cfg: Any, provider_env: dict[str, str] | None = None) -> dict[str, Any]:
     """Assemble the ``governance_settings`` section of the cell.init frame."""
     high, target = resolve_prune_watermarks(cfg)
@@ -69,7 +74,7 @@ def build_governance_settings(cfg: Any, provider_env: dict[str, str] | None = No
             getattr(cfg, "dataagent_context_max_inline_result_bytes", 16 * 1024)
         ),
         "protect_tail_turns": int(getattr(cfg, "dataagent_context_protect_tail_turns", 6)),
-        "max_context_tokens": int(getattr(cfg, "dataagent_context_max_context_tokens", 64_000)),
+        "max_context_tokens": max_context_tokens(cfg),
         "prune_high_watermark_ratio": high,
         "prune_target_ratio": target,
         "cache_retention": resolve_cache_retention(cfg, provider_env),

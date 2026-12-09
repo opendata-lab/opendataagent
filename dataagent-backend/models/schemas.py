@@ -235,6 +235,8 @@ class RuntimeProviderConfig(BaseModel):
     display_name: str
     provider_group: str = ""
     models: List[str] = Field(default_factory=list)
+    # Configured context window per model id; models without one are absent.
+    context_windows: Dict[str, int] = Field(default_factory=dict)
     default_model: str = ""
     enabled: bool = False
     provider_enabled: bool = False
@@ -246,6 +248,8 @@ class RuntimeConfigResponse(BaseModel):
     default_provider_id: str = ""
     default_model: str = ""
     providers: List[RuntimeProviderConfig] = Field(default_factory=list)
+    # Context window assumed for models without a configured one.
+    default_context_window: int = 0
 
 
 class WidgetAllowedSite(BaseModel):

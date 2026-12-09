@@ -173,10 +173,10 @@ const DEFAULT_SUGGESTIONS = [
 ]
 const TOPIC_STATUS_REFRESH_INTERVAL_MS = 3000
 const PERMISSION_MODE_OPTIONS = [
-  { value: 'default', label: 'Default' },
-  { value: 'acceptEdits', label: 'Accept edits' },
-  { value: 'plan', label: 'Plan mode' },
-  { value: 'bypassPermissions', label: 'Bypass permissions' },
+  { value: 'default', label: 'Default', desc: '每次写操作前都需确认' },
+  { value: 'acceptEdits', label: 'Accept edits', desc: '草稿写自动执行，发布/上线仍确认' },
+  { value: 'plan', label: 'Plan mode', desc: '先只读出计划，批准后再执行' },
+  { value: 'bypassPermissions', label: 'Bypass permissions', desc: '全部自动执行，不再确认' },
 ]
 const SDK_TO_TOPIC_STATUS = {
   queued: 'waiting',
@@ -231,6 +231,7 @@ const runtimeConfig = reactive({
   providers: [],
   default_provider_id: '',
   default_model: '',
+  default_context_window: 0,
 })
 
 const agentPresetQuestions = ref([])
@@ -309,6 +310,7 @@ const conversationComposerConfig = computed(() => ({
   providers: runtimeConfig.providers,
   default_provider_id: runtimeConfig.default_provider_id,
   default_model: runtimeConfig.default_model,
+  defaultContextWindow: runtimeConfig.default_context_window,
   permissionModes: PERMISSION_MODE_OPTIONS,
   permissionMode: currentTopic.value?.permission_mode || permissionMode.value,
   slashCommands: slashCommands.value,
@@ -750,6 +752,7 @@ const loadConfig = async () => {
     runtimeConfig.providers = enabledProviders
     runtimeConfig.default_provider_id = config?.default_provider_id || enabledProviders[0]?.provider_id || ''
     runtimeConfig.default_model = config?.default_model || enabledProviders[0]?.default_model || enabledProviders[0]?.models?.[0] || ''
+    runtimeConfig.default_context_window = Number(config?.default_context_window) || 0
     demoMode.value = false
     configLoaded.value = true
   } catch (error) {

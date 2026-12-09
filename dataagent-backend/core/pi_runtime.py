@@ -351,10 +351,25 @@ def _stdio_frame_limit() -> int:
     return max(1024 * 1024, configured)
 
 
+# Keys that describe the latest model call rather than a running total.
+_LATEST_USAGE_KEYS = frozenset({"context_tokens"})
+
+
+def context_tokens(usage: dict[str, Any] | None) -> int | None:
+    """Tokens one model call sent as context: fresh input plus cached prompt."""
+    if not isinstance(usage, dict):
+        return None
+    parts = [usage.get(key) for key in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")]
+    numbers = [value for value in parts if isinstance(value, (int, float)) and not isinstance(value, bool)]
+    return int(sum(numbers)) if numbers else None
+
+
 def accumulate_usage(previous: dict[str, Any] | None, current: dict[str, Any] | None) -> dict[str, Any]:
     total = dict(previous or {})
     for key, value in (current or {}).items():
-        if isinstance(value, dict):
+        if key in _LATEST_USAGE_KEYS:
+            total[key] = value
+        elif isinstance(value, dict):
             total[key] = accumulate_usage(total.get(key), value)
         elif isinstance(value, (int, float)) and not isinstance(value, bool):
             total[key] = (total.get(key) or 0) + value
@@ -459,7 +474,11 @@ async def execute_pi_run(
                     discard = str(event_data["discard_turn_id"])
                     answer_parts = [part for part in answer_parts if part[0] != discard]
                 elif event_type == "usage.updated":
-                    usage = accumulate_usage(usage, event_data.get("usage"))
+                    call_usage = event_data.get("usage")
+                    usage = accumulate_usage(usage, call_usage)
+                    latest_context = context_tokens(call_usage)
+                    if latest_context is not None:
+                        usage["context_tokens"] = latest_context
                 elif event_type in TERMINAL_EVENT_TYPES:
                     return _outcome_from_terminal_event(event_type,event_data,"".join(text for _, text in answer_parts),usage,highest_sequence)
             elif ftype == "protocol.error":

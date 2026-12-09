@@ -1,4 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { pickOption } from '../../../packages/agent-conversation/src/__tests__/pickerHelpers.js'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick, reactive } from 'vue'
 
@@ -161,10 +162,7 @@ async function typeAndSend(wrapper, text) {
 }
 
 async function choosePermissionMode(wrapper, value) {
-  const select = convShadow(wrapper).querySelector('[data-control="permission-mode"]')
-  if (!select) throw new Error('permission mode select not found')
-  select.value = value
-  select.dispatchEvent(new Event('change', { bubbles: true }))
+  await pickOption(convShadow(wrapper), 'permission-mode', value)
   await settle()
 }
 
@@ -674,8 +672,8 @@ describe('WidgetChat unified conversation', () => {
     expect(messageActionsSource).toContain('opacity: 0;')
     expect(messageActionsSource).toContain('.dac-message:hover .dac-actions')
     expect(messageActionsSource).toContain('.dac-actions:focus-within { opacity: 1; }')
-    // Permission select is gated only by `disabled`, never by `active` (busy)
-    const permSelect = composerSource.match(/data-control="permission-mode"([\s\S]*?)@change/)
+    // Permission picker is gated only by `disabled`, never by `active` (busy)
+    const permSelect = composerSource.match(/control="permission-mode"([\s\S]*?)@update:modelValue/)
     expect(permSelect).not.toBeNull()
     expect(permSelect[1]).toContain(':disabled="disabled"')
     expect(permSelect[1]).not.toContain('active')
@@ -803,7 +801,7 @@ describe('WidgetChat unified conversation', () => {
     const { wrapper } = mountChat({ config: { displayMode: 'inline', permissionMode: 'bypassPermissions' } })
     await settle(false)
 
-    expect(convShadow(wrapper).querySelector('.dac-permission-picker .dac-picker-label')?.textContent).toContain('Bypass permissions')
+    expect(convShadow(wrapper).querySelector('[data-control="permission-mode"] .dac-option-label')?.textContent).toContain('Bypass permissions')
     await typeAndSend(wrapper, '直接执行')
 
     expect(apiMocks.topicApi.createTopic).toHaveBeenCalledWith('直接执行', { agent_id: 'agent_widget', permission_mode: 'bypassPermissions' })

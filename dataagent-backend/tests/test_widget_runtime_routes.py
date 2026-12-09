@@ -352,3 +352,6 @@ def test_widget_events_and_runtime_config(monkeypatch):
     assert payload["default_provider_id"] == "openrouter"
     assert "api_key_set" not in payload["providers"][0]
     assert "mysql_host" not in payload
+    # The composer's context ring needs each model's window and the fallback.
+    assert isinstance(payload["providers"][0]["context_windows"], dict)
+    assert payload["default_context_window"] > 0

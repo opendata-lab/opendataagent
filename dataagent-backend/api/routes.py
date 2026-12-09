@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from api.topic_file_response import topic_file_response
 from config import get_settings
+from core.context_governance import max_context_tokens
 from core.accounts import (
     AccountContext,
     AgentAccessDeniedError,
@@ -100,6 +101,7 @@ def api_runtime_config(_ctx: AccountContext = Depends(current_account_context)):
                 display_name=str(item.get("display_name") or ""),
                 provider_group=str(item.get("provider_group") or ""),
                 models=list(item.get("models") or []),
+                context_windows=dict(item.get("context_windows") or {}),
                 default_model=str(item.get("default_model") or ""),
                 enabled=bool(item.get("enabled")),
                 provider_enabled=bool(item.get("provider_enabled")),
@@ -112,6 +114,8 @@ def api_runtime_config(_ctx: AccountContext = Depends(current_account_context)):
         default_provider_id=str(payload.get("default_provider_id") or ""),
         default_model=str(payload.get("default_model") or ""),
         providers=providers,
+        # Pi uses this when a model has no configured window (cell.ts).
+        default_context_window=max_context_tokens(get_settings()),
     )
 
 
