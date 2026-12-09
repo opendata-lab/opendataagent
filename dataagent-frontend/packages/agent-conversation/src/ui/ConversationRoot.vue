@@ -53,6 +53,7 @@
       :endpoint-ready="endpointApi.ready.value"
       :ensure-endpoint="endpointApi.ensure"
       :generation="endpointApi.generation.value"
+      :context-tokens="contextTokens"
       @update:modelValue="onDraft"
       @send="onComposerSend"
       @cancel="conversation.cancel"
@@ -89,6 +90,7 @@ import { useEndpoint } from '../core/useEndpoint.js'
 import { useConversation } from '../core/useConversation.js'
 import { TERMINAL_RUN_STATUSES } from '../core/runStatus.js'
 import { downloadBlob } from '../utils/fileDownload.js'
+import { latestContextTokens } from '../core/contextUsage.js'
 
 const props = defineProps({
   endpoint: { type: String, default: '' },
@@ -167,6 +169,7 @@ const conversation = useConversation({
   emit,
   settings: () => settings,
 })
+const contextTokens = computed(() => latestContextTokens(conversation.messages.value))
 
 // Without these the two waiting states have no exit: a run parked on
 // waiting_permission renders a card nobody can answer, and stays parked.

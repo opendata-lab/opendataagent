@@ -1046,7 +1046,7 @@ def run_suite(screenshots_dir: Path | None = None):
               for (let i = 0; i < 25 && !inner.textContent.includes('计划已执行'); i++) {
                 await new Promise(r => setTimeout(r, 80));
               }
-              const modeAfterPlan = inner.querySelector('[data-control="permission-mode"]')?.value;
+              const modeAfterPlan = inner.querySelector('[data-control="permission-mode"]')?.getAttribute('data-value');
               const planFinished = inner.textContent.includes('计划已执行');
 
               return { chipText, questionCardShown, failedBannerShown, askFinished, planShown, modeAfterPlan, planFinished };

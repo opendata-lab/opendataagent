@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeAll } from 'vitest'
 import { nextTick } from 'vue'
+import { pickOption, pickedValue } from './pickerHelpers.js'
 import { defineAgentConversation, DEFAULT_TAG } from '../element.js'
 import { buildCommands } from '../core/slashCommands.js'
 
@@ -195,7 +196,7 @@ describe('composer configuration', () => {
 
     el.shadowRoot.querySelector('[data-control="model"]').click()
     await settle()
-    const options = [...el.shadowRoot.querySelectorAll('.dac-model-options [role="option"]')]
+    const options = [...el.shadowRoot.querySelectorAll('.dac-option-menu [role="option"]')]
     expect(options.map((option) => option.dataset.value)).toEqual(['ready::live-model'])
 
     await el.sendMessage('你好')
@@ -278,12 +279,12 @@ describe('custom model picker', () => {
     await settle()
     trigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
     await settle()
-    expect(el.shadowRoot.querySelector('.dac-model-options')).toBeNull()
+    expect(el.shadowRoot.querySelector('.dac-option-menu')).toBeNull()
     trigger.click()
     await settle()
     document.body.dispatchEvent(new Event('pointerdown', { bubbles: true, composed: true }))
     await settle()
-    expect(el.shadowRoot.querySelector('.dac-model-options')).toBeNull()
+    expect(el.shadowRoot.querySelector('.dac-option-menu')).toBeNull()
     el.remove()
   })
 })
@@ -447,19 +448,46 @@ describe('slash behaviour matches the shells it replaces', () => {
   })
 })
 
+describe('composer layout', () => {
+  it('puts attach and permission on the left, model, context ring and send on the right', async () => {
+    const transport = makeTransport({
+      loadConversation: vi.fn(async () => ({
+        messages: [{ id: 'a1', role: 'assistant', content: '好', status: 'finished', usage: { context_tokens: 64000 } }],
+        run: null,
+      })),
+    })
+    const el = await mount({
+      transportFactory: () => transport,
+      composerConfig: {
+        ...CONFIG,
+        providers: CONFIG.providers.map((p) => ({ ...p, context_windows: Object.fromEntries((p.models || []).map((m) => [m, 256000])) })),
+      },
+    })
+    const left = el.shadowRoot.querySelector('[part~="actions"]')
+    const right = el.shadowRoot.querySelector('[part~="side"]')
+    expect(left.querySelector('[data-control="permission-mode"]')).not.toBeNull()
+    expect(right.querySelector('[data-control="model"]')).not.toBeNull()
+    expect(right.querySelector('[part~="context-ring"]')).not.toBeNull()
+    expect(right.querySelector('[part~="send-button"]')).not.toBeNull()
+    expect(left.querySelector('[data-control="model"]')).toBeNull()
+    // Closed pickers show an icon and the option's short text, not a native select.
+    expect(el.shadowRoot.querySelector('select')).toBeNull()
+    expect(left.querySelector('[data-control="permission-mode"] .dac-option-icon svg')).not.toBeNull()
+    expect(right.querySelector('[data-control="model"] .dac-option-icon svg')).not.toBeNull()
+  })
+})
+
 describe('permission mode', () => {
   it('persists the choice when the host can store it', async () => {
     const setPermissionMode = vi.fn(async () => {})
     const transport = makeTransport({ setPermissionMode })
     const el = await mount({ transportFactory: () => transport, composerConfig: CONFIG })
 
-    const select = el.shadowRoot.querySelector('[data-control="permission-mode"]')
-    select.value = 'bypassPermissions'
-    select.dispatchEvent(new Event('change'))
+    await pickOption(el.shadowRoot, 'permission-mode', 'bypassPermissions')
     await settle()
 
     expect(setPermissionMode).toHaveBeenCalledWith('bypassPermissions')
-    expect(select.value).toBe('bypassPermissions')
+    expect(pickedValue(el.shadowRoot, 'permission-mode')).toBe('bypassPermissions')
     el.remove()
   })
 
@@ -474,12 +502,10 @@ describe('permission mode', () => {
     const el = await mount({ transportFactory: () => transport, composerConfig: CONFIG })
     el.addEventListener('dataagent-error', (event) => errors.push(event.detail))
 
-    const select = el.shadowRoot.querySelector('[data-control="permission-mode"]')
-    select.value = 'bypassPermissions'
-    select.dispatchEvent(new Event('change'))
+    await pickOption(el.shadowRoot, 'permission-mode', 'bypassPermissions')
     await settle()
 
-    expect(el.shadowRoot.querySelector('[data-control="permission-mode"]').value).toBe('default')
+    expect(pickedValue(el.shadowRoot, 'permission-mode')).toBe('default')
     expect(errors).toHaveLength(1)
     el.remove()
   })
@@ -491,7 +517,7 @@ describe('permission mode', () => {
       composerConfig: { ...CONFIG, permissionMode: 'bypassPermissions' }
     })
 
-    expect(el.shadowRoot.querySelector('[data-control="permission-mode"]').value)
+    expect(pickedValue(el.shadowRoot, 'permission-mode'))
       .toBe('bypassPermissions')
     el.remove()
   })
@@ -500,9 +526,7 @@ describe('permission mode', () => {
     const transport = makeTransport()
     const el = await mount({ transportFactory: () => transport, composerConfig: CONFIG })
 
-    const select = el.shadowRoot.querySelector('[data-control="permission-mode"]')
-    select.value = 'bypassPermissions'
-    select.dispatchEvent(new Event('change'))
+    await pickOption(el.shadowRoot, 'permission-mode', 'bypassPermissions')
     await settle()
 
     await el.sendMessage('开始')
@@ -595,7 +619,7 @@ describe('after a plan is approved', () => {
 
     await approve(el)
     expect(transport.submitInteraction).toHaveBeenCalledWith(expect.objectContaining({ requestId: 'plan-1', payload: { decision: 'allow' } }))
-    expect(picker(el).value).toBe('acceptEdits')
+    expect(picker(el).getAttribute('data-value')).toBe('acceptEdits')
     expect(transport.setPermissionMode).not.toHaveBeenCalled()
     el.remove()
   })
@@ -607,7 +631,7 @@ describe('after a plan is approved', () => {
     await flush()
 
     await approve(el)
-    expect(picker(el).value).toBe('plan')
+    expect(picker(el).getAttribute('data-value')).toBe('plan')
     el.remove()
   })
 
@@ -618,17 +642,17 @@ describe('after a plan is approved', () => {
     await flush()
 
     await approve(el)
-    expect(picker(el).value).toBe('acceptEdits')
+    expect(picker(el).getAttribute('data-value')).toBe('acceptEdits')
 
     // Host recomputes composerConfig with a fresh object (e.g. after topic list refresh)
     el.composerConfig = { permissionModes: MODES, permissionMode: 'plan', suggestions: ['新推荐'] }
     await settle()
-    expect(picker(el).value).toBe('acceptEdits')
+    expect(picker(el).getAttribute('data-value')).toBe('acceptEdits')
 
     // Switching to another conversation whose saved mode is also 'plan' restores 'plan'
     el.endpoint = '/conv/b'
     await settle()
-    expect(picker(el).value).toBe('plan')
+    expect(picker(el).getAttribute('data-value')).toBe('plan')
     el.remove()
   })
 
@@ -640,7 +664,7 @@ describe('after a plan is approved', () => {
     await flush()
 
     await approve(el)
-    expect(picker(el).value).toBe('plan')
+    expect(picker(el).getAttribute('data-value')).toBe('plan')
     el.remove()
   })
 })

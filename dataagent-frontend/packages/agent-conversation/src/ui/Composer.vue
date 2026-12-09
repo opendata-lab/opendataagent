@@ -52,29 +52,9 @@
         @input="onInput($event.target.value)"
         @keydown="onKeydown"
       />
+    <!-- Left: attach and permission mode. Right: model, context ring, send. -->
     <div class="dac-composer-footer" part="footer controls">
       <div class="dac-composer-actions" part="actions">
-        <label v-if="shows('permissionMode') && permissionModes.length" class="dac-picker dac-permission-picker" part="permission-picker" title="权限模式">
-          <span class="dac-perm-dot" :class="`is-${permissionMode}`" aria-hidden="true" />
-          <span class="dac-picker-label">{{ permissionModeLabel }}</span>
-          <select
-            class="dac-picker-select"
-            part="permission-select"
-            data-control="permission-mode"
-            aria-label="权限模式"
-            :disabled="disabled"
-            :value="permissionMode"
-            @change="onPermissionChange($event.target.value)"
-          >
-            <option
-              v-for="mode in permissionModes"
-              :key="mode.value"
-              :value="mode.value"
-              :title="mode.desc || ''"
-            >{{ mode.label }}</option>
-          </select>
-        </label>
-
         <!-- Attaching exists only when the host can store a file. -->
         <template v-if="canUpload">
           <input
@@ -104,14 +84,48 @@
           </button>
         </template>
 
+        <OptionPicker
+          v-if="shows('permissionMode') && permissionModes.length"
+          kind="permission"
+          control="permission-mode"
+          aria-label="权限模式"
+          list-label="权限模式"
+          :model-value="permissionMode"
+          :options="permissionModes"
+          :disabled="disabled"
+          @update:modelValue="onPermissionChange"
+        >
+          <template #icon>
+            <svg class="dac-perm-icon" :class="`is-${permissionMode}`" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M12 3 5 6v5c0 4.4 3 8.3 7 9.5 4-1.2 7-5.1 7-9.5V6l-7-3Z" />
+            </svg>
+          </template>
+        </OptionPicker>
+
         <slot name="composer-actions" />
-        <ModelPicker
-          v-if="shows('model') && providers.length"
-          :model-value="modelKey" :options="modelOptions" :disabled="disabled || active"
-          @update:modelValue="onModelChange"
-        />
       </div>
-      <span v-if="runDetail" class="dac-run-detail" part="run-detail">{{ runDetail }}</span>
+      <div class="dac-composer-side" part="side">
+        <span v-if="runDetail" class="dac-run-detail" part="run-detail">{{ runDetail }}</span>
+        <OptionPicker
+          v-if="shows('model') && providers.length"
+          kind="model"
+          control="model"
+          aria-label="模型"
+          list-label="可用模型"
+          placeholder="选择模型"
+          align="end"
+          :model-value="modelKey"
+          :options="modelOptions"
+          :disabled="disabled || active"
+          @update:modelValue="onModelChange"
+        >
+          <template #icon>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3ZM19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15Z" />
+            </svg>
+          </template>
+        </OptionPicker>
+        <ContextRing :used="contextTokens" :window="contextWindow" />
         <button
           v-if="active"
           type="button"
@@ -141,6 +155,7 @@
             <polyline points="5 12 12 5 19 12" />
           </svg>
         </button>
+      </div>
     </div>
     </div>
     <!-- Below the footer: a host's own composer controls. The widget puts its
@@ -156,7 +171,9 @@
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, unref, watch } from 'vue'
 import { isPlainEnterSubmit } from '../core/message.js'
 import { useSlashCommands } from '../core/slashCommands.js'
-import ModelPicker from './ModelPicker.vue'
+import OptionPicker from './OptionPicker.vue'
+import ContextRing from './ContextRing.vue'
+import { contextWindowFor } from '../core/contextUsage.js'
 
 const props = defineProps({
   modelValue: { type: String, default: '' },
@@ -168,6 +185,8 @@ const props = defineProps({
   endpointReady: { type: Boolean, default: false },
   ensureEndpoint: { type: Function, default: null },
   generation: { type: Number, default: 0 },
+  /** The latest model call's context size, for the context ring. */
+  contextTokens: { type: Number, default: null },
 })
 const emit = defineEmits(['update:modelValue', 'send', 'cancel', 'settings-change', 'permission-error', 'resize'])
 
@@ -224,6 +243,7 @@ const permissionMode = ref('')
 // <select> cannot hold two values, and reusing the separator keeps host code
 // that already parses it working.
 const modelKey = computed(() => (providerId.value && model.value ? `${providerId.value}::${model.value}` : ''))
+const contextWindow = computed(() => contextWindowFor(props.config, providerId.value, model.value))
 const modelOptions = computed(() => providers.value.flatMap(provider =>
   provider.models.map(name => ({ value: `${provider.provider_id}::${name}`, name, label: `${provider.provider_id} / ${name}` }))
 ))
@@ -525,6 +545,18 @@ const onKeydown = (event) => {
   overflow-y: auto;
 }
 .dac-input::placeholder { color: #A0AABF; }
+.dac-composer-side {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+.dac-composer-side .dac-send-control { margin-left: 2px; }
+.dac-perm-icon.is-default { color: #409eff; }
+.dac-perm-icon.is-acceptEdits { color: #e6a23c; }
+.dac-perm-icon.is-plan { color: #909399; }
+.dac-perm-icon.is-bypassPermissions { color: #c0392b; }
 .dac-composer-footer {
   display: flex;
   flex-wrap: wrap;
@@ -542,58 +574,6 @@ const onKeydown = (event) => {
   align-items: center;
   gap: 8px;
 }
-/* Geometry and colours copied from the shells' `.v2-model-btn` / `.v2-perm-pill`. */
-.dac-picker {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 3px 8px;
-  border-radius: 6px;
-  color: var(--dac-icon-color, #8a96a6);
-  cursor: pointer;
-  transition: background 0.15s ease, color 0.15s ease;
-  max-width: 160px;
-}
-.dac-picker:hover {
-  background: var(--dac-icon-hover-bg, #eef1f5);
-  color: var(--dac-icon-hover-color, #4a5568);
-}
-.dac-picker-icon { flex: none; }
-/* The visible label sets the width; the select lies on top of it, invisible.
-   A native <select> is as wide as its longest option, so "Bypass permissions"
-   was sizing the control even while it read "Default" — which pushed the
-   attach button and the whole left group out of place. */
-.dac-picker-label {
-  font-size: 12px;
-  white-space: nowrap;
-}
-.dac-picker-select {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  opacity: 0;
-  appearance: none;
-  border: none;
-  background: transparent;
-  font: inherit;
-  cursor: pointer;
-}
-.dac-picker-select:disabled { cursor: not-allowed; }
-.dac-permission-picker { gap: 6px; }
-/* The mode is legible at a glance from the dot alone, as it was before. */
-.dac-perm-dot {
-  width: 8px;
-  height: 8px;
-  flex: none;
-  border-radius: 50%;
-  background: var(--dac-perm-dot-color, #e6a23c);
-}
-.dac-perm-dot.is-default { background: #409eff; }
-.dac-perm-dot.is-acceptEdits { background: #e6a23c; }
-.dac-perm-dot.is-plan { background: #909399; }
-.dac-perm-dot.is-bypassPermissions { background: #c0392b; }
 .dac-slash {
   margin: 0 0 8px;
   padding: 4px;

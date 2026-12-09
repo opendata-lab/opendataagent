@@ -88,7 +88,16 @@ export interface PermissionDecisionPayload {
  */
 export interface ComposerConfig {
   /** As the runtime config returns them — pass `settings.providers` unchanged. */
-  providers?: { provider_id: string; models?: string[]; default_model?: string; enabled?: boolean }[]
+  providers?: {
+    provider_id: string
+    models?: string[]
+    default_model?: string
+    enabled?: boolean
+    /** Configured context window per model id; drives the context ring. */
+    context_windows?: Record<string, number>
+  }[]
+  /** Window assumed for a model without one (DataAgent: `default_context_window`). */
+  defaultContextWindow?: number
   /** Runtime defaults, using the same field names as the existing config API. */
   default_provider_id?: string
   default_model?: string

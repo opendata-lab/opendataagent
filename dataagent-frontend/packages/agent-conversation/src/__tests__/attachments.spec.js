@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeAll } from 'vitest'
 import { nextTick } from 'vue'
+import { pickOption, pickedValue } from './pickerHelpers.js'
 import { defineAgentConversation, DEFAULT_TAG } from '../element.js'
 
 beforeAll(() => {
@@ -394,9 +395,7 @@ describe('attachments across conversations', () => {
     document.body.appendChild(el)
     await settle()
 
-    const select = el.shadowRoot.querySelector('[data-control="permission-mode"]')
-    select.value = 'plan'
-    select.dispatchEvent(new Event('change'))
+    await pickOption(el.shadowRoot, 'permission-mode', 'plan')
     await settle()
 
     // Switch to /conv/b with acceptEdits while /conv/a save is still in flight
@@ -411,7 +410,7 @@ describe('attachments across conversations', () => {
     rejectPermA(new Error('old permission save failed'))
     await settle()
 
-    expect(el.shadowRoot.querySelector('[data-control="permission-mode"]').value).toBe('acceptEdits')
+    expect(pickedValue(el.shadowRoot, 'permission-mode')).toBe('acceptEdits')
     expect(errors).toEqual([])
     el.remove()
   })

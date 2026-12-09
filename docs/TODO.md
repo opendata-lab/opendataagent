@@ -4,6 +4,12 @@
 
 ## DataAgent 运行时与插件
 
+### 上下文压缩阈值与未使用的压缩水位配置
+
+- **现状**（2026-12-08 核实）：Pi 在单次调用的上下文超过「模型窗口 − 16384」时压缩（`pi-coding-agent` `shouldCompact`，`reserveTokens` 默认 16384，`dataagent-runtime-pi/src/kernel/sdk-session.ts` 未覆盖）。模型配置了窗口时用配置值（`cell.ts:180`），未配置时才用后端 `dataagent_context_max_context_tokens`（默认 64k）。用户反馈多轮对话从未见到压缩：内网模型窗口配置为 256k，压缩点约 240k；大工具结果会落盘只留摘要，普通多轮会话很难达到。eval 环境 `deepseek-flash` 配置为 1M（配置页新增模型默认值 1,000,000，`DataAgentConfig.vue:319`），基本不会压缩。另外后端下发的 `prune_high_watermark_ratio` / `prune_target_ratio` 在运行时没有任何读取，是无效配置。
+- **要做**：上下文容量环上线后观察内网真实会话的上下文大小，再决定是否把压缩点改为 `min(模型窗口, 预算)` 或接入水位配置；同时删除或接上这两个未使用的水位字段；配置页新增模型的默认窗口不宜是 1M。
+- **来源**：用户 2026-12-08 反馈，Claude 核对代码与 eval 配置。
+
 ### 独立登录 Widget 的统一账号与续聊
 
 - **现状**（2026-11-24）：DataAgent 仓库侧（计划第 1、2、3、5 步）已在分支 `feat/user-accounts` 完成：新增 `da_user` / `da_user_identity` / `da_role` / `da_user_role` / `da_agent_grant` 及整数 `user_id` 外键迁移 `20261123_000042`（Alembic 只建表并重建 MCP 令牌表；旧数据由手动执行的 `scripts/migrate-accounts.sh` 迁移；迁移只能向前，回退用 `scripts/backup-db.sh` / `scripts/restore-db.sh`），统一 `core/accounts` 模块（移除 `core/auth.py` 与关闭认证/匿名 Widget 旁路），上线用户管理（仅停用不物理删除）、角色管理、个人资料、助手独立授权及服务端受信任代理配置页，并同步更新本地冒烟、评测脚本、部署配置与手册。

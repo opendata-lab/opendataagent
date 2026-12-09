@@ -265,6 +265,19 @@ def _enabled_provider_ids(provider_settings: dict[str, dict[str, Any]]) -> list[
     return enabled
 
 
+def _model_context_windows(models: Any) -> dict[str, int]:
+    """Configured context window per model id, for the composer's context ring."""
+    windows: dict[str, int] = {}
+    for model in models if isinstance(models, list) else []:
+        if not isinstance(model, dict):
+            continue
+        model_id = str(model.get("id") or "").strip()
+        window = model.get("context_window")
+        if model_id and isinstance(window, int) and not isinstance(window, bool) and window > 0:
+            windows[model_id] = window
+    return windows
+
+
 def _normalize_provider_entry(provider_id: str, payload: dict[str, Any], previous: dict[str, Any] | None = None) -> dict[str, Any]:
     definition = _provider_definition(provider_id)
     base = _default_provider_settings(provider_id)
@@ -687,6 +700,7 @@ def list_provider_configs(
                     else list(item.get("models") or [])
                 ),
                 "enabled_models": list(item.get("enabled_models") or []),
+                "context_windows": _model_context_windows(item.get("models")),
                 "supported_models": list(item.get("supported_models") or []),
                 "custom_models": list(item.get("custom_models") or []),
                 "model_detections": dict(item.get("model_detections") or {}),
