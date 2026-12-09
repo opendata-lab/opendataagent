@@ -34,7 +34,7 @@ npm --prefix dataagent-frontend run build && npm --prefix dataagent-frontend run
 
 ## 发版
 
-维护者打 `v<版本>` tag 后，CI 构建并推送 `oda-*` 镜像，生成离线部署包并创建 GitHub Release；main 分支的每次推送会刷新 `latest` 版本。SDK 用 `sdk-v<版本>` tag 单独发布到 npm：CI 通过 Trusted Publishing 执行 `npm stage publish` 放入待审批区，维护者在 npmjs.com 上用两步验证批准（或 `npm stage approve <stage-id>`）后才公开。
+维护者打 `v<版本>` tag 后，CI 构建并推送 `oda-*` 镜像，生成离线部署包并创建 GitHub Release；main 分支的每次推送会刷新 `latest` 版本。对话组件 npm 包 `@opendataagent/agent-conversation` 与应用同版本（自 0.5.1 起）：发版前把 `dataagent-frontend/packages/agent-conversation/package.json` 的 `version` 改成本次版本，同一个 `v<版本>` tag 会同时触发镜像构建和 npm 发布；版本不一致时 npm 发布失败。CI 通过 Trusted Publishing 执行 `npm stage publish` 放入待审批区，维护者在 npmjs.com 上用两步验证批准（或 `npm stage approve <stage-id>`）后才公开。被拒绝的待审批版本可在 Actions 中手动运行 “Publish agent-conversation SDK” 并填写版本号重新暂存。npm 上的 0.5.0 及更早版本早于这一约定，与应用版本不对应。
 
 ## 许可证
 

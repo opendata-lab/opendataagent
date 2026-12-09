@@ -8,6 +8,9 @@ Embeddable AI agent conversation Web Component for the DataAgent DataAgent runti
 - **Secure BFF Proxy Architecture**: The browser element never talks directly to DataAgent or leaks API credentials. All communication proxies through your backend (BFF).
 - **High Extensibility**: First-class CSS Custom Properties (`--dac-*`) design tokens, CSS Shadow Parts (`::part(...)`), flexible slot projections, and extensible transport layer with custom auth headers and credentials.
 
+
+**Versioning**: from 0.5.1 this package shares DataAgent's version — `@opendataagent/agent-conversation@X.Y.Z` is the conversation UI shipped in DataAgent `vX.Y.Z`. npm versions 0.5.0 and earlier predate this and do not match an application release.
+
 ---
 
 ## Architecture

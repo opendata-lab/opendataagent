@@ -2,10 +2,18 @@ name: Publish agent-conversation SDK
 
 # Tag-triggered, never on push to a branch: an npm version cannot be withdrawn,
 # so publishing has to be a deliberate act rather than a side effect of merging.
+# The SDK shares the application's version (user decision 2026-12-09): one
+# `v<version>` tag builds the images and stages the npm package together.
+# workflow_dispatch re-stages a version whose staged copy was rejected.
 on:
   push:
     tags:
-      - 'sdk-v*'
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to stage; must equal the package.json version on the chosen ref'
+        required: true
 
 jobs:
   publish:
@@ -37,13 +45,19 @@ jobs:
         working-directory: dataagent-frontend
         run: npm run build:sdk
 
-      - name: Check the tag matches the package version
+      - name: Check the release version matches the package version
         working-directory: dataagent-frontend/packages/agent-conversation
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          TAG_VERSION="${GITHUB_REF_NAME#sdk-v}"
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            WANT_VERSION="$INPUT_VERSION"
+          else
+            WANT_VERSION="${GITHUB_REF_NAME#v}"
+          fi
           PKG_VERSION="$(node -p "require('./package.json').version")"
-          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
-            echo "tag sdk-v$TAG_VERSION does not match package version $PKG_VERSION" >&2
+          if [ "$WANT_VERSION" != "$PKG_VERSION" ]; then
+            echo "release $WANT_VERSION does not match SDK package version $PKG_VERSION; bump dataagent-frontend/packages/agent-conversation/package.json first" >&2
             exit 1
           fi
 
