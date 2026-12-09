@@ -608,7 +608,6 @@ class ExperienceSource(BaseModel):
 
 class ExperienceTargetSummary(BaseModel):
     experience_id: str
-    version: int = 1
     title: str
     when_text: str
     body: str
@@ -617,7 +616,6 @@ class ExperienceTargetSummary(BaseModel):
     status: Literal["pending", "active", "disabled"]
     domain: Optional[str] = None
     canonical_subject: Optional[str] = None
-    ontology_object_id: Optional[str] = None
     claim_key: Optional[str] = None
     entry_type: Optional[str] = None
     subtype: Optional[str] = None
@@ -627,7 +625,6 @@ class ExperienceTargetSummary(BaseModel):
 
 class Experience(BaseModel):
     experience_id: str
-    version: int = 1
     title: str
     when_text: str
     body: str
@@ -635,22 +632,17 @@ class Experience(BaseModel):
     agent_id: Optional[str] = None
     domain: Optional[str] = None
     canonical_subject: Optional[str] = None
-    ontology_object_id: Optional[str] = None
     claim_key: Optional[str] = None
     entry_type: Optional[str] = None
     subtype: Optional[str] = None
     operation: Literal["add", "update", "deprecate"] = "add"
     target_experience_id: Optional[str] = None
-    target_version: Optional[int] = None
     target_item: Optional[ExperienceTargetSummary] = None
     dedup_key: Optional[str] = None
-    content_fingerprint: Optional[str] = None
     meta: Optional[Dict[str, Any]] = None
     verified_by: Optional[str] = None
     targets: List[str] = Field(default_factory=list)
-    recheck_after: Optional[str] = None
-    needs_recheck: bool = False
-    review_decision: Optional[Literal["applied", "retired", "rejected", "quarantined"]] = None
+    review_decision: Optional[Literal["applied", "retired", "rejected"]] = None
     reviewed_at: Optional[str] = None
     source: Literal["manual", "digest"] = "manual"
     source_task_ids: List[str] = Field(default_factory=list)
@@ -681,7 +673,6 @@ class ExperienceCreateRequest(BaseModel):
     body: str = Field(min_length=1, max_length=20000)
     domain: Optional[str] = Field(default=None, max_length=64)
     canonical_subject: Optional[str] = Field(default=None, max_length=80)
-    ontology_object_id: Optional[str] = Field(default=None, max_length=128)
     claim_key: Optional[str] = Field(default=None, max_length=80)
     entry_type: Optional[Literal["procedure", "troubleshooting", "fact", "business", "pitfall", "preference"]] = None
     subtype: Optional[str] = Field(default=None, max_length=32)
@@ -697,14 +688,11 @@ class ExperienceUpdateRequest(BaseModel):
     body: Optional[str] = Field(default=None, min_length=1, max_length=20000)
     domain: Optional[str] = Field(default=None, max_length=64)
     canonical_subject: Optional[str] = Field(default=None, max_length=80)
-    ontology_object_id: Optional[str] = Field(default=None, max_length=128)
     claim_key: Optional[str] = Field(default=None, max_length=80)
     entry_type: Optional[Literal["procedure", "troubleshooting", "fact", "business", "pitfall", "preference"]] = None
     subtype: Optional[str] = Field(default=None, max_length=32)
     meta: Optional[Dict[str, Any]] = None
-    expected_target_version: Optional[int] = Field(default=None, ge=1)
-    expected_version: Optional[int] = Field(default=None, ge=1)
-    review_decision: Optional[Literal["applied", "retired", "rejected", "quarantined"]] = None
+    review_decision: Optional[Literal["applied", "retired", "rejected"]] = None
 
 
 class DigestRunCreateRequest(BaseModel):

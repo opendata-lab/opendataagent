@@ -46,10 +46,8 @@ def _sample_candidate(**overrides):
     base = {
         "operation": "add",
         "target_experience_id": None,
-        "target_version": None,
         "domain": "交易",
         "canonical_subject": "订单",
-        "ontology_object_id": "should_be_ignored_phase1",
         "claim_key": "monthly_new_buyer_retention",
         "entry_type": "procedure",
         "subtype": "analysis_method",
@@ -65,7 +63,6 @@ def _sample_candidate(**overrides):
             "targets": ["bi_dw.dws_trade_order_d"],
             "evidence": "参数化 CTE 校验：SUM(m0_users)=当月新客数（差值=0），留存率在 [0,1]",
             "feedback_signal": "like",
-            "recheck_days": 180,
             "confidence": 0.99,
             "load_tier": "L1",
             "fields": {
@@ -89,7 +86,6 @@ def _sample_candidate(**overrides):
 _DT_COLUMNS = frozenset({
     "created_at",
     "updated_at",
-    "recheck_after",
     "reviewed_at",
     "finished_at",
     "feedback_at",
@@ -132,8 +128,7 @@ class _SqliteCompatCursor:
         return self._cur.rowcount
 
     def execute(self, sql: str, params=()):
-        translated = re.sub(r"\s+FOR\s+UPDATE\b", "", sql, flags=re.I)
-        translated = translated.replace("%%", "%").replace("%s", "?")
+        translated = sql.replace("%%", "%").replace("%s", "?")
         seq = tuple(_format_sqlite_param(p) for p in (params or ()))
         self._cur.execute(translated, seq)
 
@@ -229,7 +224,6 @@ def mem_db(monkeypatch):
         );
         CREATE TABLE da_agent_experience (
             experience_id TEXT PRIMARY KEY,
-            version INTEGER NOT NULL DEFAULT 1,
             title TEXT NOT NULL,
             when_text TEXT NOT NULL,
             scope TEXT NOT NULL DEFAULT 'agent',
@@ -237,20 +231,17 @@ def mem_db(monkeypatch):
             content TEXT NOT NULL,
             domain TEXT,
             canonical_subject TEXT,
-            ontology_object_id TEXT,
             claim_key TEXT,
             entry_type TEXT,
             subtype TEXT,
             operation TEXT NOT NULL DEFAULT 'add',
             target_experience_id TEXT,
-            target_version INTEGER,
             dedup_key TEXT,
-            content_fingerprint TEXT,
             meta_json TEXT,
-            recheck_after TEXT,
             review_decision TEXT,
             reviewed_at TEXT,
             original_proposal_json TEXT,
+            target_before_json TEXT,
             source_task_ids_json TEXT,
             digest_topic_id TEXT,
             status TEXT NOT NULL DEFAULT 'pending',
@@ -258,19 +249,6 @@ def mem_db(monkeypatch):
             updated_by TEXT NOT NULL DEFAULT '',
             created_at TEXT DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE TABLE da_agent_experience_review (
-            review_id TEXT PRIMARY KEY,
-            proposal_id TEXT,
-            target_experience_id TEXT,
-            operation TEXT NOT NULL,
-            decision TEXT NOT NULL,
-            target_version_before INTEGER,
-            target_version_after INTEGER,
-            before_json TEXT,
-            after_json TEXT,
-            reviewer_user_id INTEGER,
-            reviewed_at TEXT DEFAULT CURRENT_TIMESTAMP
         );
         """
     )
@@ -350,58 +328,42 @@ def test_migration_000050_revision_chain_schema_and_idempotency():
         insp = sa.inspect(conn)
         cols = {c["name"] for c in insp.get_columns("da_agent_experience")}
         expected_cols = {
-            "version",
             "domain",
             "canonical_subject",
-            "ontology_object_id",
             "claim_key",
             "entry_type",
             "subtype",
             "operation",
             "target_experience_id",
-            "target_version",
             "dedup_key",
-            "content_fingerprint",
             "meta_json",
-            "recheck_after",
             "review_decision",
             "reviewed_at",
             "original_proposal_json",
+            "target_before_json",
         }
         assert expected_cols <= cols
-        assert "load_tier" not in cols
-        assert "superseded_by" not in cols
+        for removed_col in (
+            "version",
+            "ontology_object_id",
+            "target_version",
+            "content_fingerprint",
+            "recheck_after",
+            "load_tier",
+            "superseded_by",
+        ):
+            assert removed_col not in cols
         topic_cols = {c["name"] for c in insp.get_columns("da_agent_topic")}
         assert "digest_context_json" in topic_cols
 
         exp_indexes = {idx["name"] for idx in insp.get_indexes("da_agent_experience")}
         assert {
             "idx_da_agent_experience_domain_subject",
-            "idx_da_agent_experience_ontology",
             "idx_da_agent_experience_target",
             "idx_da_agent_experience_dedup",
         } <= exp_indexes
-
-        assert insp.has_table("da_agent_experience_review")
-        rev_cols = {c["name"] for c in insp.get_columns("da_agent_experience_review")}
-        assert {
-            "review_id",
-            "proposal_id",
-            "target_experience_id",
-            "operation",
-            "decision",
-            "target_version_before",
-            "target_version_after",
-            "before_json",
-            "after_json",
-            "reviewer_user_id",
-            "reviewed_at",
-        } <= rev_cols
-        rev_indexes = {idx["name"] for idx in insp.get_indexes("da_agent_experience_review")}
-        assert {
-            "idx_da_agent_experience_review_target",
-            "idx_da_agent_experience_review_proposal",
-        } <= rev_indexes
+        assert "idx_da_agent_experience_ontology" not in exp_indexes
+        assert not insp.has_table("da_agent_experience_review")
 
 
 # ---- Plan §1 unit/contract tests -----------------------------------------
@@ -476,13 +438,13 @@ def test_publish_sanitization_blocks_credentials_pii_and_detail_rows(mem_db, mon
     assert stored == 1
     pending = experience.list_experiences(status="pending", agent_id=AGENT)["items"]
     assert [p["claim_key"] for p in pending] == ["good_clean"]
-    # confidence and load_tier must never be persisted; ontology_object_id forced None.
+    # confidence and load_tier must never be persisted.
     assert "confidence" not in (pending[0]["meta"] or {})
     assert "load_tier" not in (pending[0]["meta"] or {})
-    assert pending[0]["ontology_object_id"] is None
+    assert "ontology_object_id" not in pending[0]
 
 
-def test_dedup_key_recomputes_on_subject_edit_and_fingerprint_suppresses_retries(mem_db, monkeypatch, tmp_path):
+def test_dedup_key_recomputes_on_subject_edit_and_suppresses_duplicates(mem_db, monkeypatch, tmp_path):
     from core import topic_files
 
     k1 = experience.compute_dedup_key("agent", AGENT, "订单", "retention_method")
@@ -512,7 +474,8 @@ def test_dedup_key_recomputes_on_subject_edit_and_fingerprint_suppresses_retries
     subj_edited = experience.update_experience(entry["experience_id"], canonical_subject="GMV")
     assert subj_edited["dedup_key"] == k3
 
-    # Content fingerprint suppresses duplicate retries across different digest topics.
+    # dedup_key suppresses duplicate add proposals across days (even if body text varies),
+    # while allowing one update proposal targeting an active entry with the same dedup_key.
     out = tmp_path / "candidates.json"
     cand = _sample_candidate(claim_key="idempotent_claim")
     out.write_text(json.dumps([cand], ensure_ascii=False), encoding="utf-8")
@@ -529,11 +492,34 @@ def test_dedup_key_recomputes_on_subject_edit_and_fingerprint_suppresses_retries
         ),
     )
     assert experience.collect_candidates("topic_day1", "task_day1") == 1
+    out.write_text(
+        json.dumps([_sample_candidate(claim_key="idempotent_claim", body="同 dedup_key 不同正文")], ensure_ascii=False),
+        encoding="utf-8",
+    )
     assert experience.collect_candidates("topic_day2", "task_day2") == 0
 
+    # Active entry with same dedup_key blocks duplicate add, but allows one pending update proposal.
+    upd_cand = _sample_candidate(
+        operation="update",
+        target_experience_id=entry["experience_id"],
+        canonical_subject="GMV",
+        claim_key="retention_method",
+        body="更新后的留存方法正文。",
+    )
+    dup_add_same_key = _sample_candidate(
+        operation="add",
+        canonical_subject="GMV",
+        claim_key="retention_method",
+        body="重复新增同 dedup_key。",
+    )
+    out.write_text(json.dumps([dup_add_same_key, upd_cand], ensure_ascii=False), encoding="utf-8")
+    assert experience.collect_candidates("topic_day3", "task_day3") == 1
+    # A second pending update for the same dedup_key is deduplicated.
+    assert experience.collect_candidates("topic_day4", "task_day4") == 0
 
-def test_review_transactions_version_conflicts_scope_guards_and_audit_preservation(mem_db):
-    # Create an active target entry (v1).
+
+def test_review_actions_approve_reject_target_validation_and_snapshot_preservation(mem_db):
+    # Create an active target entry.
     target = experience.create_experience(
         title="旧 GMV 口径",
         when_text="计算 GMV 时",
@@ -548,9 +534,8 @@ def test_review_transactions_version_conflicts_scope_guards_and_audit_preservati
         meta={"verified_by": "user", "targets": ["bi_dw.dws_trade_order_d"]},
         source_task_ids=["task_old"],
     )
-    assert target["version"] == 1
 
-    # Create a pending update proposal targeting v1.
+    # Create a pending update proposal targeting it.
     upd = experience.create_experience(
         title="新版 GMV 口径",
         when_text="计算电商线 GMV 时",
@@ -566,54 +551,45 @@ def test_review_transactions_version_conflicts_scope_guards_and_audit_preservati
         subtype="metric_definition",
         operation="update",
         target_experience_id=target["experience_id"],
-        target_version=1,
         source_task_ids=["task_new"],
         meta={"verified_by": "user", "evidence": "用户确认不扣退款"},
+        capture_original_proposal=True,
     )
 
-    # Stale expected_target_version raises ExperienceConflictError (409).
-    with pytest.raises(experience.ExperienceConflictError, match="version conflict"):
-        experience.update_experience(
-            upd["experience_id"],
-            status="active",
-            expected_target_version=99,
-            user_id=7,
-        )
-
-    # Cross-scope update attempt rejected and rolled back.
-    with pytest.raises(experience.ExperienceConflictError, match="scope/agent mismatch"):
+    # Cross-scope update attempt rejected with plain ValueError (HTTP 400).
+    with pytest.raises(ValueError, match="scope/agent mismatch"):
         experience.update_experience(
             upd["experience_id"],
             status="active",
             scope="global",
             agent_id=None,
-            expected_target_version=1,
             user_id=7,
         )
 
-    # Concurrent edit bumps target to v2 -> approving proposal captured at v1 fails with 409.
+    # Editing target before approving update still lets update apply cleanly (no concurrency check).
     experience.update_experience(target["experience_id"], title="人工修订 GMV", user_id=7)
-    refreshed_target = experience.get_experience(target["experience_id"])
-    assert refreshed_target["version"] == 2
-    with pytest.raises(experience.ExperienceConflictError, match="version conflict"):
-        experience.update_experience(upd["experience_id"], status="active", user_id=7)
 
-    # Approving with the refreshed expected_target_version=2 succeeds!
     applied_proposal = experience.update_experience(
         upd["experience_id"],
         status="active",
-        expected_target_version=2,
         user_id=7,
         updated_by="admin",
     )
-    # Proposal is preserved (NOT deleted), archived with review_decision='applied'.
+    # Proposal is preserved (NOT deleted), archived with review_decision='applied' and target_before_json.
     assert applied_proposal["status"] == "disabled"
     assert applied_proposal["review_decision"] == "applied"
     assert applied_proposal["reviewed_at"]
-    assert applied_proposal["target_item"]["version"] == 3
+    assert applied_proposal["target_item"]["title"] == "新版 GMV 口径"
+
+    row = mem_db.execute(
+        "SELECT original_proposal_json, target_before_json FROM da_agent_experience WHERE experience_id = ?",
+        (upd["experience_id"],),
+    ).fetchone()
+    target_before = json.loads(row["target_before_json"])
+    assert target_before["title"] == "人工修订 GMV"
+    assert target_before["body"] == "旧版 GMV 说明。"
 
     updated_target = experience.get_experience(target["experience_id"])
-    assert updated_target["version"] == 3
     assert updated_target["title"] == "新版 GMV 口径"
     assert updated_target["source_task_ids"] == ["task_old", "task_new"]
 
@@ -627,18 +603,7 @@ def test_review_transactions_version_conflicts_scope_guards_and_audit_preservati
     }
     assert upd["experience_id"] in archived_ids
 
-    # Review audit table recorded before/after snapshots and versions.
-    reviews = experience.list_experience_reviews(target_experience_id=target["experience_id"])
-    assert len(reviews) == 1
-    assert reviews[0]["operation"] == "update"
-    assert reviews[0]["decision"] == "applied"
-    assert reviews[0]["target_version_before"] == 2
-    assert reviews[0]["target_version_after"] == 3
-    assert reviews[0]["before"]["title"] == "人工修订 GMV"
-    assert reviews[0]["after"]["title"] == "新版 GMV 口径"
-    assert reviews[0]["reviewer_user_id"] == 7
-
-    # Pending deprecate proposal: retiring disables target and archives proposal.
+    # Pending deprecate proposal: retiring disables target, archives proposal, and captures target_before_json.
     dep = experience.create_experience(
         title="废弃旧 GMV 口径",
         when_text="旧口径已废止",
@@ -652,20 +617,24 @@ def test_review_transactions_version_conflicts_scope_guards_and_audit_preservati
         claim_key="gmv_rule",
         operation="deprecate",
         target_experience_id=target["experience_id"],
-        target_version=3,
+        capture_original_proposal=True,
     )
     retired_prop = experience.update_experience(
         dep["experience_id"],
         status="disabled",
         review_decision="retired",
-        expected_target_version=3,
         user_id=7,
     )
     assert retired_prop["status"] == "disabled"
     assert retired_prop["review_decision"] == "retired"
     assert experience.get_experience(target["experience_id"])["status"] == "disabled"
+    dep_row = mem_db.execute(
+        "SELECT target_before_json FROM da_agent_experience WHERE experience_id = ?",
+        (dep["experience_id"],),
+    ).fetchone()
+    assert json.loads(dep_row["target_before_json"])["status"] == "active"
 
-    # Targeting an already-disabled entry is rejected.
+    # Targeting an already-disabled entry raises plain ValueError (HTTP 400).
     dep2 = experience.create_experience(
         title="重复废弃",
         when_text="已停用",
@@ -676,21 +645,18 @@ def test_review_transactions_version_conflicts_scope_guards_and_audit_preservati
         digest_topic_id="topic_d_dep2",
         operation="deprecate",
         target_experience_id=target["experience_id"],
-        target_version=4,
     )
-    with pytest.raises(experience.ExperienceConflictError, match="not active"):
-        experience.update_experience(dep2["experience_id"], review_decision="retired", expected_target_version=4)
+    with pytest.raises(ValueError, match="not active"):
+        experience.update_experience(dep2["experience_id"], review_decision="retired")
 
-    # Rejecting a pending proposal preserves it with review_decision='rejected' and logs audit.
+    # Rejecting a pending proposal preserves it with review_decision='rejected'.
     rejected = experience.update_experience(dep2["experience_id"], status="disabled", user_id=7)
     assert rejected["status"] == "disabled"
     assert rejected["review_decision"] == "rejected"
     assert experience.get_experience(dep2["experience_id"]) is not None
-    dep_reviews = experience.list_experience_reviews(proposal_id=dep2["experience_id"])
-    assert len(dep_reviews) == 1 and dep_reviews[0]["decision"] == "rejected"
 
 
-def test_artifact_expiration_cleanup_and_source_deletion_propagation(mem_db, monkeypatch, tmp_path):
+def test_artifact_expiration_cleanup(mem_db, monkeypatch, tmp_path):
     from core import topic_workspace
 
     monkeypatch.setattr(
@@ -715,7 +681,7 @@ def test_artifact_expiration_cleanup_and_source_deletion_propagation(mem_db, mon
     # Populate disk artifacts for both old and fresh digest topics.
     for tid, content in (
         ("digest_old", "task_keep_1"),
-        ("digest_fresh", "task_deleted_99 inside topic_deleted_99"),
+        ("digest_fresh", "task_fresh_1"),
     ):
         ws = tmp_path / tid / "workspace"
         (ws / "uploads").mkdir(parents=True, exist_ok=True)
@@ -733,28 +699,8 @@ def test_artifact_expiration_cleanup_and_source_deletion_propagation(mem_db, mon
     assert not (tmp_path / "digest_old" / "workspace" / experience.CANDIDATES_FILE).exists()
     assert (tmp_path / "digest_fresh" / "workspace" / "uploads" / "sessions-2026-11-15.md").exists()
 
-    # Source deletion scrubs source_task_ids & meta.source_ref and removes stale session uploads.
-    entry = experience.create_experience(
-        title="关联来源条目",
-        when_text="查指标时",
-        body="规则正文。",
-        scope="agent",
-        agent_id=AGENT,
-        digest_topic_id="digest_fresh",
-        source_task_ids=["task_deleted_99", "task_keep_1"],
-        meta={"verified_by": "user", "source_ref": "task_deleted_99#turn2; task_keep_1#turn1"},
-    )
-    prop = experience.propagate_source_deletion(task_ids=["task_deleted_99"], topic_id="topic_deleted_99")
-    assert prop["entries_updated"] == 1
-    assert prop["upload_files_removed"] == 1
-    refreshed = experience.get_experience(entry["experience_id"])
-    assert refreshed["source_task_ids"] == ["task_keep_1"]
-    assert "task_deleted_99" not in refreshed["meta"]["source_ref"]
-    assert "task_keep_1#turn1" in refreshed["meta"]["source_ref"]
-    assert not (tmp_path / "digest_fresh" / "workspace" / "uploads" / "sessions-2026-11-15.md").exists()
 
-
-def test_admin_routes_filters_409_conflict_and_backward_compatibility(mem_db):
+def test_admin_routes_filters_400_target_error_and_backward_compatibility(mem_db):
     from main import app
     from tests.account_test_helpers import bearer_headers, install_fake_accounts
 
@@ -774,8 +720,8 @@ def test_admin_routes_filters_409_conflict_and_backward_compatibility(mem_db):
     )
     assert created.status_code == 200
     item = created.json()
-    assert item["version"] == 1
     assert item["operation"] == "add"
+    assert "version" not in item
 
     # Sensitive content returns 400.
     bad = client.post(
@@ -789,7 +735,7 @@ def test_admin_routes_filters_409_conflict_and_backward_compatibility(mem_db):
     )
     assert bad.status_code == 400
 
-    # Edit domain/subject + optimistic version conflict -> 409.
+    # Edit domain/subject works.
     ok_patch = client.patch(
         f"/api/v1/nl2sql-admin/experiences/{item['experience_id']}",
         json={
@@ -801,14 +747,26 @@ def test_admin_routes_filters_409_conflict_and_backward_compatibility(mem_db):
         },
     )
     assert ok_patch.status_code == 200
-    assert ok_patch.json()["version"] == 2
     assert ok_patch.json()["domain"] == "交易"
 
-    conflict = client.patch(
-        f"/api/v1/nl2sql-admin/experiences/{item['experience_id']}",
-        json={"title": "旧版本覆盖", "expected_version": 1},
+    # Approving an update proposal whose target no longer exists returns plain 400.
+    orphan_upd = experience.create_experience(
+        title="孤儿更新提案",
+        when_text="查订单时",
+        body="目标已被删除。",
+        scope="agent",
+        agent_id=AGENT,
+        status="pending",
+        digest_topic_id="topic_orphan",
+        operation="update",
+        target_experience_id="exp_missing_target",
     )
-    assert conflict.status_code == 409
+    missing_resp = client.patch(
+        f"/api/v1/nl2sql-admin/experiences/{orphan_upd['experience_id']}",
+        json={"status": "active"},
+    )
+    assert missing_resp.status_code == 400
+    assert "no longer exists" in missing_resp.json()["detail"]
 
     # New query filters work on GET /experiences.
     filtered = client.get(
@@ -1050,7 +1008,8 @@ def test_pre_upload_sanitization_and_existing_knowledge_snapshot(mem_db, monkeyp
     assert existing_json[0]["domain"] == "交易"
     assert existing_json[0]["canonical_subject"] == "订单"
     assert existing_json[0]["targets"] == ["bi_dw.dws_trade_order_d"]
-    assert existing_json[0]["version"] == 1
+    assert "version" not in existing_json[0]
+    assert "ontology_object_id" not in existing_json[0]
 
 
 def test_collect_candidates_enforces_taxonomy_admission_and_domain_subject_targets_separation(
@@ -1134,7 +1093,7 @@ def test_collect_candidates_enforces_taxonomy_admission_and_domain_subject_targe
     assert item["status"] == "pending"  # Never auto-promoted.
     assert item["domain"] == "交易"
     assert item["canonical_subject"] == "订单"
-    assert item["ontology_object_id"] is None
+    assert "ontology_object_id" not in item
     assert item["targets"] == ["bi_dw.dws_trade_order_d", "bi_dw.dws_trade_order_d.order_status"]
     assert item["verified_by"] == "authoritative_doc"
 
@@ -1334,7 +1293,7 @@ def test_manual_digest_by_day_cap_reruns_scheduler_off_and_enqueue_failure(mem_d
     assert resp_fail.json()["skipped"] == [{"agent_id": "agent_01", "topic_id": None, "reason": "enqueue_failed"}]
 
 
-def test_manual_digest_by_topics_visibility_snapshot_sanitization_and_deletion_propagation(
+def test_manual_digest_by_topics_visibility_snapshot_and_sanitization(
     mem_db, monkeypatch, tmp_path
 ):
     from core import agent_profile_service, task_submission_service, topic_files, topic_workspace
@@ -1497,28 +1456,26 @@ def test_manual_digest_by_topics_visibility_snapshot_sanitization_and_deletion_p
     assert ctx["source_task_ids"] == ["k_done"]
     assert ctx["source_topic_ids"] == ["topic_good"]
 
-    # Also write a candidates file referencing k_done and verify deletion propagation cleans workspace copy & context!
-    cand_file = _ws("digest_manual_topic_1") / experience.CANDIDATES_FILE
-    cand_file.parent.mkdir(parents=True, exist_ok=True)
-    cand_file.write_text(json.dumps([_sample_candidate(source_task_ids=["k_done"])], ensure_ascii=False), encoding="utf-8")
 
-    prop = experience.propagate_source_deletion(task_ids=["k_done"], topic_id="topic_good")
-    assert prop["upload_files_removed"] == 2  # both sessions-topics-*.md and experience_candidates.json
-    assert not uploaded_files[0].exists()
-    assert not cand_file.exists()
-    ctx_after = json.loads(
-        mem_db.execute(
-            "SELECT digest_context_json FROM da_agent_topic WHERE topic_id = 'digest_manual_topic_1'"
-        ).fetchone()["digest_context_json"]
-    )
-    assert ctx_after["source_task_ids"] == []
-    assert ctx_after["source_topic_ids"] == []
-
-
-def test_digest_runs_export_by_digest_day_original_proposal_reviews_counts_and_allowlist(
+def test_digest_runs_export_by_digest_day_original_proposal_target_before_counts_and_allowlist(
     mem_db, monkeypatch, tmp_path
 ):
     from core import topic_files
+
+    # Seed one active target for agent_sales so we also test update proposal export with target_before.
+    existing_target = experience.create_experience(
+        title="旧版指标说明",
+        when_text="计算旧指标时",
+        body="旧版正文内容。",
+        scope="agent",
+        agent_id="agent_sales",
+        domain="交易",
+        canonical_subject="GMV",
+        claim_key="sales_gmv_rule",
+        entry_type="business",
+        subtype="metric_definition",
+        meta={"verified_by": "user", "targets": ["bi_dw.dws_trade_order_d"]},
+    )
 
     # Create two digest topics:
     # 1) Digest topic for 2026-12-05, even though created_at is 2026-12-09 (backfill!).
@@ -1559,13 +1516,27 @@ def test_digest_runs_export_by_digest_day_original_proposal_reviews_counts_and_a
     )
     mem_db.commit()
 
-    # Ingest 3 candidates for dt_backfill: 1 valid, 1 duplicate of the valid one, 1 invalid (dropped by validation).
+    # Ingest 4 candidates for dt_backfill: 1 valid add, 1 duplicate add, 1 valid update, 1 invalid.
     cand_valid = _sample_candidate(
         title="原始提案标题",
         body="原始提炼正文，核对 M0 人数。",
         source_task_ids=["task_s1"],
     )
     cand_dup = dict(cand_valid)
+    cand_upd = _sample_candidate(
+        operation="update",
+        target_experience_id=existing_target["experience_id"],
+        domain="交易",
+        canonical_subject="GMV",
+        claim_key="sales_gmv_rule",
+        entry_type="business",
+        subtype="metric_definition",
+        title="提案更新指标说明",
+        when="计算电商 GMV 时",
+        body="提案更新后的 GMV 说明。",
+        source_task_ids=["task_s2"],
+        meta={"verified_by": "user", "evidence": "用户确认新口径"},
+    )
     cand_bad = _sample_candidate(
         claim_key="bad_pref",
         entry_type="preference",
@@ -1573,7 +1544,7 @@ def test_digest_runs_export_by_digest_day_original_proposal_reviews_counts_and_a
         meta={"verified_by": "tool"},  # preference requires verified_by='user'
     )
     out = tmp_path / "candidates.json"
-    out.write_text(json.dumps([cand_valid, cand_dup, cand_bad], ensure_ascii=False), encoding="utf-8")
+    out.write_text(json.dumps([cand_valid, cand_dup, cand_upd, cand_bad], ensure_ascii=False), encoding="utf-8")
 
     monkeypatch.setattr(topic_files, "safe_workspace_file", lambda tid, rel: out)
     monkeypatch.setattr(
@@ -1589,16 +1560,25 @@ def test_digest_runs_export_by_digest_day_original_proposal_reviews_counts_and_a
     )
 
     stored = experience.collect_candidates("dt_backfill", "dtask_backfill")
-    assert stored == 1
+    assert stored == 2
 
-    # Admin edits and approves the proposal -> creates review record with before/after & reviewer_user_id=77.
-    [prop] = experience.list_experiences(status="pending", agent_id="agent_sales")["items"]
+    # Admin edits and approves both proposals (add + update).
+    pending_items = experience.list_experiences(status="pending", agent_id="agent_sales")["items"]
+    add_prop = next(i for i in pending_items if i["operation"] == "add")
+    upd_prop = next(i for i in pending_items if i["operation"] == "update")
     experience.update_experience(
-        prop["experience_id"],
+        add_prop["experience_id"],
         user_id=77,
         updated_by="secret_reviewer_name",
         title="审核修订后标题",
         body="审核修订后正文，口径更精确。",
+        status="active",
+    )
+    experience.update_experience(
+        upd_prop["experience_id"],
+        user_id=77,
+        updated_by="secret_reviewer_name",
+        title="审核定稿指标说明",
         status="active",
     )
 
@@ -1620,23 +1600,30 @@ def test_digest_runs_export_by_digest_day_original_proposal_reviews_counts_and_a
     assert run["source_task_count"] == 2
     assert run["status"] == "finished"
     assert run["counts"] == {
-        "generated": 3,
-        "stored": 1,
+        "generated": 4,
+        "stored": 2,
         "validation_dropped": 1,
         "deduplicated": 1,
     }
-    assert len(run["proposals"]) == 1
-    exported_prop = run["proposals"][0]
-    assert exported_prop["proposal_id"] == prop["experience_id"]
+    assert len(run["proposals"]) == 2
+    by_pid = {p["proposal_id"]: p for p in run["proposals"]}
+    exported_add = by_pid[add_prop["experience_id"]]
     # Original proposal preserved untouched despite admin edit + approval!
-    assert exported_prop["original_proposal"]["title"] == "原始提案标题"
-    assert exported_prop["original_proposal"]["body"] == "原始提炼正文，核对 M0 人数。"
-    assert exported_prop["final_state"]["title"] == "审核修订后标题"
-    assert exported_prop["final_state"]["status"] == "active"
-    assert exported_prop["review_decision"] == "applied"
-    assert len(exported_prop["reviews"]) == 1
-    assert exported_prop["reviews"][0]["before"]["title"] == "原始提案标题"
-    assert exported_prop["reviews"][0]["after"]["title"] == "审核修订后标题"
+    assert exported_add["original_proposal"]["title"] == "原始提案标题"
+    assert exported_add["original_proposal"]["body"] == "原始提炼正文，核对 M0 人数。"
+    assert exported_add["target_before"] is None
+    assert exported_add["final_state"]["title"] == "审核修订后标题"
+    assert exported_add["final_state"]["status"] == "active"
+    assert exported_add["review_decision"] == "applied"
+    assert "reviews" not in exported_add
+
+    exported_upd = by_pid[upd_prop["experience_id"]]
+    assert exported_upd["operation"] == "update"
+    assert exported_upd["original_proposal"]["title"] == "提案更新指标说明"
+    assert exported_upd["target_before"]["title"] == "旧版指标说明"
+    assert exported_upd["target_before"]["body"] == "旧版正文内容。"
+    assert exported_upd["final_state"]["title"] == "审核定稿指标说明"
+    assert exported_upd["review_decision"] == "applied"
 
     # Field allowlist: NO reviewer identities, NO user_id, NO raw session records anywhere!
     dumped = json.dumps(data, ensure_ascii=False)
@@ -1730,7 +1717,6 @@ def _task(
         prompt=question,
         provider_id="local-test",
         model="stub",
-        debug=False,
         timeout_seconds=1800,
         sql_read_timeout_seconds=300,
         sql_write_timeout_seconds=60,
@@ -1964,7 +1950,6 @@ def test_daily_digest_starts_once_per_agent_and_collects_candidates(store, monke
             prompt=kwargs["message_content"],
             provider_id="local-test",
             model="stub",
-            debug=False,
             timeout_seconds=1800,
             sql_read_timeout_seconds=300,
             sql_write_timeout_seconds=60,
@@ -2030,7 +2015,6 @@ def test_digest_target_agent_ignores_spoofing_assistant_name(store, monkeypatch,
             prompt=kwargs["message_content"],
             provider_id="local-test",
             model="stub",
-            debug=False,
             timeout_seconds=1800,
             sql_read_timeout_seconds=300,
             sql_write_timeout_seconds=60,

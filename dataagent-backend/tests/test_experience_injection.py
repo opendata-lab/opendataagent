@@ -35,15 +35,12 @@ def entry(
     entry_type=None,
     subtype=None,
     meta=None,
-    recheck_after=None,
-    needs_recheck=False,
     source_task_ids=None,
     digest_topic_id=None,
 ):
     targets = list((meta or {}).get("targets") or [])
     return {
         "experience_id": id,
-        "version": 1,
         "scope": scope,
         "agent_id": "a" if scope == "agent" else None,
         "status": "active",
@@ -52,17 +49,13 @@ def entry(
         "body": body,
         "domain": domain,
         "canonical_subject": canonical_subject,
-        "ontology_object_id": None,
         "claim_key": None,
         "entry_type": entry_type,
         "subtype": subtype,
         "operation": "add",
         "target_experience_id": None,
-        "target_version": None,
         "meta": meta,
         "targets": targets,
-        "recheck_after": recheck_after,
-        "needs_recheck": needs_recheck,
         "source": "digest" if digest_topic_id else "manual",
         "digest_topic_id": digest_topic_id,
         "updated_at": updated,
@@ -266,13 +259,12 @@ def test_catalog_enforces_count_char_and_byte_budgets_while_all_files_written(tm
     assert byte_capped["omitted_count"] > 0
 
 
-def test_stable_filename_and_entry_text_recheck_and_sanitized_boundary():
+def test_stable_filename_and_entry_text_sanitized_boundary():
     # Filename depends solely on immutable experience_id, never on title/domain/subject.
     name_before = experience.experience_filename("exp_stable_1")
     assert name_before == experience.experience_filename("exp_stable_1")
     assert experience.experience_file_path("exp_stable_1").startswith(f"{experience.INJECTION_ROOT}/")
 
-    overdue_at = (datetime.now(UTC) - timedelta(days=5)).isoformat().replace("+00:00", "Z")
     item = entry(
         "exp_stable_1",
         domain="交易",
@@ -283,8 +275,6 @@ def test_stable_filename_and_entry_text_recheck_and_sanitized_boundary():
         body="order_status 10=待支付，20=已支付。联系运维 foo@secret.com 或 13812345678",
         source_task_ids=["task_secret_999"],
         digest_topic_id="topic_digest_secret",
-        recheck_after=overdue_at,
-        needs_recheck=True,
         meta={
             "verified_by": "authoritative_doc",
             "source_ref": "task_secret_999#step2",
@@ -296,7 +286,7 @@ def test_stable_filename_and_entry_text_recheck_and_sanitized_boundary():
     )
     rendered = experience.entry_text(item)
     assert "技术锚点：bi_dw.dws_trade_order_d, bi_dw.dws_trade_order_d.order_status" in rendered
-    assert "复核提示：" in rendered
+    assert "复核提示：" not in rendered
     # Raw task trajectory / digest metadata and PII must never leak into mounted body files.
     assert "task_secret_999" not in rendered
     assert "topic_digest_secret" not in rendered
@@ -389,7 +379,6 @@ def _fake_db_conn(row_by_id):
 def _db_row(item):
     return {
         "experience_id": item["experience_id"],
-        "version": item.get("version", 1),
         "title": item["title"],
         "when_text": item["when_text"],
         "scope": item["scope"],
@@ -397,17 +386,13 @@ def _db_row(item):
         "content": item["body"],
         "domain": item.get("domain"),
         "canonical_subject": item.get("canonical_subject"),
-        "ontology_object_id": item.get("ontology_object_id"),
         "claim_key": item.get("claim_key"),
         "entry_type": item.get("entry_type"),
         "subtype": item.get("subtype"),
         "operation": item.get("operation", "add"),
         "target_experience_id": item.get("target_experience_id"),
-        "target_version": item.get("target_version"),
         "dedup_key": item.get("dedup_key"),
-        "content_fingerprint": item.get("content_fingerprint"),
         "meta_json": None,
-        "recheck_after": None,
         "review_decision": None,
         "reviewed_at": None,
         "source_task_ids_json": "[]",
@@ -420,7 +405,7 @@ def _db_row(item):
     }
 
 
-def test_status_only_patch_locks_row_and_skips_body_validation(monkeypatch):
+def test_status_only_patch_skips_body_validation(monkeypatch):
     existing = {
         **entry("exp1", body="超" * 20005),
         "status": "active",
@@ -429,9 +414,9 @@ def test_status_only_patch_locks_row_and_skips_body_validation(monkeypatch):
     monkeypatch.setattr(experience, "_connect", conn_cls)
     monkeypatch.setattr(experience, "get_experience", lambda eid: {**existing, "status": "disabled"})
 
-    # Status-only update locks the row FOR UPDATE and updates only status + version/audit columns.
+    # Status-only update does not use FOR UPDATE and updates only status + audit columns.
     experience.update_experience("exp1", status="disabled", updated_by="admin")
-    assert "FOR UPDATE" in executed[0][0]
+    assert "FOR UPDATE" not in executed[0][0]
     update_sql = executed[1][0]
     assert "status = %s" in update_sql
     assert "content = %s" not in update_sql
@@ -453,7 +438,7 @@ def test_pending_editable_and_stale_patch_cannot_demote_approved_entry(monkeypat
 
     # Editing a pending item while keeping it pending is allowed.
     assert experience.update_experience("exp_p", title="修订标题", status="pending") is not None
-    assert "FOR UPDATE" in executed[0][0]
+    assert "FOR UPDATE" not in executed[0][0]
 
     # Editing fields on an already-approved item without supplying status never touches status.
     executed.clear()
@@ -553,7 +538,6 @@ def test_digest_skill_updated_for_taxonomy_semantic_grouping_and_evidence():
         "verified_query",
         "domain",
         "canonical_subject",
-        "ontology_object_id",
         "claim_key",
         "meta.targets",
         "source_task_ids",
@@ -565,6 +549,8 @@ def test_digest_skill_updated_for_taxonomy_semantic_grouping_and_evidence():
         "不得包含模型自评 `confidence` 或 `load_tier`",
     ):
         assert required in text, f"missing expected contract in SKILL.md: {required}"
+    for forbidden in ("ontology_object_id", "recheck_days", "target_version"):
+        assert forbidden not in text, f"removed field still present in SKILL.md: {forbidden}"
     assert "记忆页面" not in experience.digest_agent_payload()["description"]
     assert "知识页面" in experience.digest_agent_payload()["description"]
 

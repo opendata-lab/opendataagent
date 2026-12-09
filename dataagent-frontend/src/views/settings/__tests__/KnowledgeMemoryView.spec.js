@@ -200,6 +200,15 @@ describe('Knowledge management page', () => {
     wrapper.vm.openDrawer({ ...digestCandidate, status: 'active' }, false)
     await flushPromises()
     expect(drawer.find('.entry-sources').exists()).toBe(true)
+
+    wrapper.vm.openDrawer({
+      ...digestCandidate,
+      status: 'active',
+      source_task_ids: ['t1', 't_deleted'],
+      sources: [digestCandidate.sources[0]]
+    }, false)
+    await flushPromises()
+    expect(drawer.find('.entry-sources').text()).toContain('另有 1 条来源会话已删除')
   })
 
   it('promotes and toggles via row menu without injection mode', async () => {

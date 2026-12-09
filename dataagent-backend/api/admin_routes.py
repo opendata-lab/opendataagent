@@ -340,8 +340,7 @@ def admin_list_experiences(
     entry_type: str = Query(default="", pattern="^(|procedure|troubleshooting|fact|business|pitfall|preference)$"),
     verified_by: str = Query(default="", pattern="^(|user|tool|authoritative_doc|both)$"),
     operation: str = Query(default="", pattern="^(|add|update|deprecate)$"),
-    review_decision: str = Query(default="", pattern="^(|applied|retired|rejected|quarantined)$"),
-    include_archived_proposals: bool = Query(default=False),
+    review_decision: str = Query(default="", pattern="^(|applied|retired|rejected)$"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
 ):
@@ -357,7 +356,6 @@ def admin_list_experiences(
         verified_by=verified_by,
         operation=operation,
         review_decision=review_decision,
-        include_archived_proposals=include_archived_proposals,
         page=page,
         page_size=page_size,
     )
@@ -456,7 +454,6 @@ def admin_update_experience(
         "agent_id",
         "domain",
         "canonical_subject",
-        "ontology_object_id",
         "claim_key",
         "entry_type",
         "subtype",
@@ -470,8 +467,6 @@ def admin_update_experience(
             user_id=user_id,
             **changes,
         )
-    except experience.ExperienceConflictError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if updated is None:

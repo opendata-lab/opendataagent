@@ -54,24 +54,22 @@ SDK_RECORD_MAX_PAGES = 20
 STATUSES = ("pending", "active", "disabled")
 SCOPES = ("agent", "global")
 OPERATIONS = ("add", "update", "deprecate")
-REVIEW_DECISIONS = ("applied", "retired", "rejected", "quarantined")
+REVIEW_DECISIONS = ("applied", "retired", "rejected")
 VERIFIED_BY_VALUES = ("user", "tool", "authoritative_doc", "both")
 FEEDBACK_SIGNALS = ("none", "like", "dislike")
 
 UNCLASSIFIED_DOMAIN = "未分类"
 UNCLASSIFIED_SUBJECT = "未分类"
 
-# 6 top-level entry types -> allowed subtypes, allowed verified_by, default recheck_days.
+# 6 top-level entry types -> allowed subtypes and allowed verified_by values.
 ENTRY_TYPE_SPEC: dict[str, dict[str, Any]] = {
     "procedure": {
         "subtypes": frozenset({"workflow", "analysis_method"}),
         "verified_by": frozenset({"tool", "user", "authoritative_doc", "both"}),
-        "default_recheck_days": 180,
     },
     "troubleshooting": {
         "subtypes": frozenset(),
         "verified_by": frozenset({"tool", "both"}),
-        "default_recheck_days": 90,
     },
     "fact": {
         "subtypes": frozenset({
@@ -85,34 +83,22 @@ ENTRY_TYPE_SPEC: dict[str, dict[str, Any]] = {
             "verified_query",
         }),
         "verified_by": frozenset({"tool", "authoritative_doc", "user", "both"}),
-        "default_recheck_days": 90,
-        "subtype_recheck_days": {
-            "data_trap": 60,
-            "datasource_routing": 60,
-        },
     },
     "business": {
         "subtypes": frozenset({"glossary", "metric_definition", "rule", "process"}),
         "verified_by": frozenset({"user", "authoritative_doc", "both"}),
-        "default_recheck_days": 180,
     },
     "pitfall": {
         "subtypes": frozenset(),
         "verified_by": frozenset({"tool", "user", "authoritative_doc", "both"}),
-        "default_recheck_days": 60,
     },
     "preference": {
         "subtypes": frozenset(),
         "verified_by": frozenset({"user"}),
-        "default_recheck_days": 180,
     },
 }
 
 ENTRY_TYPES = tuple(ENTRY_TYPE_SPEC.keys())
-
-
-class ExperienceConflictError(ValueError):
-    """Raised when an optimistic-lock version or target state check fails (maps to HTTP 409)."""
 
 
 def digest_agent_payload() -> dict[str, Any]:
@@ -475,7 +461,7 @@ def assert_publishable_knowledge(payload: dict[str, Any]) -> None:
         raise ValueError(f"sensitive content blocked: {'; '.join(violations[:5])}")
 
 
-# ---- taxonomy, dedup & fingerprint helpers -------------------------------
+# ---- taxonomy & dedup helpers --------------------------------------------
 
 def _norm_key_part(value: str | None) -> str:
     return " ".join(str(value or "").strip().lower().split())
@@ -499,28 +485,6 @@ def compute_dedup_key(
     scope_key = "global" if scope == "global" else f"agent:{str(agent_id or '').strip()}"
     raw = f"{scope_key}|{norm_subject}|{norm_claim}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
-
-
-def compute_content_fingerprint(
-    dedup_key: str | None,
-    body: str,
-    evidence: str = "",
-) -> str:
-    """Idempotency fingerprint for cross-day / retry duplicate proposal suppression."""
-    norm_body = " ".join(str(body or "").strip().split())
-    norm_evidence = " ".join(str(evidence or "").strip().split())
-    raw = f"{dedup_key or ''}|{norm_body}|{norm_evidence}"
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
-
-
-def _default_recheck_days(entry_type: str | None, subtype: str | None) -> int | None:
-    spec = ENTRY_TYPE_SPEC.get(str(entry_type or ""))
-    if not spec:
-        return None
-    sub_map = spec.get("subtype_recheck_days") or {}
-    if subtype and subtype in sub_map:
-        return int(sub_map[subtype])
-    return int(spec["default_recheck_days"])
 
 
 def _validate_taxonomy_and_meta(
@@ -619,15 +583,6 @@ def _validate_taxonomy_and_meta(
         raise ValueError(f"invalid meta.feedback_signal: {feedback_signal}")
     cleaned_meta["feedback_signal"] = feedback_signal
 
-    if "recheck_days" in cleaned_meta and cleaned_meta["recheck_days"] is not None:
-        try:
-            recheck_days = int(cleaned_meta["recheck_days"])
-        except (TypeError, ValueError) as exc:
-            raise ValueError("meta.recheck_days must be an integer") from exc
-        if recheck_days < 7 or recheck_days > 365:
-            raise ValueError("meta.recheck_days must be between 7 and 365")
-        cleaned_meta["recheck_days"] = recheck_days
-
     fields = cleaned_meta.get("fields")
     if fields is not None and not isinstance(fields, dict):
         raise ValueError("meta.fields must be an object")
@@ -651,24 +606,6 @@ def _validate_taxonomy_and_meta(
     return norm_type, norm_subtype, cleaned_meta
 
 
-def _compute_recheck_after(
-    *,
-    entry_type: str | None,
-    subtype: str | None,
-    meta: dict[str, Any] | None,
-    now: datetime | None = None,
-) -> datetime | None:
-    days: int | None = None
-    if isinstance(meta, dict) and meta.get("recheck_days") is not None:
-        days = int(meta["recheck_days"])
-    else:
-        days = _default_recheck_days(entry_type, subtype)
-    if days is None:
-        return None
-    base = now or utc_now()
-    return base + timedelta(days=days)
-
-
 # ---- storage -------------------------------------------------------------
 
 def _safe_rfc3339(value: Any) -> str:
@@ -677,22 +614,6 @@ def _safe_rfc3339(value: Any) -> str:
     if isinstance(value, str):
         return value
     return to_rfc3339(value)
-
-
-def _needs_recheck(recheck_after: Any, status: str, *, now: datetime | None = None) -> bool:
-    if status != "active" or recheck_after is None or recheck_after == "":
-        return False
-    dt: datetime | None = None
-    if isinstance(recheck_after, datetime):
-        dt = recheck_after if recheck_after.tzinfo else recheck_after.replace(tzinfo=UTC)
-    elif isinstance(recheck_after, str):
-        try:
-            dt = datetime.fromisoformat(recheck_after.replace("Z", "+00:00"))
-        except ValueError:
-            return False
-    if dt is None:
-        return False
-    return dt <= (now or utc_now())
 
 
 def _row_to_item(row: dict[str, Any]) -> dict[str, Any]:
@@ -710,14 +631,10 @@ def _row_to_item(row: dict[str, Any]) -> dict[str, Any]:
     )
     digest_topic_id = str(row.get("digest_topic_id") or "") or None
     status = str(row.get("status") or "pending")
-    recheck_raw = row.get("recheck_after")
-    recheck_iso = _safe_rfc3339(recheck_raw) or None
     reviewed_iso = _safe_rfc3339(row.get("reviewed_at")) or None
-    raw_target_ver = row.get("target_version")
     targets = meta.get("targets")
     return {
         "experience_id": str(row["experience_id"]),
-        "version": int(row.get("version") or 1),
         "title": str(row["title"]),
         "when_text": str(row["when_text"]),
         "scope": str(row["scope"]),
@@ -725,20 +642,15 @@ def _row_to_item(row: dict[str, Any]) -> dict[str, Any]:
         "body": str(row.get("content") or ""),
         "domain": str(row.get("domain") or "").strip() or None,
         "canonical_subject": str(row.get("canonical_subject") or "").strip() or None,
-        "ontology_object_id": str(row.get("ontology_object_id") or "").strip() or None,
         "claim_key": str(row.get("claim_key") or "").strip() or None,
         "entry_type": str(row.get("entry_type") or "").strip() or None,
         "subtype": str(row.get("subtype") or "").strip() or None,
         "operation": str(row.get("operation") or "add"),
         "target_experience_id": str(row.get("target_experience_id") or "").strip() or None,
-        "target_version": int(raw_target_ver) if raw_target_ver is not None else None,
         "dedup_key": str(row.get("dedup_key") or "").strip() or None,
-        "content_fingerprint": str(row.get("content_fingerprint") or "").strip() or None,
         "meta": meta or None,
         "verified_by": str(meta.get("verified_by") or "").strip() or None,
         "targets": [str(t) for t in targets] if isinstance(targets, list) else [],
-        "recheck_after": recheck_iso,
-        "needs_recheck": _needs_recheck(recheck_raw, status),
         "review_decision": str(row.get("review_decision") or "").strip() or None,
         "reviewed_at": reviewed_iso,
         "source": "digest" if digest_topic_id else "manual",
@@ -752,10 +664,9 @@ def _row_to_item(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _snapshot_for_audit(item: dict[str, Any]) -> dict[str, Any]:
+def _snapshot_for_export(item: dict[str, Any]) -> dict[str, Any]:
     return {
         "experience_id": item["experience_id"],
-        "version": item.get("version", 1),
         "title": item["title"],
         "when_text": item["when_text"],
         "body": item["body"],
@@ -764,18 +675,13 @@ def _snapshot_for_audit(item: dict[str, Any]) -> dict[str, Any]:
         "status": item["status"],
         "domain": item.get("domain"),
         "canonical_subject": item.get("canonical_subject"),
-        "ontology_object_id": item.get("ontology_object_id"),
         "claim_key": item.get("claim_key"),
         "entry_type": item.get("entry_type"),
         "subtype": item.get("subtype"),
         "operation": item.get("operation", "add"),
         "target_experience_id": item.get("target_experience_id"),
-        "target_version": item.get("target_version"),
-        "dedup_key": item.get("dedup_key"),
-        "content_fingerprint": item.get("content_fingerprint"),
-        "meta": item.get("meta"),
+        "meta": _allowlist_export_meta(item.get("meta")),
         "source_task_ids": item.get("source_task_ids", []),
-        "recheck_after": item.get("recheck_after"),
         "review_decision": item.get("review_decision"),
     }
 
@@ -789,7 +695,7 @@ def _connect():
 def _is_archived_proposal_sql(alias: str = "e") -> str:
     return (
         f"({alias}.status = 'disabled' AND ("
-        f"{alias}.review_decision IN ('rejected', 'quarantined') "
+        f"{alias}.review_decision = 'rejected' "
         f"OR ({alias}.operation IN ('update', 'deprecate') AND {alias}.review_decision IN ('applied', 'retired'))"
         f"))"
     )
@@ -807,7 +713,6 @@ def list_experiences(
     verified_by: str = "",
     operation: str = "",
     review_decision: str = "",
-    include_archived_proposals: bool = False,
     page: int = 1,
     page_size: int = 20,
 ) -> dict[str, Any]:
@@ -846,7 +751,7 @@ def list_experiences(
     if review_decision:
         where.append("e.review_decision = %s")
         params.append(review_decision)
-    elif not include_archived_proposals:
+    else:
         where.append(f"NOT {_is_archived_proposal_sql('e')}")
     page = max(1, int(page or 1))
     page_size = min(100, max(1, int(page_size or 20)))
@@ -901,7 +806,6 @@ def _attach_targets(items: list[dict[str, Any]]) -> None:
                     target_item = _row_to_item(row)
                     found[target_item["experience_id"]] = {
                         "experience_id": target_item["experience_id"],
-                        "version": target_item["version"],
                         "title": target_item["title"],
                         "when_text": target_item["when_text"],
                         "body": target_item["body"],
@@ -910,7 +814,6 @@ def _attach_targets(items: list[dict[str, Any]]) -> None:
                         "status": target_item["status"],
                         "domain": target_item["domain"],
                         "canonical_subject": target_item["canonical_subject"],
-                        "ontology_object_id": target_item["ontology_object_id"],
                         "claim_key": target_item["claim_key"],
                         "entry_type": target_item["entry_type"],
                         "subtype": target_item["subtype"],
@@ -1017,44 +920,6 @@ def _check_status(status: str, *, current: str | None = None, digest_topic_id: s
         raise ValueError("reviewed knowledge cannot return to pending")
 
 
-def _insert_review_record(
-    cur,
-    *,
-    proposal_id: str | None,
-    target_experience_id: str | None,
-    operation: str,
-    decision: str,
-    target_version_before: int | None,
-    target_version_after: int | None,
-    before_item: dict[str, Any] | None,
-    after_item: dict[str, Any] | None,
-    reviewer_user_id: int | None,
-) -> str:
-    review_id = _new_id("exprev")
-    cur.execute(
-        """
-        INSERT INTO da_agent_experience_review
-            (review_id, proposal_id, target_experience_id, operation, decision,
-             target_version_before, target_version_after, before_json, after_json,
-             reviewer_user_id)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-        """,
-        (
-            review_id,
-            proposal_id,
-            target_experience_id,
-            operation,
-            decision,
-            target_version_before,
-            target_version_after,
-            json.dumps(_snapshot_for_audit(before_item), ensure_ascii=False) if before_item else None,
-            json.dumps(_snapshot_for_audit(after_item), ensure_ascii=False) if after_item else None,
-            int(reviewer_user_id) if reviewer_user_id is not None else None,
-        ),
-    )
-    return review_id
-
-
 def create_experience(
     *,
     title: str,
@@ -1069,13 +934,11 @@ def create_experience(
     digest_topic_id: str | None = None,
     domain: str | None = None,
     canonical_subject: str | None = None,
-    ontology_object_id: str | None = None,
     claim_key: str | None = None,
     entry_type: str | None = None,
     subtype: str | None = None,
     operation: str = "add",
     target_experience_id: str | None = None,
-    target_version: int | None = None,
     meta: dict[str, Any] | None = None,
     strict_meta: bool = False,
     capture_original_proposal: bool = False,
@@ -1090,14 +953,12 @@ def create_experience(
     body = _clean_text(body, "body", MAX_CONTENT_CHARS)
     clean_domain = _clean_optional_text(domain, "domain", 64)
     clean_subject = _clean_optional_text(canonical_subject, "canonical_subject", 80)
-    clean_ontology_id = _clean_optional_text(ontology_object_id, "ontology_object_id", 128)
     clean_claim_key = _clean_optional_text(claim_key, "claim_key", 80)
     clean_target_id = _clean_optional_text(target_experience_id, "target_experience_id", 64)
     if operation in ("update", "deprecate") and not clean_target_id:
         raise ValueError(f"operation {operation!r} requires target_experience_id")
     if operation == "add":
         clean_target_id = None
-        target_version = None
 
     clean_entry_type, clean_subtype, clean_meta = _validate_taxonomy_and_meta(
         entry_type=entry_type,
@@ -1117,14 +978,6 @@ def create_experience(
     })
 
     dedup_key = compute_dedup_key(scope, agent_id, clean_subject, clean_claim_key)
-    evidence_str = str((clean_meta or {}).get("evidence") or "")
-    content_fp = compute_content_fingerprint(dedup_key, body, evidence_str)
-    recheck_after = _compute_recheck_after(
-        entry_type=clean_entry_type,
-        subtype=clean_subtype,
-        meta=clean_meta,
-    ) if status == "active" else None
-
     experience_id = _new_id("exp")
     original_proposal_json: str | None = None
     if capture_original_proposal:
@@ -1133,12 +986,10 @@ def create_experience(
                 "proposal_id": experience_id,
                 "operation": operation,
                 "target_experience_id": clean_target_id,
-                "target_version": int(target_version) if target_version is not None else None,
                 "scope": scope,
                 "agent_id": agent_id,
                 "domain": clean_domain,
                 "canonical_subject": clean_subject,
-                "ontology_object_id": clean_ontology_id,
                 "claim_key": clean_claim_key,
                 "entry_type": clean_entry_type,
                 "subtype": clean_subtype,
@@ -1156,17 +1007,15 @@ def create_experience(
             cur.execute(
                 """
                 INSERT INTO da_agent_experience
-                    (experience_id, version, title, when_text, scope, agent_id, content,
-                     domain, canonical_subject, ontology_object_id, claim_key,
-                     entry_type, subtype, operation, target_experience_id, target_version,
-                     dedup_key, content_fingerprint, meta_json, recheck_after,
-                     original_proposal_json,
+                    (experience_id, title, when_text, scope, agent_id, content,
+                     domain, canonical_subject, claim_key,
+                     entry_type, subtype, operation, target_experience_id,
+                     dedup_key, meta_json, original_proposal_json,
                      source_task_ids_json, digest_topic_id, status, user_id, updated_by)
-                VALUES (%s, 1, %s, %s, %s, %s, %s,
+                VALUES (%s, %s, %s, %s, %s, %s,
+                        %s, %s, %s,
                         %s, %s, %s, %s,
-                        %s, %s, %s, %s, %s,
-                        %s, %s, %s, %s,
-                        %s,
+                        %s, %s, %s,
                         %s, %s, %s, %s, %s)
                 """,
                 (
@@ -1178,17 +1027,13 @@ def create_experience(
                     body,
                     clean_domain,
                     clean_subject,
-                    clean_ontology_id,
                     clean_claim_key,
                     clean_entry_type,
                     clean_subtype,
                     operation,
                     clean_target_id,
-                    int(target_version) if target_version is not None else None,
                     dedup_key,
-                    content_fp,
                     json.dumps(clean_meta, ensure_ascii=False) if clean_meta is not None else None,
-                    recheck_after,
                     original_proposal_json,
                     json.dumps(source_task_ids or [], ensure_ascii=False),
                     normalized_digest_topic_id,
@@ -1207,11 +1052,9 @@ def _is_archived_proposal_item(item: dict[str, Any]) -> bool:
     if item.get("status") != "disabled":
         return False
     decision = item.get("review_decision")
-    if decision in ("rejected", "quarantined"):
+    if decision == "rejected":
         return True
-    if item.get("operation") in ("update", "deprecate") and decision in ("applied", "retired"):
-        return True
-    return False
+    return item.get("operation") in ("update", "deprecate") and decision in ("applied", "retired")
 
 
 def _merge_source_task_ids(existing: list[str], incoming: list[str]) -> list[str]:
@@ -1225,6 +1068,303 @@ def _merge_source_task_ids(existing: list[str], incoming: list[str]) -> list[str
     return merged[:20]
 
 
+_PATCH_ALLOWED_FIELDS = frozenset({
+    "status",
+    "scope",
+    "agent_id",
+    "title",
+    "when_text",
+    "body",
+    "domain",
+    "canonical_subject",
+    "claim_key",
+    "entry_type",
+    "subtype",
+    "meta",
+    "review_decision",
+})
+
+
+def _resolve_entry_fields(current: dict[str, Any], changes: dict[str, Any]) -> dict[str, Any]:
+    scope = changes["scope"] if "scope" in changes else current["scope"]
+    agent_id = changes["agent_id"] if "agent_id" in changes else current["agent_id"]
+    if "scope" in changes or "agent_id" in changes:
+        scope, agent_id = _check_scope(scope, agent_id)
+
+    entry_type = changes["entry_type"] if "entry_type" in changes else current["entry_type"]
+    subtype = changes["subtype"] if "subtype" in changes else current["subtype"]
+    meta = changes["meta"] if "meta" in changes else current["meta"]
+    if any(k in changes for k in ("entry_type", "subtype", "meta")):
+        entry_type, subtype, meta = _validate_taxonomy_and_meta(
+            entry_type=entry_type,
+            subtype=subtype,
+            meta=meta,
+            strict=False,
+        )
+
+    return {
+        "scope": scope,
+        "agent_id": agent_id,
+        "title": _clean_text(changes["title"], "title", 40) if "title" in changes else current["title"],
+        "domain": _clean_optional_text(changes["domain"], "domain", 64) if "domain" in changes else current["domain"],
+        "canonical_subject": (
+            _clean_optional_text(changes["canonical_subject"], "canonical_subject", 80)
+            if "canonical_subject" in changes
+            else current["canonical_subject"]
+        ),
+        "claim_key": (
+            _clean_optional_text(changes["claim_key"], "claim_key", 80)
+            if "claim_key" in changes
+            else current["claim_key"]
+        ),
+        "entry_type": entry_type,
+        "subtype": subtype,
+        "meta": meta,
+    }
+
+
+def _load_active_target(
+    cur,
+    proposal: dict[str, Any],
+    next_scope: str,
+    next_agent_id: str | None,
+) -> dict[str, Any]:
+    target_id = proposal.get("target_experience_id")
+    if not target_id:
+        raise ValueError(f"proposal {proposal['experience_id']} is missing target_experience_id")
+    if target_id == proposal["experience_id"]:
+        raise ValueError(f"proposal {proposal['experience_id']} cannot target itself")
+    cur.execute("SELECT * FROM da_agent_experience WHERE experience_id = %s", (target_id,))
+    row = cur.fetchone()
+    if not row:
+        raise ValueError(f"target experience {target_id} no longer exists")
+    target = _row_to_item(row)
+    if target["status"] != "active":
+        raise ValueError(f"target experience {target_id} is not active (status={target['status']})")
+    if target["scope"] != next_scope or target["agent_id"] != next_agent_id:
+        raise ValueError(f"target experience {target_id} scope/agent mismatch")
+    return target
+
+
+def _approve_update_proposal(
+    cur,
+    current: dict[str, Any],
+    fields: dict[str, Any],
+    changes: dict[str, Any],
+    *,
+    uid: int | None,
+    updated_by: str,
+) -> None:
+    target = _load_active_target(cur, current, fields["scope"], fields["agent_id"])
+    cleaned_when = _clean_text(
+        changes["when_text"] if "when_text" in changes else current["when_text"],
+        "when_text",
+        120,
+        required=True,
+    )
+    cleaned_body = _clean_text(
+        changes["body"] if "body" in changes else current["body"],
+        "body",
+        MAX_CONTENT_CHARS,
+    )
+    assert_publishable_knowledge({
+        "title": fields["title"],
+        "when_text": cleaned_when,
+        "body": cleaned_body,
+        "domain": fields["domain"],
+        "canonical_subject": fields["canonical_subject"],
+        "claim_key": fields["claim_key"],
+        "meta": fields["meta"],
+    })
+    new_dedup = compute_dedup_key(fields["scope"], fields["agent_id"], fields["canonical_subject"], fields["claim_key"])
+    merged_sources = _merge_source_task_ids(target["source_task_ids"], current["source_task_ids"])
+    meta_json = json.dumps(fields["meta"], ensure_ascii=False) if fields["meta"] is not None else None
+    target_before_json = json.dumps(_snapshot_for_export(target), ensure_ascii=False)
+    now_dt = utc_now()
+
+    cur.execute(
+        """
+        UPDATE da_agent_experience
+        SET title = %s, when_text = %s, content = %s,
+            domain = %s, canonical_subject = %s, claim_key = %s,
+            entry_type = %s, subtype = %s, dedup_key = %s, meta_json = %s,
+            source_task_ids_json = %s, user_id = %s, updated_by = %s,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE experience_id = %s
+        """,
+        (
+            fields["title"],
+            cleaned_when,
+            cleaned_body,
+            fields["domain"],
+            fields["canonical_subject"],
+            fields["claim_key"],
+            fields["entry_type"],
+            fields["subtype"],
+            new_dedup,
+            meta_json,
+            json.dumps(merged_sources, ensure_ascii=False),
+            uid,
+            updated_by,
+            target["experience_id"],
+        ),
+    )
+    # Keep the proposal row with final applied fields and target_before_json for evaluation export.
+    cur.execute(
+        """
+        UPDATE da_agent_experience
+        SET title = %s, when_text = %s, content = %s,
+            domain = %s, canonical_subject = %s, claim_key = %s,
+            entry_type = %s, subtype = %s, dedup_key = %s, meta_json = %s,
+            status = 'disabled', review_decision = 'applied', reviewed_at = %s,
+            target_before_json = %s, user_id = %s, updated_by = %s,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE experience_id = %s
+        """,
+        (
+            fields["title"],
+            cleaned_when,
+            cleaned_body,
+            fields["domain"],
+            fields["canonical_subject"],
+            fields["claim_key"],
+            fields["entry_type"],
+            fields["subtype"],
+            new_dedup,
+            meta_json,
+            now_dt,
+            target_before_json,
+            uid,
+            updated_by,
+            current["experience_id"],
+        ),
+    )
+
+
+def _approve_deprecate_proposal(
+    cur,
+    current: dict[str, Any],
+    fields: dict[str, Any],
+    *,
+    uid: int | None,
+    updated_by: str,
+) -> None:
+    target = _load_active_target(cur, current, fields["scope"], fields["agent_id"])
+    target_before_json = json.dumps(_snapshot_for_export(target), ensure_ascii=False)
+    now_dt = utc_now()
+
+    cur.execute(
+        """
+        UPDATE da_agent_experience
+        SET status = 'disabled', user_id = %s, updated_by = %s, updated_at = CURRENT_TIMESTAMP
+        WHERE experience_id = %s
+        """,
+        (uid, updated_by, target["experience_id"]),
+    )
+    cur.execute(
+        """
+        UPDATE da_agent_experience
+        SET status = 'disabled', review_decision = 'retired', reviewed_at = %s,
+            target_before_json = %s, user_id = %s, updated_by = %s,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE experience_id = %s
+        """,
+        (now_dt, target_before_json, uid, updated_by, current["experience_id"]),
+    )
+
+
+def _reject_proposal(cur, current: dict[str, Any], *, uid: int | None, updated_by: str) -> None:
+    cur.execute(
+        """
+        UPDATE da_agent_experience
+        SET status = 'disabled', review_decision = 'rejected', reviewed_at = %s,
+            user_id = %s, updated_by = %s, updated_at = CURRENT_TIMESTAMP
+        WHERE experience_id = %s
+        """,
+        (utc_now(), uid, updated_by, current["experience_id"]),
+    )
+
+
+def _edit_experience(
+    cur,
+    current: dict[str, Any],
+    fields: dict[str, Any],
+    changes: dict[str, Any],
+    *,
+    next_status: str,
+    approving_add: bool,
+    uid: int | None,
+    updated_by: str,
+) -> None:
+    updates: list[str] = []
+    params: list[Any] = []
+
+    if "status" in changes:
+        updates.append("status = %s")
+        params.append(next_status)
+    if "scope" in changes or "agent_id" in changes:
+        updates.extend(["scope = %s", "agent_id = %s"])
+        params.extend([fields["scope"], fields["agent_id"]])
+    if "title" in changes:
+        updates.append("title = %s")
+        params.append(fields["title"])
+
+    # Legacy migrated entries may lack when_text; require one when edited/approved,
+    # while still allowing status-only disable/restore without re-validating text.
+    next_when = current["when_text"]
+    if "when_text" in changes or approving_add:
+        raw_when = changes["when_text"] if "when_text" in changes else current["when_text"]
+        next_when = _clean_text(raw_when, "when_text", 120, required=True)
+        if "when_text" in changes:
+            updates.append("when_text = %s")
+            params.append(next_when)
+
+    next_body = current["body"]
+    if "body" in changes:
+        next_body = _clean_text(changes["body"], "body", MAX_CONTENT_CHARS)
+        updates.append("content = %s")
+        params.append(next_body)
+
+    for col in ("domain", "canonical_subject", "claim_key", "entry_type", "subtype"):
+        if col in changes:
+            updates.append(f"{col} = %s")
+            params.append(fields[col])
+    if "meta" in changes:
+        updates.append("meta_json = %s")
+        params.append(json.dumps(fields["meta"], ensure_ascii=False) if fields["meta"] is not None else None)
+
+    content_touched = any(
+        k in changes for k in ("title", "when_text", "body", "domain", "canonical_subject", "claim_key", "meta")
+    )
+    if content_touched or approving_add:
+        assert_publishable_knowledge({
+            "title": fields["title"],
+            "when_text": next_when,
+            "body": next_body if ("body" in changes or approving_add) else "",
+            "domain": fields["domain"],
+            "canonical_subject": fields["canonical_subject"],
+            "claim_key": fields["claim_key"],
+            "meta": fields["meta"],
+        })
+
+    if any(k in changes for k in ("scope", "agent_id", "canonical_subject", "claim_key")):
+        updates.append("dedup_key = %s")
+        params.append(
+            compute_dedup_key(fields["scope"], fields["agent_id"], fields["canonical_subject"], fields["claim_key"])
+        )
+
+    if approving_add:
+        updates.extend(["review_decision = %s", "reviewed_at = %s"])
+        params.extend(["applied", utc_now()])
+
+    updates.extend(["user_id = %s", "updated_by = %s", "updated_at = CURRENT_TIMESTAMP"])
+    params.extend([uid, updated_by, current["experience_id"]])
+    cur.execute(
+        f"UPDATE da_agent_experience SET {', '.join(updates)} WHERE experience_id = %s",
+        params,
+    )
+
+
 def update_experience(
     experience_id: str,
     *,
@@ -1232,453 +1372,51 @@ def update_experience(
     updated_by: str = "",
     **changes: Any,
 ) -> dict[str, Any] | None:
-    allowed_fields = {
-        "status",
-        "scope",
-        "agent_id",
-        "title",
-        "when_text",
-        "body",
-        "domain",
-        "canonical_subject",
-        "ontology_object_id",
-        "claim_key",
-        "entry_type",
-        "subtype",
-        "meta",
-        "expected_target_version",
-        "expected_version",
-        "review_decision",
-    }
-    unknown = set(changes) - allowed_fields
+    unknown = set(changes) - _PATCH_ALLOWED_FIELDS
     if unknown:
         raise ValueError(f"unsupported fields: {', '.join(sorted(unknown))}")
 
-    expected_target_version = changes.pop("expected_target_version", None)
-    expected_version = changes.pop("expected_version", None)
     requested_decision = changes.pop("review_decision", None)
     if requested_decision is not None and requested_decision not in REVIEW_DECISIONS:
         raise ValueError(f"invalid review_decision: {requested_decision}")
 
+    uid = int(user_id) if user_id is not None else None
     conn = _connect()
     try:
         with conn.cursor() as cur:
-            # Lock the row before reading so a stale PATCH cannot overwrite concurrent approvals.
-            cur.execute(
-                "SELECT * FROM da_agent_experience WHERE experience_id = %s FOR UPDATE",
-                (experience_id,),
-            )
+            cur.execute("SELECT * FROM da_agent_experience WHERE experience_id = %s", (experience_id,))
             row = cur.fetchone()
             if not row:
-                conn.rollback()
                 return None
             current = _row_to_item(row)
-            current_op = current["operation"]
-
             if _is_archived_proposal_item(current):
                 raise ValueError("archived proposal cannot be modified")
 
-            if expected_version is not None and int(expected_version) != int(current["version"]):
-                raise ExperienceConflictError(
-                    f"version conflict: expected {expected_version}, actual {current['version']}"
-                )
-
-            # Determine intended action on pending proposals.
             is_pending = current["status"] == "pending"
+            current_op = current["operation"]
             next_status = changes["status"] if "status" in changes else current["status"]
             if is_pending and current_op == "deprecate" and requested_decision == "retired":
                 next_status = "disabled"
             _check_status(next_status, current=current["status"])
 
-            # Resolve proposed field values (validated below when changed or approving).
-            next_scope = changes["scope"] if "scope" in changes else current["scope"]
-            next_agent_id = changes["agent_id"] if "agent_id" in changes else current["agent_id"]
-            if "scope" in changes or "agent_id" in changes:
-                next_scope, next_agent_id = _check_scope(next_scope, next_agent_id)
-
-            next_title = (
-                _clean_text(changes["title"], "title", 40)
-                if "title" in changes
-                else current["title"]
-            )
-            next_domain = (
-                _clean_optional_text(changes["domain"], "domain", 64)
-                if "domain" in changes
-                else current["domain"]
-            )
-            next_subject = (
-                _clean_optional_text(changes["canonical_subject"], "canonical_subject", 80)
-                if "canonical_subject" in changes
-                else current["canonical_subject"]
-            )
-            next_ontology_id = (
-                _clean_optional_text(changes["ontology_object_id"], "ontology_object_id", 128)
-                if "ontology_object_id" in changes
-                else current["ontology_object_id"]
-            )
-            next_claim_key = (
-                _clean_optional_text(changes["claim_key"], "claim_key", 80)
-                if "claim_key" in changes
-                else current["claim_key"]
-            )
-
-            next_entry_type = changes["entry_type"] if "entry_type" in changes else current["entry_type"]
-            next_subtype = changes["subtype"] if "subtype" in changes else current["subtype"]
-            next_meta = changes["meta"] if "meta" in changes else current["meta"]
-            if any(k in changes for k in ("entry_type", "subtype", "meta")):
-                next_entry_type, next_subtype, next_meta = _validate_taxonomy_and_meta(
-                    entry_type=next_entry_type,
-                    subtype=next_subtype,
-                    meta=next_meta,
-                    strict=False,
-                )
-
-            # ---- Pending proposal: apply update / retire deprecate / reject ----
-            applying_update = is_pending and current_op == "update" and next_status == "active"
-            applying_deprecate = (
-                is_pending
-                and current_op == "deprecate"
-                and (next_status == "active" or requested_decision == "retired")
-            )
-            rejecting_pending = (
-                is_pending
-                and not applying_deprecate
-                and next_status == "disabled"
-            )
-            approving_add = is_pending and current_op == "add" and next_status == "active"
-
-            if applying_update or applying_deprecate:
-                target_id = current.get("target_experience_id")
-                if not target_id:
-                    raise ValueError(f"proposal {experience_id} is missing target_experience_id")
-                if target_id == experience_id:
-                    raise ValueError(f"proposal {experience_id} cannot target itself")
-                cur.execute(
-                    "SELECT * FROM da_agent_experience WHERE experience_id = %s FOR UPDATE",
-                    (target_id,),
-                )
-                target_row = cur.fetchone()
-                if not target_row:
-                    raise ExperienceConflictError(f"target experience {target_id} does not exist")
-                target = _row_to_item(target_row)
-                if target["status"] != "active":
-                    raise ExperienceConflictError(
-                        f"target experience {target_id} is not active (status={target['status']})"
-                    )
-                if target["scope"] != next_scope or target["agent_id"] != next_agent_id:
-                    raise ExperienceConflictError(
-                        f"target experience {target_id} scope/agent mismatch"
-                    )
-                expected_ver = (
-                    int(expected_target_version)
-                    if expected_target_version is not None
-                    else current.get("target_version")
-                )
-                if expected_ver is not None and int(target["version"]) != int(expected_ver):
-                    raise ExperienceConflictError(
-                        f"target version conflict: expected {expected_ver}, actual {target['version']}"
-                    )
-
-                now_dt = utc_now()
-                uid = int(user_id) if user_id is not None else None
-                if applying_update:
-                    cleaned_when = _clean_text(
-                        changes["when_text"] if "when_text" in changes else current["when_text"],
-                        "when_text",
-                        120,
-                        required=True,
-                    )
-                    cleaned_body = _clean_text(
-                        changes["body"] if "body" in changes else current["body"],
-                        "body",
-                        MAX_CONTENT_CHARS,
-                    )
-                    assert_publishable_knowledge({
-                        "title": next_title,
-                        "when_text": cleaned_when,
-                        "body": cleaned_body,
-                        "domain": next_domain,
-                        "canonical_subject": next_subject,
-                        "claim_key": next_claim_key,
-                        "meta": next_meta,
-                    })
-                    new_dedup = compute_dedup_key(next_scope, next_agent_id, next_subject, next_claim_key)
-                    new_fp = compute_content_fingerprint(
-                        new_dedup,
-                        cleaned_body,
-                        str((next_meta or {}).get("evidence") or ""),
-                    )
-                    merged_sources = _merge_source_task_ids(
-                        target["source_task_ids"],
-                        current["source_task_ids"],
-                    )
-                    new_recheck = _compute_recheck_after(
-                        entry_type=next_entry_type,
-                        subtype=next_subtype,
-                        meta=next_meta,
-                        now=now_dt,
-                    )
-                    next_target_ver = int(target["version"]) + 1
-                    cur.execute(
-                        """
-                        UPDATE da_agent_experience
-                        SET title = %s, when_text = %s, content = %s,
-                            domain = %s, canonical_subject = %s, ontology_object_id = %s,
-                            claim_key = %s, entry_type = %s, subtype = %s,
-                            dedup_key = %s, content_fingerprint = %s, meta_json = %s,
-                            recheck_after = %s, source_task_ids_json = %s,
-                            version = %s, user_id = %s, updated_by = %s,
-                            updated_at = CURRENT_TIMESTAMP
-                        WHERE experience_id = %s
-                        """,
-                        (
-                            next_title,
-                            cleaned_when,
-                            cleaned_body,
-                            next_domain,
-                            next_subject,
-                            next_ontology_id,
-                            next_claim_key,
-                            next_entry_type,
-                            next_subtype,
-                            new_dedup,
-                            new_fp,
-                            json.dumps(next_meta, ensure_ascii=False) if next_meta is not None else None,
-                            new_recheck,
-                            json.dumps(merged_sources, ensure_ascii=False),
-                            next_target_ver,
-                            uid,
-                            updated_by,
-                            target_id,
-                        ),
-                    )
-                    # Archive the proposal row instead of deleting it.
-                    cur.execute(
-                        """
-                        UPDATE da_agent_experience
-                        SET status = 'disabled', review_decision = 'applied',
-                            reviewed_at = %s, user_id = %s, updated_by = %s,
-                            updated_at = CURRENT_TIMESTAMP
-                        WHERE experience_id = %s
-                        """,
-                        (now_dt, uid, updated_by, experience_id),
-                    )
-                    after_target = {
-                        **target,
-                        "version": next_target_ver,
-                        "title": next_title,
-                        "when_text": cleaned_when,
-                        "body": cleaned_body,
-                        "domain": next_domain,
-                        "canonical_subject": next_subject,
-                        "ontology_object_id": next_ontology_id,
-                        "claim_key": next_claim_key,
-                        "entry_type": next_entry_type,
-                        "subtype": next_subtype,
-                        "dedup_key": new_dedup,
-                        "content_fingerprint": new_fp,
-                        "meta": next_meta,
-                        "source_task_ids": merged_sources,
-                        "recheck_after": to_rfc3339(new_recheck) if new_recheck else None,
-                    }
-                    _insert_review_record(
-                        cur,
-                        proposal_id=experience_id,
-                        target_experience_id=target_id,
-                        operation="update",
-                        decision="applied",
-                        target_version_before=int(target["version"]),
-                        target_version_after=next_target_ver,
-                        before_item=target,
-                        after_item=after_target,
-                        reviewer_user_id=uid,
-                    )
-                else:
-                    # applying_deprecate: retire target + archive proposal with review_decision='retired'
-                    next_target_ver = int(target["version"]) + 1
-                    cur.execute(
-                        """
-                        UPDATE da_agent_experience
-                        SET status = 'disabled', version = %s,
-                            user_id = %s, updated_by = %s, updated_at = CURRENT_TIMESTAMP
-                        WHERE experience_id = %s
-                        """,
-                        (next_target_ver, uid, updated_by, target_id),
-                    )
-                    cur.execute(
-                        """
-                        UPDATE da_agent_experience
-                        SET status = 'disabled', review_decision = 'retired',
-                            reviewed_at = %s, user_id = %s, updated_by = %s,
-                            updated_at = CURRENT_TIMESTAMP
-                        WHERE experience_id = %s
-                        """,
-                        (now_dt, uid, updated_by, experience_id),
-                    )
-                    after_target = {**target, "status": "disabled", "version": next_target_ver}
-                    _insert_review_record(
-                        cur,
-                        proposal_id=experience_id,
-                        target_experience_id=target_id,
-                        operation="deprecate",
-                        decision="retired",
-                        target_version_before=int(target["version"]),
-                        target_version_after=next_target_ver,
-                        before_item=target,
-                        after_item=after_target,
-                        reviewer_user_id=uid,
-                    )
-                conn.commit()
-                return get_experience(experience_id)
-
-            # ---- Standard row update (add approval, pending rejection/edit, or active/disabled edit) ----
-            updates: list[str] = []
-            params: list[Any] = []
-            uid = int(user_id) if user_id is not None else None
-            now_dt = utc_now()
-
-            if "status" in changes:
-                updates.append("status = %s")
-                params.append(next_status)
-
-            if "scope" in changes or "agent_id" in changes:
-                updates.extend(["scope = %s", "agent_id = %s"])
-                params.extend([next_scope, next_agent_id])
-
-            if "title" in changes:
-                updates.append("title = %s")
-                params.append(next_title)
-
-            # Legacy migrated entries have no condition. Require one when edited/approved,
-            # but still allow them to be disabled or restored without changing their text.
-            next_when = current["when_text"]
-            if "when_text" in changes or approving_add:
-                raw_when = changes["when_text"] if "when_text" in changes else current["when_text"]
-                next_when = _clean_text(raw_when, "when_text", 120, required=True)
-                if "when_text" in changes:
-                    updates.append("when_text = %s")
-                    params.append(next_when)
-
-            # Status-only PATCHes do not re-validate body length or emptiness.
-            next_body = current["body"]
-            if "body" in changes:
-                next_body = _clean_text(changes["body"], "body", MAX_CONTENT_CHARS)
-                updates.append("content = %s")
-                params.append(next_body)
-
-            if "domain" in changes:
-                updates.append("domain = %s")
-                params.append(next_domain)
-            if "canonical_subject" in changes:
-                updates.append("canonical_subject = %s")
-                params.append(next_subject)
-            if "ontology_object_id" in changes:
-                updates.append("ontology_object_id = %s")
-                params.append(next_ontology_id)
-            if "claim_key" in changes:
-                updates.append("claim_key = %s")
-                params.append(next_claim_key)
-            if "entry_type" in changes:
-                updates.append("entry_type = %s")
-                params.append(next_entry_type)
-            if "subtype" in changes:
-                updates.append("subtype = %s")
-                params.append(next_subtype)
-            if "meta" in changes:
-                updates.append("meta_json = %s")
-                params.append(json.dumps(next_meta, ensure_ascii=False) if next_meta is not None else None)
-
-            # Publish sanitization gate whenever content/metadata is edited or a pending add is approved.
-            content_fields_touched = any(
-                k in changes
-                for k in ("title", "when_text", "body", "domain", "canonical_subject", "claim_key", "meta")
-            )
-            if content_fields_touched or approving_add:
-                assert_publishable_knowledge({
-                    "title": next_title,
-                    "when_text": next_when,
-                    "body": next_body if ("body" in changes or approving_add) else "",
-                    "domain": next_domain,
-                    "canonical_subject": next_subject,
-                    "claim_key": next_claim_key,
-                    "meta": next_meta,
-                })
-
-            # Recompute dedup_key whenever scope, agent_id, canonical_subject, or claim_key changed.
-            dedup_changed = any(k in changes for k in ("scope", "agent_id", "canonical_subject", "claim_key"))
-            next_dedup = (
-                compute_dedup_key(next_scope, next_agent_id, next_subject, next_claim_key)
-                if dedup_changed
-                else current["dedup_key"]
-            )
-            if dedup_changed:
-                updates.append("dedup_key = %s")
-                params.append(next_dedup)
-
-            if dedup_changed or "body" in changes or "meta" in changes:
-                next_fp = compute_content_fingerprint(
-                    next_dedup,
-                    next_body,
-                    str((next_meta or {}).get("evidence") or ""),
-                )
-                updates.append("content_fingerprint = %s")
-                params.append(next_fp)
-
-            review_decision: str | None = None
-            if approving_add:
-                review_decision = "applied"
-                new_recheck = _compute_recheck_after(
-                    entry_type=next_entry_type,
-                    subtype=next_subtype,
-                    meta=next_meta,
-                    now=now_dt,
-                )
-                updates.extend(["review_decision = %s", "reviewed_at = %s", "recheck_after = %s"])
-                params.extend([review_decision, now_dt, new_recheck])
-            elif rejecting_pending:
-                review_decision = requested_decision if requested_decision in ("rejected", "quarantined") else "rejected"
-                updates.extend(["review_decision = %s", "reviewed_at = %s"])
-                params.extend([review_decision, now_dt])
-
-            next_version = int(current["version"]) + 1
-            updates.extend(["version = %s", "user_id = %s", "updated_by = %s", "updated_at = CURRENT_TIMESTAMP"])
-            params.extend([next_version, uid, updated_by, experience_id])
-            cur.execute(
-                f"UPDATE da_agent_experience SET {', '.join(updates)} WHERE experience_id = %s",
-                params,
-            )
-
-            if approving_add or rejecting_pending:
-                after_item = {
-                    **current,
-                    "version": next_version,
-                    "status": next_status,
-                    "scope": next_scope,
-                    "agent_id": next_agent_id,
-                    "title": next_title,
-                    "when_text": next_when,
-                    "body": next_body,
-                    "domain": next_domain,
-                    "canonical_subject": next_subject,
-                    "ontology_object_id": next_ontology_id,
-                    "claim_key": next_claim_key,
-                    "entry_type": next_entry_type,
-                    "subtype": next_subtype,
-                    "dedup_key": next_dedup,
-                    "meta": next_meta,
-                    "review_decision": review_decision,
-                }
-                _insert_review_record(
+            fields = _resolve_entry_fields(current, changes)
+            if is_pending and current_op == "update" and next_status == "active":
+                _approve_update_proposal(cur, current, fields, changes, uid=uid, updated_by=updated_by)
+            elif is_pending and current_op == "deprecate" and (next_status == "active" or requested_decision == "retired"):
+                _approve_deprecate_proposal(cur, current, fields, uid=uid, updated_by=updated_by)
+            elif is_pending and next_status == "disabled":
+                _reject_proposal(cur, current, uid=uid, updated_by=updated_by)
+            else:
+                approving_add = is_pending and current_op == "add" and next_status == "active"
+                _edit_experience(
                     cur,
-                    proposal_id=experience_id,
-                    target_experience_id=current.get("target_experience_id") or experience_id,
-                    operation=current_op,
-                    decision=str(review_decision),
-                    target_version_before=int(current["version"]),
-                    target_version_after=next_version,
-                    before_item=current,
-                    after_item=after_item,
-                    reviewer_user_id=uid,
+                    current,
+                    fields,
+                    changes,
+                    next_status=next_status,
+                    approving_add=approving_add,
+                    uid=uid,
+                    updated_by=updated_by,
                 )
         conn.commit()
     except Exception:
@@ -1687,53 +1425,6 @@ def update_experience(
     finally:
         conn.close()
     return get_experience(experience_id)
-
-
-def list_experience_reviews(
-    *,
-    target_experience_id: str = "",
-    proposal_id: str = "",
-    limit: int = 50,
-) -> list[dict[str, Any]]:
-    where, params = ["1 = 1"], []
-    if target_experience_id:
-        where.append("target_experience_id = %s")
-        params.append(target_experience_id)
-    if proposal_id:
-        where.append("proposal_id = %s")
-        params.append(proposal_id)
-    clause = " AND ".join(where)
-    conn = _connect()
-    try:
-        with conn.cursor() as cur:
-            cur.execute(
-                f"""
-                SELECT * FROM da_agent_experience_review
-                WHERE {clause}
-                ORDER BY reviewed_at DESC, review_id DESC
-                LIMIT %s
-                """,
-                [*params, max(1, min(200, int(limit or 50)))],
-            )
-            rows = cur.fetchall() or []
-    finally:
-        conn.close()
-    return [
-        {
-            "review_id": str(row["review_id"]),
-            "proposal_id": str(row.get("proposal_id") or "") or None,
-            "target_experience_id": str(row.get("target_experience_id") or "") or None,
-            "operation": str(row["operation"]),
-            "decision": str(row["decision"]),
-            "target_version_before": row.get("target_version_before"),
-            "target_version_after": row.get("target_version_after"),
-            "before": _safe_json_load(row.get("before_json")),
-            "after": _safe_json_load(row.get("after_json")),
-            "reviewer_user_id": int(row["reviewer_user_id"]) if row.get("reviewer_user_id") is not None else None,
-            "reviewed_at": _safe_rfc3339(row.get("reviewed_at")),
-        }
-        for row in rows
-    ]
 
 
 def delete_experience(experience_id: str) -> bool:
@@ -1765,7 +1456,7 @@ def active_experiences_for(agent_id: str) -> list[dict[str, Any]]:
         conn.close()
 
 
-# ---- retention cleanup & deletion propagation ----------------------------
+# ---- retention cleanup ---------------------------------------------------
 
 def _remove_digest_workspace_artifacts(topic_id: str) -> int:
     """Remove uploaded session files, existing_knowledge.json, and candidates JSON from a digest workspace."""
@@ -1825,168 +1516,6 @@ def cleanup_expired_digest_artifacts(
     return {"topics_scanned": len(topic_ids), "topics_cleaned": topics_cleaned, "files_removed": files_removed}
 
 
-def _scrub_source_ref(source_ref: str, deleted_ids: set[str]) -> str:
-    if not source_ref or not deleted_ids:
-        return source_ref
-    parts = [p.strip() for p in re.split(r"[;,]", source_ref) if p.strip()]
-    kept = [p for p in parts if not any(tid in p for tid in deleted_ids)]
-    return "; ".join(kept)
-
-
-def propagate_source_deletion(
-    *,
-    task_ids: list[str] | None = None,
-    topic_id: str | None = None,
-) -> dict[str, int]:
-    """Scrub dangling source_task_ids / source_ref references and remove stale digest workspace copies."""
-    from core.topic_workspace import resolve_topic_workspace
-
-    deleted_tasks = {str(t).strip() for t in (task_ids or []) if str(t or "").strip()}
-    deleted_topic = str(topic_id or "").strip() or None
-    if not deleted_tasks and not deleted_topic:
-        return {"entries_updated": 0, "upload_files_removed": 0}
-
-    entries_updated = 0
-    digest_topics_to_check: set[str] = set()
-    conn = _connect()
-    try:
-        with conn.cursor() as cur:
-            if deleted_tasks:
-                like_clauses = []
-                params: list[Any] = []
-                for tid in sorted(deleted_tasks):
-                    like_clauses.append("LOCATE(%s, COALESCE(source_task_ids_json, '')) > 0")
-                    params.append(tid)
-                    like_clauses.append("LOCATE(%s, COALESCE(meta_json, '')) > 0")
-                    params.append(tid)
-                    like_clauses.append("LOCATE(%s, COALESCE(original_proposal_json, '')) > 0")
-                    params.append(tid)
-                cur.execute(
-                    f"""
-                    SELECT experience_id, source_task_ids_json, meta_json, original_proposal_json, digest_topic_id
-                    FROM da_agent_experience
-                    WHERE {' OR '.join(like_clauses)}
-                    """,
-                    params,
-                )
-                rows = cur.fetchall() or []
-                for row in rows:
-                    raw_ids = _safe_json_load(row.get("source_task_ids_json"))
-                    orig_ids = [str(x) for x in raw_ids] if isinstance(raw_ids, list) else []
-                    new_ids = [x for x in orig_ids if x not in deleted_tasks]
-
-                    raw_meta = _safe_json_load(row.get("meta_json"))
-                    meta = dict(raw_meta) if isinstance(raw_meta, dict) else None
-                    meta_changed = False
-                    if meta and isinstance(meta.get("source_ref"), str):
-                        scrubbed = _scrub_source_ref(meta["source_ref"], deleted_tasks)
-                        if scrubbed != meta["source_ref"]:
-                            meta["source_ref"] = scrubbed
-                            meta_changed = True
-
-                    raw_orig = _safe_json_load(row.get("original_proposal_json"))
-                    orig_prop = dict(raw_orig) if isinstance(raw_orig, dict) else None
-                    orig_changed = False
-                    if orig_prop:
-                        op_ids = orig_prop.get("source_task_ids")
-                        if isinstance(op_ids, list):
-                            new_op_ids = [str(x) for x in op_ids if str(x) not in deleted_tasks]
-                            if new_op_ids != op_ids:
-                                orig_prop["source_task_ids"] = new_op_ids
-                                orig_changed = True
-                        op_meta = orig_prop.get("meta")
-                        if isinstance(op_meta, dict) and isinstance(op_meta.get("source_ref"), str):
-                            scrubbed_op = _scrub_source_ref(op_meta["source_ref"], deleted_tasks)
-                            if scrubbed_op != op_meta["source_ref"]:
-                                orig_prop["meta"] = {**op_meta, "source_ref": scrubbed_op}
-                                orig_changed = True
-
-                    if new_ids != orig_ids or meta_changed or orig_changed:
-                        cur.execute(
-                            """
-                            UPDATE da_agent_experience
-                            SET source_task_ids_json = %s, meta_json = %s, original_proposal_json = %s
-                            WHERE experience_id = %s
-                            """,
-                            (
-                                json.dumps(new_ids, ensure_ascii=False),
-                                json.dumps(meta, ensure_ascii=False) if meta is not None else row.get("meta_json"),
-                                (
-                                    json.dumps(orig_prop, ensure_ascii=False)
-                                    if orig_prop is not None
-                                    else row.get("original_proposal_json")
-                                ),
-                                row["experience_id"],
-                            ),
-                        )
-                        entries_updated += 1
-                    if row.get("digest_topic_id"):
-                        digest_topics_to_check.add(str(row["digest_topic_id"]))
-
-            # Scan digest topics: scrub deleted source_task_ids / source_topic_ids from digest_context_json
-            # and collect digest topic ids to check workspace copies.
-            cur.execute(
-                "SELECT topic_id, digest_context_json FROM da_agent_topic WHERE agent_id = %s",
-                (DIGEST_AGENT_ID,),
-            )
-            for row in cur.fetchall() or []:
-                dtid = str(row.get("topic_id") or "").strip()
-                if not dtid:
-                    continue
-                digest_topics_to_check.add(dtid)
-                raw_ctx = _safe_json_load(row.get("digest_context_json"))
-                if not isinstance(raw_ctx, dict):
-                    continue
-                ctx = dict(raw_ctx)
-                ctx_changed = False
-                if deleted_tasks and isinstance(ctx.get("source_task_ids"), list):
-                    orig_ct = [str(x) for x in ctx["source_task_ids"]]
-                    new_ct = [x for x in orig_ct if x not in deleted_tasks]
-                    if new_ct != orig_ct:
-                        ctx["source_task_ids"] = new_ct
-                        ctx_changed = True
-                if deleted_topic and isinstance(ctx.get("source_topic_ids"), list):
-                    orig_tp = [str(x) for x in ctx["source_topic_ids"]]
-                    new_tp = [x for x in orig_tp if x != deleted_topic]
-                    if new_tp != orig_tp:
-                        ctx["source_topic_ids"] = new_tp
-                        ctx_changed = True
-                if ctx_changed:
-                    cur.execute(
-                        "UPDATE da_agent_topic SET digest_context_json = %s WHERE topic_id = %s",
-                        (json.dumps(ctx, ensure_ascii=False), dtid),
-                    )
-        conn.commit()
-    finally:
-        conn.close()
-
-    tokens = set(deleted_tasks)
-    if deleted_topic:
-        tokens.add(deleted_topic)
-    upload_files_removed = 0
-    for dtid in digest_topics_to_check:
-        workspace = resolve_topic_workspace(dtid)
-        uploads = workspace / "uploads"
-        candidates_to_check: list[Path] = []
-        if uploads.is_dir():
-            candidates_to_check.extend(uploads.glob("sessions-*.md"))
-        cand_file = workspace / CANDIDATES_FILE
-        if cand_file.is_file():
-            candidates_to_check.append(cand_file)
-        for artifact_file in candidates_to_check:
-            try:
-                content = artifact_file.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
-                continue
-            if any(tok in content for tok in tokens):
-                try:
-                    artifact_file.unlink()
-                    upload_files_removed += 1
-                except OSError:
-                    logger.warning("experience.propagate.unlink_failed path=%s", artifact_file, exc_info=True)
-    return {"entries_updated": entries_updated, "upload_files_removed": upload_files_removed}
-
-
 # ---- semantic catalog & two-layer injection ------------------------------
 
 def experience_filename(experience_id: str) -> str:
@@ -1998,7 +1527,7 @@ def experience_file_path(experience_id: str) -> str:
 
 
 def entry_text(item: dict[str, Any]) -> str:
-    """Body layer file content: only sanitized shareable fields, technical anchors, and recheck hint.
+    """Body layer file content: only sanitized shareable fields and technical anchors.
 
     Never includes raw source_task_ids, source_ref trajectories, digest_topic_id, or user identifiers.
     """
@@ -2031,9 +1560,6 @@ def entry_text(item: dict[str, Any]) -> str:
         lines.append(f"验证范围：{sanitize_for_knowledge(checked_scope, mode='text')}")
     if clean_targets:
         lines.append(f"技术锚点：{', '.join(clean_targets)}")
-    if item.get("needs_recheck") or _needs_recheck(item.get("recheck_after"), str(item.get("status") or "active")):
-        recheck_str = _safe_rfc3339(item.get("recheck_after"))
-        lines.append(f"复核提示：该条目已超过建议复核日期（{recheck_str}），引用前请结合当前事实核验。")
 
     body = _redact_credentials_and_pii(str(item.get("body") or ""))
     return "\n".join(lines) + f"\n\n{body}\n"
@@ -2337,10 +1863,6 @@ def _structured_steps(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "text": f"- 运行失败：{data.get('error_code') or ''} {_clip(detail, 400)}",
             })
     return steps
-
-
-def _steps(records: list[dict[str, Any]]) -> list[str]:
-    return [step["text"] for step in _structured_steps(records)]
 
 
 def _format_task_section(index: int, task: dict[str, Any], records: list[dict[str, Any]]) -> str:
@@ -2702,11 +2224,9 @@ def build_existing_knowledge_snapshot(agent_id: str) -> list[dict[str, Any]]:
         body_sanitized = sanitize_for_knowledge(str(item.get("body") or ""), mode="text")
         snapshot.append({
             "experience_id": item["experience_id"],
-            "version": int(item.get("version") or 1),
             "scope": item["scope"],
             "domain": item.get("domain"),
             "canonical_subject": item.get("canonical_subject"),
-            "ontology_object_id": item.get("ontology_object_id"),
             "claim_key": item.get("claim_key"),
             "entry_type": item.get("entry_type"),
             "subtype": item.get("subtype"),
@@ -3029,29 +2549,31 @@ def candidates_changed(topic_id: str, before: dict[str, Any]) -> bool:
     return current is not None and current != (before or {}).get(CANDIDATES_FILE)
 
 
-def _existing_fingerprints_for_agent(agent_id: str) -> set[str]:
+def _existing_dedup_keys(agent_id: str) -> tuple[set[str], set[str]]:
+    """Return ``(pending_keys, active_keys)`` for scope=global or this agent."""
     conn = _connect()
     try:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT content_fingerprint FROM da_agent_experience
-                WHERE content_fingerprint IS NOT NULL
+                SELECT dedup_key, status FROM da_agent_experience
+                WHERE dedup_key IS NOT NULL
+                  AND status IN ('pending', 'active')
                   AND (scope = 'global' OR (scope = 'agent' AND agent_id = %s))
                 """,
                 (agent_id,),
             )
-            return {str(row["content_fingerprint"]) for row in cur.fetchall() or [] if row.get("content_fingerprint")}
-    finally:
-        conn.close()
-
-
-def _contents_from_digest(topic_id: str) -> set[str]:
-    conn = _connect()
-    try:
-        with conn.cursor() as cur:
-            cur.execute("SELECT content FROM da_agent_experience WHERE digest_topic_id = %s", (topic_id,))
-            return {str(row["content"]) for row in cur.fetchall() or []}
+            pending_keys: set[str] = set()
+            active_keys: set[str] = set()
+            for row in cur.fetchall() or []:
+                dk = str(row.get("dedup_key") or "")
+                if not dk:
+                    continue
+                if row.get("status") == "pending":
+                    pending_keys.add(dk)
+                elif row.get("status") == "active":
+                    active_keys.add(dk)
+            return pending_keys, active_keys
     finally:
         conn.close()
 
@@ -3098,7 +2620,8 @@ def _record_digest_collection_counts(
 def collect_candidates(topic_id: str, task_id: str) -> int:
     """Store validated digest proposals as `pending` (never auto-promoted/auto-applied).
 
-    Captures a sanitized original proposal snapshot per stored entry and records
+    Deduplicates strictly by `dedup_key` (scope + agent + canonical_subject + claim_key),
+    captures a sanitized original proposal snapshot per stored entry, and records
     per-run generated / validation-dropped / deduplicated counts on the digest topic.
     """
     from core.topic_files import safe_workspace_file
@@ -3123,8 +2646,7 @@ def collect_candidates(topic_id: str, task_id: str) -> int:
     generated = len(raw_items)
     validation_dropped = max(0, generated - MAX_CANDIDATES)
     deduplicated = 0
-    seen_contents = _contents_from_digest(topic_id)
-    seen_fps = _existing_fingerprints_for_agent(target_agent)
+    pending_keys, active_keys = _existing_dedup_keys(target_agent)
     stored = 0
     for item in raw_items[:MAX_CANDIDATES]:
         if not isinstance(item, dict):
@@ -3133,9 +2655,6 @@ def collect_candidates(topic_id: str, task_id: str) -> int:
         content = str(item.get("body") or "").strip()
         if not content or len(content) > MAX_DIGEST_CONTENT_CHARS:
             validation_dropped += 1
-            continue
-        if content in seen_contents:
-            deduplicated += 1
             continue
 
         operation = str(item.get("operation") or "").strip()
@@ -3167,7 +2686,6 @@ def collect_candidates(topic_id: str, task_id: str) -> int:
         proposal_scope = "agent"
         proposal_agent_id: str | None = target_agent
         target_exp_id: str | None = None
-        target_ver: int | None = None
         if operation in ("update", "deprecate"):
             target_exp_id = str(item.get("target_experience_id") or "").strip() or None
             if not target_exp_id:
@@ -3182,12 +2700,12 @@ def collect_candidates(topic_id: str, task_id: str) -> int:
                 continue
             proposal_scope = target_row["scope"]
             proposal_agent_id = target_row["agent_id"]
-            raw_ver = item.get("target_version")
-            target_ver = int(raw_ver) if isinstance(raw_ver, int) else int(target_row.get("version") or 1)
 
         dedup_key = compute_dedup_key(proposal_scope, proposal_agent_id, canonical_subject, claim_key)
-        fp = compute_content_fingerprint(dedup_key, content, str(meta.get("evidence") or ""))
-        if fp in seen_fps:
+        if dedup_key and (
+            dedup_key in pending_keys
+            or (operation == "add" and dedup_key in active_keys)
+        ):
             deduplicated += 1
             continue
 
@@ -3205,21 +2723,18 @@ def collect_candidates(topic_id: str, task_id: str) -> int:
                 source_task_ids=source_ids,
                 domain=domain,
                 canonical_subject=canonical_subject,
-                # Phase 1 reserves ontology_object_id for OntoFoundry; digest leaves it empty.
-                ontology_object_id=None,
                 claim_key=claim_key,
                 entry_type=item.get("entry_type"),
                 subtype=item.get("subtype"),
                 operation=operation,
                 target_experience_id=target_exp_id,
-                target_version=target_ver,
                 meta=meta,
                 strict_meta=True,
                 capture_original_proposal=True,
             )
             stored += 1
-            seen_contents.add(content)
-            seen_fps.add(fp)
+            if dedup_key:
+                pending_keys.add(dedup_key)
         except ValueError:
             validation_dropped += 1
             continue
@@ -3259,22 +2774,18 @@ _ALLOWED_EXPORT_META_KEYS = frozenset({
     "targets",
     "evidence",
     "feedback_signal",
-    "recheck_days",
     "fields",
 })
 _ALLOWED_EXPORT_SNAPSHOT_KEYS = (
     "experience_id",
     "proposal_id",
-    "version",
     "operation",
     "target_experience_id",
-    "target_version",
     "scope",
     "agent_id",
     "status",
     "domain",
     "canonical_subject",
-    "ontology_object_id",
     "claim_key",
     "entry_type",
     "subtype",
@@ -3283,7 +2794,6 @@ _ALLOWED_EXPORT_SNAPSHOT_KEYS = (
     "body",
     "source_task_ids",
     "meta",
-    "recheck_after",
     "review_decision",
 )
 
@@ -3367,10 +2877,11 @@ def export_digest_runs(
     to_day: date | None = None,
     agent_id: str | None = None,
 ) -> dict[str, Any]:
-    """Export digest runs, original proposals, review edits, and collection counts for post-launch evaluation.
+    """Export digest runs, original proposals, target-before snapshots, and final states for evaluation.
 
     Selects digest topics by their digest day / run day (not topic creation time),
-    applies a strict field allowlist, and omits raw session records and reviewer identities.
+    reads directly from proposal rows in da_agent_experience, applies a strict field
+    allowlist, and omits raw session records and reviewer identities.
     """
     if from_day is not None and to_day is not None and from_day > to_day:
         raise ValueError("from date must be <= to date")
@@ -3416,7 +2927,6 @@ def export_digest_runs(
             topic_ids = [str(item[1]["topic_id"]) for item in selected_topics]
 
             proposals_by_topic: dict[str, list[dict[str, Any]]] = {}
-            proposal_ids: list[str] = []
             if topic_ids:
                 placeholders = ", ".join(["%s"] * len(topic_ids))
                 cur.execute(
@@ -3431,34 +2941,6 @@ def export_digest_runs(
                 for row in cur.fetchall() or []:
                     dtid = str(row.get("digest_topic_id") or "")
                     proposals_by_topic.setdefault(dtid, []).append(row)
-                    proposal_ids.append(str(row["experience_id"]))
-
-            reviews_by_proposal: dict[str, list[dict[str, Any]]] = {}
-            if proposal_ids:
-                placeholders = ", ".join(["%s"] * len(proposal_ids))
-                cur.execute(
-                    f"""
-                    SELECT review_id, proposal_id, target_experience_id, operation, decision,
-                           target_version_before, target_version_after, before_json, after_json, reviewed_at
-                    FROM da_agent_experience_review
-                    WHERE proposal_id IN ({placeholders})
-                    ORDER BY reviewed_at ASC, review_id ASC
-                    """,
-                    proposal_ids,
-                )
-                for rrow in cur.fetchall() or []:
-                    pid = str(rrow.get("proposal_id") or "")
-                    reviews_by_proposal.setdefault(pid, []).append({
-                        "review_id": str(rrow["review_id"]),
-                        "operation": str(rrow["operation"]),
-                        "decision": str(rrow["decision"]),
-                        "target_experience_id": str(rrow.get("target_experience_id") or "") or None,
-                        "target_version_before": rrow.get("target_version_before"),
-                        "target_version_after": rrow.get("target_version_after"),
-                        "before": _allowlist_export_snapshot(_safe_json_load(rrow.get("before_json"))),
-                        "after": _allowlist_export_snapshot(_safe_json_load(rrow.get("after_json"))),
-                        "reviewed_at": _safe_rfc3339(rrow.get("reviewed_at")) or None,
-                    })
     finally:
         conn.close()
 
@@ -3473,23 +2955,17 @@ def export_digest_runs(
         for prow in topic_prop_rows:
             item = _row_to_item(prow)
             pid = item["experience_id"]
-            reviews = reviews_by_proposal.get(pid, [])
             raw_original = _safe_json_load(prow.get("original_proposal_json"))
-            if isinstance(raw_original, dict):
-                original_proposal = _allowlist_export_snapshot(raw_original)
-            elif reviews and item.get("operation") == "add" and reviews[0].get("before"):
-                original_proposal = reviews[0]["before"]
-            else:
-                original_proposal = _allowlist_export_snapshot({**item, "proposal_id": pid})
-
+            original_proposal = _allowlist_export_snapshot(
+                raw_original if isinstance(raw_original, dict) else {**item, "proposal_id": pid}
+            )
+            target_before = _allowlist_export_snapshot(_safe_json_load(prow.get("target_before_json")))
             final_state = _allowlist_export_snapshot({
                 "status": item["status"],
-                "version": item["version"],
                 "scope": item["scope"],
                 "agent_id": item["agent_id"],
                 "domain": item["domain"],
                 "canonical_subject": item["canonical_subject"],
-                "ontology_object_id": item["ontology_object_id"],
                 "claim_key": item["claim_key"],
                 "entry_type": item["entry_type"],
                 "subtype": item["subtype"],
@@ -3498,17 +2974,16 @@ def export_digest_runs(
                 "body": item["body"],
                 "source_task_ids": item["source_task_ids"],
                 "meta": item["meta"],
-                "recheck_after": item["recheck_after"],
             })
             exported_proposals.append({
                 "proposal_id": pid,
                 "operation": item["operation"],
                 "target_experience_id": item["target_experience_id"],
                 "original_proposal": original_proposal,
+                "target_before": target_before,
                 "final_state": final_state,
                 "review_decision": item["review_decision"],
                 "reviewed_at": item["reviewed_at"],
-                "reviews": reviews,
             })
 
         stored_count = int(raw_counts.get("stored")) if "stored" in raw_counts else len(exported_proposals)
