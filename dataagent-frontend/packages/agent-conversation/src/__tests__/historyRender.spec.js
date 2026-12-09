@@ -48,9 +48,16 @@ describe('completed conversation rendering', () => {
     const messages = fixture.messages.map(normalizeConversationMessage)
     const wrapper = mounted(MessageList, { messages })
     await nextTick()
+    // Finished answers fold their process; open every one so the counts below
+    // cover the full history, as the user sees it after expanding.
+    const toggles = wrapper.findAll('.dac-process-toggle')
+    expect(toggles).toHaveLength(5)
+    for (const toggle of toggles) await toggle.trigger('click')
+    await nextTick()
     const mountMs = performance.now() - start
     const initialCounts = Object.fromEntries(Object.entries(renders).map(([name, spy]) => [name, spy.mock.calls.length]))
-    expect(initialCounts.MessageItem).toBe(10)
+    // 10 turns rendered once, plus one re-render for each answer opened.
+    expect(initialCounts.MessageItem).toBe(10 + toggles.length)
     expect(initialCounts.ThinkingBlock).toBe(42)
     expect(initialCounts.ToolOutput).toBe(38)
     expect(initialCounts.MarkdownText).toBe(messages.reduce((n, m) => n + (m._v2state?.blocks.filter(b => b.type === 'text').length || 0), 0))

@@ -31,7 +31,29 @@
            renderer that reads `content` alone shows an empty conversation
            until the run ends, and never shows a permission prompt at all. -->
       <template v-if="blockEntries.length">
-        <template v-for="{ block, key } in blockEntries" :key="key">
+        <!-- A finished answer folds its process behind one line; expanding
+             shows the same blocks, unchanged. -->
+        <button
+          v-if="collapsible"
+          type="button"
+          class="dac-process-toggle"
+          part="process-toggle"
+          :aria-expanded="processOpen"
+          @click="processOpen = !processOpen"
+        >
+          <span class="dac-process-label">{{ workedLabel }}</span>
+          <svg
+            class="dac-process-chevron"
+            :class="{ 'is-expanded': processOpen }"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            aria-hidden="true"
+          >
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 6l6 6-6 6" />
+          </svg>
+        </button>
+        <template v-for="{ block, key } in shownEntries" :key="key">
           <div
             v-if="block.type === 'text'"
             class="dac-bubble"
@@ -67,6 +89,16 @@
             @answer="(payload) => $emit('answer', { ...payload, taskId: message.taskId })"
           />
         </template>
+
+        <!-- Charts drawn by tool calls stay visible with the conclusion while
+             the process is folded, unless the conclusion already draws one. -->
+        <ChartSpecView
+          v-for="chart in foldedCharts"
+          :key="chart.key"
+          :spec="chart.spec"
+          class="dac-folded-chart"
+          part="folded-chart"
+        />
 
         <!-- Trailing activity cue: keeps a loading indicator visible
              when the active run has already rendered content but its tail
@@ -124,11 +156,14 @@
 </template>
 
 <script setup>
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { extractErrorText } from '../core/message.js'
 import { blocksOf } from '../core/blockPresentation.js'
+import { conclusionStart, formatWorkedDuration, isCompletedAnswer } from '../core/processCollapse.js'
 import { blockToToolProp } from '../core/streamParser.js'
+import { extractChartSpec, extractChartSpecsFromText } from '../core/chartSpec.js'
 import MarkdownText from './MarkdownText.vue'
+import ChartSpecView from './ChartSpecView.vue'
 import ToolOutput from './ToolOutput.vue'
 import ThinkingBlock from './ThinkingBlock.vue'
 import PermissionCard from './PermissionCard.vue'
@@ -157,6 +192,24 @@ const blockEntries = computed(() => {
   props.renderVersion
   return props.presentation.entriesFor(props.message)
 })
+const processOpen = ref(false)
+const splitAt = computed(() => (isCompletedAnswer(props.message) ? conclusionStart(blockEntries.value) : -1))
+const collapsible = computed(() => splitAt.value > 0)
+const shownEntries = computed(() => (
+  collapsible.value && !processOpen.value ? blockEntries.value.slice(splitAt.value) : blockEntries.value
+))
+const foldedCharts = computed(() => {
+  if (!collapsible.value || processOpen.value) return []
+  const conclusion = blockEntries.value.slice(splitAt.value)
+  if (conclusion.some(({ block }) => extractChartSpecsFromText(block.content).length)) return []
+  return blockEntries.value.slice(0, splitAt.value)
+    .filter(({ block }) => block.type === 'tool_use')
+    .map(({ block, key }) => ({ key, spec: extractChartSpec(toolFor(block).output) }))
+    .filter((chart) => chart.spec)
+})
+const workedLabel = computed(() => (
+  formatWorkedDuration(props.message.createdAt, props.message.finishedAt) || '查看工作过程'
+))
 // Keep unchanged tools stable when another block in this message streams.
 const toolProps = new WeakMap()
 const toolFor = (block) => {
@@ -203,3 +256,35 @@ const showTrailingActivity = (message) => {
 }
 
 </script>
+
+<style>
+.dac-process-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  align-self: flex-start;
+  padding: 4px 6px;
+  margin-left: -6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dac-text-muted, #64748b);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.dac-process-toggle:hover {
+  background: var(--dac-thinking-hover-bg, #f1f5f9);
+  color: var(--dac-text-color, #334155);
+}
+.dac-process-toggle:focus-visible {
+  outline: 2px solid var(--dac-primary-color, #2563eb);
+  outline-offset: 1px;
+}
+.dac-process-chevron {
+  width: 14px;
+  height: 14px;
+  transition: transform 160ms ease;
+}
+.dac-process-chevron.is-expanded { transform: rotate(90deg); }
+</style>

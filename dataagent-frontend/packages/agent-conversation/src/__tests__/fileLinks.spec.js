@@ -159,7 +159,9 @@ describe('workspace file links', () => {
     const extLink = el.shadowRoot.querySelector('.dac-bubble a[href="https://example.com"]')
     expect(extLink.hasAttribute('data-dac-file-path')).toBe(false)
 
-    // 2. Thinking block workspace link
+    // 2. Thinking block workspace link (the finished answer folds its process first)
+    el.shadowRoot.querySelector('.dac-process-toggle').click()
+    await settle()
     el.shadowRoot.querySelector('.dac-thinking-summary').click()
     await settle()
     const thinkLink = el.shadowRoot.querySelector('.dac-thinking-content a[data-dac-file-path]')
