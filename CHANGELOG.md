@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- 会话附件上传保留文件名中的中文等 Unicode 字符、空格与括号，不再将中文文件名清洗丢失为扩展名（如 `上传 样例.csv` 变成 `csv`），同时保持路径穿越、禁用后缀与字节长度上限校验。
 - OAuth 登录因登录名（如含中文的 `preferred_username`）不符合规则被拒绝时记录错误日志，不再静默跳转。
 - 含图表的历史会话改为按视口懒初始化并释放远离视口的 ECharts 画布（重新进入时关闭动画并恢复图例与柱折切换状态），去除多余的 resize，柱状图超过 40 个类目改由 ECharts 自动抽稀标签；Widget 去掉消息列表深度监听并复用带缓存的 `MarkdownText`，缓解长会话卡顿与内存增长。见[设计](docs/design/2026-12-07-chart-render-performance-design.md)。
 - 图表技能：`--input` 传裸行数组时报“输入中缺少 rows”，现按 SKILL.md 约定接受。
