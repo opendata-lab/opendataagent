@@ -26,6 +26,7 @@ depends_on = None
 
 EXPERIENCE_TABLE = "da_agent_experience"
 REVIEW_TABLE = "da_agent_experience_review"
+TOPIC_TABLE = "da_agent_topic"
 
 _MEDIUMTEXT = sa.Text().with_variant(mysql.MEDIUMTEXT(), "mysql")
 
@@ -53,6 +54,7 @@ def upgrade() -> None:
             sa.Column("recheck_after", sa.DateTime(), nullable=True, comment="建议复核时间（UTC）"),
             sa.Column("review_decision", sa.String(24), nullable=True, comment="applied | retired | rejected | quarantined"),
             sa.Column("reviewed_at", sa.DateTime(), nullable=True, comment="审核处理时间（UTC）"),
+            sa.Column("original_proposal_json", _MEDIUMTEXT, nullable=True, comment="总结入库时捕获的脱敏原始提案快照 JSON"),
         ]
         for col in new_columns:
             if col.name not in existing_columns:
@@ -69,6 +71,20 @@ def upgrade() -> None:
         for idx_name, cols in new_indexes:
             if idx_name not in existing_indexes:
                 op.create_index(idx_name, EXPERIENCE_TABLE, cols)
+
+    inspector = inspect(bind)
+    if inspector.has_table(TOPIC_TABLE):
+        topic_columns = {col["name"] for col in inspector.get_columns(TOPIC_TABLE)}
+        if "digest_context_json" not in topic_columns:
+            op.add_column(
+                TOPIC_TABLE,
+                sa.Column(
+                    "digest_context_json",
+                    _MEDIUMTEXT,
+                    nullable=True,
+                    comment="知识总结运行上下文与统计 JSON（mode/day/run_day/source_task_ids/counts）",
+                ),
+            )
 
     inspector = inspect(bind)
     if not inspector.has_table(REVIEW_TABLE):

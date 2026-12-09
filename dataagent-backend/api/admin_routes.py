@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import date
 from typing import Any
 
 import anyio
@@ -63,6 +64,8 @@ from core.topic_task_store import get_topic_task_store
 from models.schemas import (
     AdminFeedbackPage,
     AdminSettingsResponse,
+    DigestRunCreateRequest,
+    DigestRunCreateResponse,
     AdminSettingsUpdateRequest,
     AdminWidgetTopicPage,
     AdminWidgetTopicSummary,
@@ -386,6 +389,46 @@ def admin_injection_preview(agent_id: str = Query(min_length=1)):
     return experience.injection_preview(
         agent_id,
         injection_enabled=bool(get_settings().dataagent_experience_injection_enabled),
+    )
+
+
+@settings_router.post(
+    "/experiences/digest-runs",
+    response_model=DigestRunCreateResponse,
+    dependencies=[Depends(require_admin)],
+)
+async def admin_create_digest_runs(payload: DigestRunCreateRequest):
+    parsed_day = date.fromisoformat(payload.day) if payload.day is not None else None
+    try:
+        return await experience.start_manual_digest_runs(
+            day=parsed_day,
+            agent_id=payload.agent_id,
+            topic_ids=payload.topic_ids,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@settings_router.get(
+    "/experiences/digest-runs/export",
+    dependencies=[Depends(require_admin)],
+)
+def admin_export_digest_runs(
+    from_day: str | None = Query(default=None, alias="from", pattern=r"^(\d{4}-\d{2}-\d{2})?$"),
+    to_day: str | None = Query(default=None, alias="to", pattern=r"^(\d{4}-\d{2}-\d{2})?$"),
+    agent_id: str | None = Query(default=None),
+):
+    try:
+        parsed_from = date.fromisoformat(from_day) if from_day else None
+        parsed_to = date.fromisoformat(to_day) if to_day else None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"invalid date: {exc}") from exc
+    if parsed_from and parsed_to and parsed_from > parsed_to:
+        raise HTTPException(status_code=422, detail="from date must be <= to date")
+    return experience.export_digest_runs(
+        from_day=parsed_from,
+        to_day=parsed_to,
+        agent_id=agent_id,
     )
 
 

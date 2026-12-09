@@ -799,6 +799,54 @@ export const demoAdapter = async (config) => {
     })
   }
 
+  if (method === 'post' && pathname === '/v1/nl2sql-admin/experiences/digest-runs') {
+    const requestedTopics = Array.isArray(body?.topic_ids) ? body.topic_ids : null
+    if (requestedTopics) {
+      const skipped = []
+      const valid = []
+      for (const tid of requestedTopics) {
+        if (!findDemoTopic(tid)) skipped.push({ topic_id: tid, reason: 'not_found' })
+        else valid.push(tid)
+      }
+      const runs = valid.length
+        ? [{
+          agent_id: demoAgents[0]?.agent_id || 'agent_default',
+          topic_id: `demo-digest-${++demoTopicSeq}`,
+          task_id: `demo-digest-task-${demoTopicSeq}`,
+          source_task_count: valid.length
+        }]
+        : []
+      return createResponse(config, { runs, skipped, digest_agent_id: 'agent_experience_digest' })
+    }
+    if (body?.day) {
+      const targetAgent = body.agent_id || demoAgents[0]?.agent_id || 'agent_default'
+      return createResponse(config, {
+        runs: [{
+          agent_id: targetAgent,
+          topic_id: `demo-digest-${++demoTopicSeq}`,
+          task_id: `demo-digest-task-${demoTopicSeq}`,
+          source_task_count: 2
+        }],
+        skipped: [],
+        digest_agent_id: 'agent_experience_digest'
+      })
+    }
+    return createRejectedResponse(config, '请指定日期或会话 ID', 422)
+  }
+
+  if (method === 'get' && pathname === '/v1/nl2sql-admin/experiences/digest-runs/export') {
+    return createResponse(config, {
+      exported_at: demoNow(),
+      filters: {
+        from: params?.from || null,
+        to: params?.to || null,
+        agent_id: params?.agent_id || null
+      },
+      run_count: 0,
+      runs: []
+    })
+  }
+
   if (method === 'get' && pathname === '/v1/nl2sql-admin/settings') {
     return createResponse(config, clone(demoProviderSettings))
   }

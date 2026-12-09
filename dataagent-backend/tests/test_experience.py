@@ -192,7 +192,9 @@ def mem_db(monkeypatch):
             title TEXT,
             source TEXT DEFAULT 'web',
             is_agent_preview INTEGER DEFAULT 0,
+            current_task_status TEXT,
             digest_target_agent_id TEXT,
+            digest_context_json TEXT,
             created_at TEXT DEFAULT CURRENT_TIMESTAMP
         );
         CREATE TABLE da_agent_task (
@@ -248,6 +250,7 @@ def mem_db(monkeypatch):
             recheck_after TEXT,
             review_decision TEXT,
             reviewed_at TEXT,
+            original_proposal_json TEXT,
             source_task_ids_json TEXT,
             digest_topic_id TEXT,
             status TEXT NOT NULL DEFAULT 'pending',
@@ -326,6 +329,18 @@ def test_migration_000050_revision_chain_schema_and_idempotency():
                 """
             )
         )
+        conn.execute(
+            sa.text(
+                """
+                CREATE TABLE da_agent_topic (
+                    topic_id VARCHAR(64) PRIMARY KEY,
+                    title VARCHAR(255) NOT NULL,
+                    agent_id VARCHAR(64),
+                    digest_target_agent_id VARCHAR(64)
+                )
+                """
+            )
+        )
         ctx = MigrationContext.configure(conn)
         with Operations.context(ctx):
             mig.upgrade()
@@ -351,10 +366,13 @@ def test_migration_000050_revision_chain_schema_and_idempotency():
             "recheck_after",
             "review_decision",
             "reviewed_at",
+            "original_proposal_json",
         }
         assert expected_cols <= cols
         assert "load_tier" not in cols
         assert "superseded_by" not in cols
+        topic_cols = {c["name"] for c in insp.get_columns("da_agent_topic")}
+        assert "digest_context_json" in topic_cols
 
         exp_indexes = {idx["name"] for idx in insp.get_indexes("da_agent_experience")}
         assert {
@@ -1119,6 +1137,530 @@ def test_collect_candidates_enforces_taxonomy_admission_and_domain_subject_targe
     assert item["ontology_object_id"] is None
     assert item["targets"] == ["bi_dw.dws_trade_order_d", "bi_dw.dws_trade_order_d.order_status"]
     assert item["verified_by"] == "authoritative_doc"
+
+
+# ---- Manual digest launcher & post-launch evaluation export tests --------
+
+def _make_admin_client(monkeypatch, *, is_admin: bool = True):
+    from main import app
+    from tests.account_test_helpers import bearer_headers, install_fake_accounts
+
+    _store, admin, alice = install_fake_accounts()
+    user = admin if is_admin else alice
+    return TestClient(app, headers=bearer_headers(user.id))
+
+
+def test_manual_digest_api_validation_and_admin_guard(mem_db, monkeypatch):
+    # Non-admin gets 403 on both manual digest launch and export.
+    non_admin_client = _make_admin_client(monkeypatch, is_admin=False)
+    assert non_admin_client.post(
+        "/api/v1/nl2sql-admin/experiences/digest-runs",
+        json={"day": "2026-12-08"},
+    ).status_code == 403
+    assert non_admin_client.get("/api/v1/nl2sql-admin/experiences/digest-runs/export").status_code == 403
+
+    client = _make_admin_client(monkeypatch, is_admin=True)
+    # Neither selector -> 422
+    assert client.post("/api/v1/nl2sql-admin/experiences/digest-runs", json={}).status_code == 422
+    # Both selectors -> 422
+    assert client.post(
+        "/api/v1/nl2sql-admin/experiences/digest-runs",
+        json={"day": "2026-12-08", "topic_ids": ["t1"]},
+    ).status_code == 422
+    # topic_ids + agent_id -> 422
+    assert client.post(
+        "/api/v1/nl2sql-admin/experiences/digest-runs",
+        json={"topic_ids": ["t1"], "agent_id": AGENT},
+    ).status_code == 422
+    # Empty topic_ids -> 422
+    assert client.post(
+        "/api/v1/nl2sql-admin/experiences/digest-runs",
+        json={"topic_ids": ["   ", ""]},
+    ).status_code == 422
+    # > 20 unique topic_ids -> 422
+    assert client.post(
+        "/api/v1/nl2sql-admin/experiences/digest-runs",
+        json={"topic_ids": [f"t_{i}" for i in range(21)]},
+    ).status_code == 422
+    # Future day in business timezone -> 422
+    future_day = (datetime.now(get_business_tz()).date() + timedelta(days=1)).isoformat()
+    assert client.post(
+        "/api/v1/nl2sql-admin/experiences/digest-runs",
+        json={"day": future_day},
+    ).status_code == 422
+    # Invalid day format -> 422
+    assert client.post(
+        "/api/v1/nl2sql-admin/experiences/digest-runs",
+        json={"day": "2026/12/08"},
+    ).status_code == 422
+    # Export with from > to -> 422
+    assert client.get(
+        "/api/v1/nl2sql-admin/experiences/digest-runs/export",
+        params={"from": "2026-12-09", "to": "2026-12-01"},
+    ).status_code == 422
+
+
+def test_manual_digest_by_day_cap_reruns_scheduler_off_and_enqueue_failure(mem_db, monkeypatch):
+    from config import get_settings
+    from core import agent_profile_service, task_submission_service, topic_files
+
+    # Works even with scheduler flag OFF.
+    monkeypatch.setattr(get_settings(), "dataagent_experience_digest_enabled", False)
+
+    day = date(2026, 12, 8)
+    day_start, _ = business_day_bounds(day)
+    in_day = (day_start + timedelta(hours=3)).astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")
+
+    # Seed 12 assistants with eligible tasks on `day` to test the max-10 cap.
+    for i in range(12):
+        aid = f"agent_{i:02d}"
+        tid = f"topic_{i:02d}"
+        kid = f"task_{i:02d}"
+        mem_db.execute(
+            "INSERT INTO da_agent_topic (topic_id, agent_id, title, is_agent_preview) VALUES (?, ?, ?, 0)",
+            (tid, aid, f"机密源标题_{i}_禁止泄露"),
+        )
+        mem_db.execute(
+            "INSERT INTO da_agent_task (task_id, topic_id, agent_id, task_status, finished_at) VALUES (?, ?, ?, 'finished', ?)",
+            (kid, tid, aid, in_day),
+        )
+        mem_db.execute(
+            "INSERT INTO da_agent_message (message_id, topic_id, task_id, sender_type, seq_id, content) VALUES (?, ?, ?, 'user', 1, '分析订单留存')",
+            (f"mu_{i}", tid, kid),
+        )
+        mem_db.execute(
+            "INSERT INTO da_agent_message (message_id, topic_id, task_id, sender_type, seq_id, content) VALUES (?, ?, ?, 'assistant', 2, '已完成统计')",
+            (f"ma_{i}", tid, kid),
+        )
+    mem_db.commit()
+
+    created_topics = []
+    uploads = {}
+    seq = {"n": 0}
+    fail_agents = set()
+
+    def fake_create_topic(**kw):
+        seq["n"] += 1
+        dtid = f"digest_topic_{seq['n']}"
+        mem_db.execute(
+            """
+            INSERT INTO da_agent_topic (topic_id, agent_id, title, digest_target_agent_id, digest_context_json, current_task_status)
+            VALUES (?, ?, ?, ?, ?, 'waiting')
+            """,
+            (
+                dtid,
+                experience.DIGEST_AGENT_ID,
+                kw["title"],
+                kw.get("digest_target_agent_id"),
+                json.dumps(kw.get("digest_context"), ensure_ascii=False),
+            ),
+        )
+        mem_db.commit()
+        created_topics.append({"topic_id": dtid, **kw})
+        return {"topic_id": dtid}
+
+    async def fake_submit(**kw):
+        trow = mem_db.execute(
+            "SELECT digest_target_agent_id FROM da_agent_topic WHERE topic_id = ?",
+            (kw["topic_id"],),
+        ).fetchone()
+        if trow and trow["digest_target_agent_id"] in fail_agents:
+            raise RuntimeError("queue down")
+        return {"accepted": True, "topic_id": kw["topic_id"], "task_id": f"dtask_{kw['topic_id']}"}
+
+    fake_store = SimpleNamespace(
+        list_sdk_records=lambda **kw: [],
+        create_topic=fake_create_topic,
+    )
+    monkeypatch.setattr(experience, "get_topic_task_store", lambda: fake_store)
+    monkeypatch.setattr(task_submission_service, "submit_message_task", fake_submit)
+    monkeypatch.setattr(
+        topic_files,
+        "save_upload",
+        lambda tid, name, data: uploads.__setitem__((tid, name), data.decode("utf-8")) or {},
+    )
+    monkeypatch.setattr(
+        agent_profile_service,
+        "get_agent_profile",
+        lambda aid: {"agent_id": aid, "name": f"助手{aid}"},
+    )
+
+    client = _make_admin_client(monkeypatch, is_admin=True)
+
+    # 1. All-assistants run: 10 launched, 2 skipped with cap_exceeded.
+    resp_all = client.post("/api/v1/nl2sql-admin/experiences/digest-runs", json={"day": "2026-12-08"})
+    assert resp_all.status_code == 200
+    body_all = resp_all.json()
+    assert len(body_all["runs"]) == 10
+    assert body_all["digest_agent_id"] == experience.DIGEST_AGENT_ID
+    assert [s["reason"] for s in body_all["skipped"]] == ["cap_exceeded", "cap_exceeded"]
+    assert {s["agent_id"] for s in body_all["skipped"]} == {"agent_10", "agent_11"}
+    # Titles follow manual day format and never contain source conversation titles.
+    for ct in created_topics:
+        assert ct["title"].startswith(f"经验总结 · 助手{ct['digest_target_agent_id']} · 手动 2026-12-08 · ")
+        assert "机密源标题" not in ct["title"]
+        assert ct["digest_context"]["mode"] == "manual"
+        assert ct["digest_context"]["day"] == "2026-12-08"
+        assert len(ct["digest_context"]["source_task_ids"]) == 1
+
+    # 2. Deliberate re-run for same agent & day ALWAYS creates a new digest topic.
+    resp_rerun = client.post(
+        "/api/v1/nl2sql-admin/experiences/digest-runs",
+        json={"day": "2026-12-08", "agent_id": "agent_00"},
+    )
+    assert resp_rerun.status_code == 200
+    rerun_body = resp_rerun.json()
+    assert len(rerun_body["runs"]) == 1
+    assert rerun_body["runs"][0]["topic_id"] != body_all["runs"][0]["topic_id"]
+    assert rerun_body["runs"][0]["source_task_count"] == 1
+
+    # 3. Single assistant with no eligible tasks -> skipped with no_eligible_tasks.
+    resp_empty = client.post(
+        "/api/v1/nl2sql-admin/experiences/digest-runs",
+        json={"day": "2026-12-08", "agent_id": "agent_none"},
+    )
+    assert resp_empty.status_code == 200
+    assert resp_empty.json()["runs"] == []
+    assert resp_empty.json()["skipped"] == [{"agent_id": "agent_none", "topic_id": None, "reason": "no_eligible_tasks"}]
+
+    # 4. Enqueue failure -> skipped with enqueue_failed.
+    fail_agents.add("agent_01")
+    resp_fail = client.post(
+        "/api/v1/nl2sql-admin/experiences/digest-runs",
+        json={"day": "2026-12-08", "agent_id": "agent_01"},
+    )
+    assert resp_fail.status_code == 200
+    assert resp_fail.json()["runs"] == []
+    assert resp_fail.json()["skipped"] == [{"agent_id": "agent_01", "topic_id": None, "reason": "enqueue_failed"}]
+
+
+def test_manual_digest_by_topics_visibility_snapshot_sanitization_and_deletion_propagation(
+    mem_db, monkeypatch, tmp_path
+):
+    from core import agent_profile_service, task_submission_service, topic_files, topic_workspace
+
+    cutoff = datetime(2026, 12, 9, 10, 0, 0, tzinfo=UTC)
+    before_cutoff = (cutoff - timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S")
+    after_cutoff = (cutoff + timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S")
+
+    # Seed topics:
+    # - topic_good: 1 finished task before cutoff (effective agent overridden by task.agent_id),
+    #               1 running task (must be omitted), 1 finished task after cutoff (must be omitted).
+    # - topic_running_only: only a running task -> skipped no_eligible_tasks.
+    # - topic_preview: is_agent_preview=1 -> skipped not_found.
+    # - topic_digest_self: agent_id=DIGEST_AGENT_ID -> skipped digest_topic.
+    mem_db.execute(
+        "INSERT INTO da_agent_topic (topic_id, agent_id, title, is_agent_preview) VALUES ('topic_good', 'agent_topic_fallback', '私密会话标题_不要泄露', 0)"
+    )
+    mem_db.execute(
+        "INSERT INTO da_agent_topic (topic_id, agent_id, title, is_agent_preview) VALUES ('topic_running_only', 'agent_a', '进行中会话', 0)"
+    )
+    mem_db.execute(
+        "INSERT INTO da_agent_topic (topic_id, agent_id, title, is_agent_preview) VALUES ('topic_preview', 'agent_a', '预览', 1)"
+    )
+    mem_db.execute(
+        "INSERT INTO da_agent_topic (topic_id, agent_id, title, is_agent_preview) VALUES ('topic_digest_self', ?, '总结会话', 0)",
+        (experience.DIGEST_AGENT_ID,),
+    )
+    # Effective task assistant uses COALESCE(NULLIF(k.agent_id, ''), t.agent_id) -> 'agent_eff'
+    mem_db.execute(
+        "INSERT INTO da_agent_task (task_id, topic_id, agent_id, task_status, finished_at) VALUES ('k_done', 'topic_good', 'agent_eff', 'finished', ?)",
+        (before_cutoff,),
+    )
+    mem_db.execute(
+        "INSERT INTO da_agent_task (task_id, topic_id, agent_id, task_status, finished_at) VALUES ('k_running', 'topic_good', 'agent_eff', 'running', NULL)"
+    )
+    mem_db.execute(
+        "INSERT INTO da_agent_task (task_id, topic_id, agent_id, task_status, finished_at) VALUES ('k_future', 'topic_good', 'agent_eff', 'finished', ?)",
+        (after_cutoff,),
+    )
+    mem_db.execute(
+        "INSERT INTO da_agent_task (task_id, topic_id, agent_id, task_status, finished_at) VALUES ('k_only_run', 'topic_running_only', 'agent_a', 'running', NULL)"
+    )
+    mem_db.execute(
+        "INSERT INTO da_agent_message (message_id, topic_id, task_id, sender_type, seq_id, content) VALUES ('mu1', 'topic_good', 'k_done', 'user', 1, '客户 13812345678 订单口径')"
+    )
+    mem_db.execute(
+        "INSERT INTO da_agent_message (message_id, topic_id, task_id, sender_type, seq_id, content) VALUES ('ma1', 'topic_good', 'k_done', 'assistant', 2, '联系 ops@corp.com 核对完成')"
+    )
+    mem_db.commit()
+
+    def _ws(tid):
+        p = tmp_path / f"ws_{tid}"
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    def fake_get_topic(tid, context=None):
+        row = mem_db.execute("SELECT * FROM da_agent_topic WHERE topic_id = ?", (tid,)).fetchone()
+        if not row:
+            return None
+        return {
+            "topic_id": row["topic_id"],
+            "agent_id": row["agent_id"],
+            "is_agent_preview": bool(row["is_agent_preview"]),
+            "digest_target_agent_id": row["digest_target_agent_id"],
+        }
+
+    created_titles = []
+
+    def fake_create_topic(**kw):
+        dtid = "digest_manual_topic_1"
+        created_titles.append(kw["title"])
+        mem_db.execute(
+            """
+            INSERT INTO da_agent_topic (topic_id, agent_id, title, digest_target_agent_id, digest_context_json, current_task_status)
+            VALUES (?, ?, ?, ?, ?, 'finished')
+            """,
+            (
+                dtid,
+                experience.DIGEST_AGENT_ID,
+                kw["title"],
+                kw.get("digest_target_agent_id"),
+                json.dumps(kw.get("digest_context"), ensure_ascii=False),
+            ),
+        )
+        mem_db.commit()
+        return {"topic_id": dtid}
+
+    def fake_save_upload(tid, filename, data):
+        target = _ws(tid) / "uploads" / filename
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        return {"rel_path": f"uploads/{filename}"}
+
+    async def fake_submit(**kw):
+        return {"accepted": True, "topic_id": kw["topic_id"], "task_id": "dtask_manual_1"}
+
+    fake_store = SimpleNamespace(
+        get_topic=fake_get_topic,
+        list_sdk_records=lambda **kw: [],
+        create_topic=fake_create_topic,
+    )
+    monkeypatch.setattr(experience, "get_topic_task_store", lambda: fake_store)
+    monkeypatch.setattr(task_submission_service, "submit_message_task", fake_submit)
+    monkeypatch.setattr(topic_files, "save_upload", fake_save_upload)
+    monkeypatch.setattr(topic_workspace, "resolve_topic_workspace", _ws)
+    monkeypatch.setattr(
+        agent_profile_service,
+        "get_agent_profile",
+        lambda aid: {"agent_id": aid, "name": "效能助手"},
+    )
+
+    result = asyncio.run(
+        experience.start_manual_digest_runs(
+            topic_ids=[
+                " topic_good ",
+                "topic_good",  # deduplicated
+                "topic_missing",
+                "topic_preview",
+                "topic_digest_self",
+                "topic_running_only",
+            ],
+            cutoff=cutoff,
+        )
+    )
+    assert len(result["runs"]) == 1
+    run = result["runs"][0]
+    assert run["agent_id"] == "agent_eff"
+    assert run["topic_id"] == "digest_manual_topic_1"
+    assert run["task_id"] == "dtask_manual_1"
+    assert run["source_task_count"] == 1
+
+    # Verify manual topic title format and privacy (no source title).
+    assert created_titles[0].startswith("经验总结 · 效能助手 · 手动 指定会话 1 段 · ")
+    assert "私密会话标题" not in created_titles[0]
+
+    # Verify all skip reasons.
+    skipped_map = {s["topic_id"]: s["reason"] for s in result["skipped"]}
+    assert skipped_map == {
+        "topic_missing": "not_found",
+        "topic_preview": "not_found",
+        "topic_digest_self": "digest_topic",
+        "topic_running_only": "no_eligible_tasks",
+    }
+
+    # Verify uploaded session file sanitized PII and omitted running/after-cutoff tasks.
+    uploaded_files = list((_ws("digest_manual_topic_1") / "uploads").glob("sessions-*.md"))
+    assert len(uploaded_files) == 1
+    md = uploaded_files[0].read_text(encoding="utf-8")
+    assert "k_done" in md
+    assert "k_running" not in md
+    assert "k_future" not in md
+    assert "13812345678" not in md
+    assert "ops@corp.com" not in md
+
+    # Verify digest_context_json recorded source_task_ids.
+    ctx_row = mem_db.execute(
+        "SELECT digest_context_json FROM da_agent_topic WHERE topic_id = 'digest_manual_topic_1'"
+    ).fetchone()
+    ctx = json.loads(ctx_row["digest_context_json"])
+    assert ctx["source_task_ids"] == ["k_done"]
+    assert ctx["source_topic_ids"] == ["topic_good"]
+
+    # Also write a candidates file referencing k_done and verify deletion propagation cleans workspace copy & context!
+    cand_file = _ws("digest_manual_topic_1") / experience.CANDIDATES_FILE
+    cand_file.parent.mkdir(parents=True, exist_ok=True)
+    cand_file.write_text(json.dumps([_sample_candidate(source_task_ids=["k_done"])], ensure_ascii=False), encoding="utf-8")
+
+    prop = experience.propagate_source_deletion(task_ids=["k_done"], topic_id="topic_good")
+    assert prop["upload_files_removed"] == 2  # both sessions-topics-*.md and experience_candidates.json
+    assert not uploaded_files[0].exists()
+    assert not cand_file.exists()
+    ctx_after = json.loads(
+        mem_db.execute(
+            "SELECT digest_context_json FROM da_agent_topic WHERE topic_id = 'digest_manual_topic_1'"
+        ).fetchone()["digest_context_json"]
+    )
+    assert ctx_after["source_task_ids"] == []
+    assert ctx_after["source_topic_ids"] == []
+
+
+def test_digest_runs_export_by_digest_day_original_proposal_reviews_counts_and_allowlist(
+    mem_db, monkeypatch, tmp_path
+):
+    from core import topic_files
+
+    # Create two digest topics:
+    # 1) Digest topic for 2026-12-05, even though created_at is 2026-12-09 (backfill!).
+    # 2) Digest topic for 2026-12-09 for another agent.
+    mem_db.execute(
+        """
+        INSERT INTO da_agent_topic (topic_id, agent_id, title, digest_target_agent_id, digest_context_json, current_task_status, created_at)
+        VALUES ('dt_backfill', ?, '经验总结 · 销售助手 · 手动 2026-12-05 · abc123', 'agent_sales', ?, 'finished', '2026-12-09 08:00:00')
+        """,
+        (
+            experience.DIGEST_AGENT_ID,
+            json.dumps({
+                "mode": "manual",
+                "selector": "day",
+                "day": "2026-12-05",
+                "run_day": "2026-12-05",
+                "source_task_ids": ["task_s1", "task_s2"],
+                "source_task_count": 2,
+            }),
+        ),
+    )
+    mem_db.execute(
+        """
+        INSERT INTO da_agent_topic (topic_id, agent_id, title, digest_target_agent_id, digest_context_json, current_task_status, created_at)
+        VALUES ('dt_other', ?, '经验总结 · 运维助手（agent_ops）· 2026-12-09', 'agent_ops', ?, 'finished', '2026-12-09 09:00:00')
+        """,
+        (
+            experience.DIGEST_AGENT_ID,
+            json.dumps({
+                "mode": "daily",
+                "selector": "day",
+                "day": "2026-12-09",
+                "run_day": "2026-12-09",
+                "source_task_ids": ["task_o1"],
+                "source_task_count": 1,
+            }),
+        ),
+    )
+    mem_db.commit()
+
+    # Ingest 3 candidates for dt_backfill: 1 valid, 1 duplicate of the valid one, 1 invalid (dropped by validation).
+    cand_valid = _sample_candidate(
+        title="原始提案标题",
+        body="原始提炼正文，核对 M0 人数。",
+        source_task_ids=["task_s1"],
+    )
+    cand_dup = dict(cand_valid)
+    cand_bad = _sample_candidate(
+        claim_key="bad_pref",
+        entry_type="preference",
+        subtype=None,
+        meta={"verified_by": "tool"},  # preference requires verified_by='user'
+    )
+    out = tmp_path / "candidates.json"
+    out.write_text(json.dumps([cand_valid, cand_dup, cand_bad], ensure_ascii=False), encoding="utf-8")
+
+    monkeypatch.setattr(topic_files, "safe_workspace_file", lambda tid, rel: out)
+    monkeypatch.setattr(
+        experience,
+        "get_topic_task_store",
+        lambda: SimpleNamespace(
+            get_topic=lambda tid: {
+                "topic_id": tid,
+                "agent_id": experience.DIGEST_AGENT_ID,
+                "digest_target_agent_id": "agent_sales",
+            }
+        ),
+    )
+
+    stored = experience.collect_candidates("dt_backfill", "dtask_backfill")
+    assert stored == 1
+
+    # Admin edits and approves the proposal -> creates review record with before/after & reviewer_user_id=77.
+    [prop] = experience.list_experiences(status="pending", agent_id="agent_sales")["items"]
+    experience.update_experience(
+        prop["experience_id"],
+        user_id=77,
+        updated_by="secret_reviewer_name",
+        title="审核修订后标题",
+        body="审核修订后正文，口径更精确。",
+        status="active",
+    )
+
+    client = _make_admin_client(monkeypatch, is_admin=True)
+
+    # Filter by digest day 2026-12-05 (NOT created_at 2026-12-09!): selects dt_backfill, excludes dt_other.
+    res_day5 = client.get(
+        "/api/v1/nl2sql-admin/experiences/digest-runs/export",
+        params={"from": "2026-12-05", "to": "2026-12-05"},
+    )
+    assert res_day5.status_code == 200
+    data = res_day5.json()
+    assert data["run_count"] == 1
+    run = data["runs"][0]
+    assert run["topic_id"] == "dt_backfill"
+    assert run["target_agent_id"] == "agent_sales"
+    assert run["mode"] == "manual"
+    assert run["day"] == "2026-12-05"
+    assert run["source_task_count"] == 2
+    assert run["status"] == "finished"
+    assert run["counts"] == {
+        "generated": 3,
+        "stored": 1,
+        "validation_dropped": 1,
+        "deduplicated": 1,
+    }
+    assert len(run["proposals"]) == 1
+    exported_prop = run["proposals"][0]
+    assert exported_prop["proposal_id"] == prop["experience_id"]
+    # Original proposal preserved untouched despite admin edit + approval!
+    assert exported_prop["original_proposal"]["title"] == "原始提案标题"
+    assert exported_prop["original_proposal"]["body"] == "原始提炼正文，核对 M0 人数。"
+    assert exported_prop["final_state"]["title"] == "审核修订后标题"
+    assert exported_prop["final_state"]["status"] == "active"
+    assert exported_prop["review_decision"] == "applied"
+    assert len(exported_prop["reviews"]) == 1
+    assert exported_prop["reviews"][0]["before"]["title"] == "原始提案标题"
+    assert exported_prop["reviews"][0]["after"]["title"] == "审核修订后标题"
+
+    # Field allowlist: NO reviewer identities, NO user_id, NO raw session records anywhere!
+    dumped = json.dumps(data, ensure_ascii=False)
+    assert "reviewer_user_id" not in dumped
+    assert "secret_reviewer_name" not in dumped
+    assert "updated_by" not in dumped
+    assert '"user_id"' not in dumped
+    assert '"sources"' not in dumped
+
+    # Filter by 2026-12-09 excludes dt_backfill (even though its created_at is 2026-12-09!) and includes dt_other.
+    res_day9 = client.get(
+        "/api/v1/nl2sql-admin/experiences/digest-runs/export",
+        params={"from": "2026-12-09", "to": "2026-12-09"},
+    )
+    assert res_day9.status_code == 200
+    assert [r["topic_id"] for r in res_day9.json()["runs"]] == ["dt_other"]
+
+    # Filter by agent_id
+    res_agent = client.get(
+        "/api/v1/nl2sql-admin/experiences/digest-runs/export",
+        params={"agent_id": "agent_sales"},
+    )
+    assert res_agent.status_code == 200
+    assert [r["topic_id"] for r in res_agent.json()["runs"]] == ["dt_backfill"]
 
 
 # ---- Real MySQL integration tests (opt-in via DATAAGENT_TEST_MYSQL=1) ----

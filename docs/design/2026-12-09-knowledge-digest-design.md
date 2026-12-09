@@ -189,19 +189,23 @@
 - `ExperienceFields.vue:37` 总结正文上限放宽至 1200 字并增加域/对象表单项；`AgentExperienceCards.vue` 预览同步展示**按业务域 → 业务对象渲染后的目录文本**与条数/字节预算占用。
 - **多端渲染兼容验证**：除 DataAgent 主站 `toolPresentation.js:40-49` 外，须在 **Widget** 与 **OntoFoundry（vendored SDK）** 入口实测知识 `read`/`grep` 卡片的实时流式与历史重载渲染。
 
-### 7. 离线 A/B 评测（上线前双阶段门禁）
+### 7. 上线后评估（替代上线前离线 A/B 门禁）
 
-正式上线前必须通过两阶段离线评测，且在开跑前预先锁定通过门槛（均以用户提供的脱敏内网真实会话样本与基线知识为基准）：
-- **阶段一：盲评提取质量（双预算对照）**：同一模型与样本运行 A（旧输入+旧技能）与 B（新输入+新技能），隐去来源盲评；同时报告**同预算对照（matched-budget：相同任务数与 5 候选上限，剥离扩容效应）**与**发布预算（shipped-budget：40 任务 / 10 候选）**两组结果。预设门槛：隐私/PII/凭据泄漏率 **0%**；无证据或越界声明占比 **≤ 5%**；关键发现召回率在 matched-budget 下显著优于 A（**≥ +15pp**）且重复条目率 **≤ 10%**。
-- **阶段二：成对端到端复用回放（Paired E2E Replay）**：按**完整源会话留出（held-out whole conversations）**构造测试集，并包含**邻近负样本问题**（同域/同对象但该知识不适用，模型不得误套用）。将 A/B 两组经管理员审核通过的知识分别装入**隔离环境**（B 组按语义目录 + 按需正文两层加载），使用相同模型、工具集与初始状态运行成对回放。预设门槛：目标题正确率 **不低于 A 且提升 ≥ +10pp**；有效回答平均探索性工具调用次数下降 **≥ 15%**；邻近负样本误触发/误复用率 **≤ 5%**；同步记录 Prompt token 增量与 provider 缓存读取量（cached input tokens）。
+2026-12-09 决策取消上线前离线 A/B 门禁，改为上线后基于真实内网数据的评估闭环：
+- **流程**：内网部署后，管理员通过知识页「手动总结」或会话菜单「总结这段会话」按业务日或指定会话触发总结（即使定时调度关闭也可使用），按常规审核流审阅提案，再通过管理端「导出评估」按钮或 `GET /api/v1/nl2sql-admin/experiences/digest-runs/export` 导出脱敏 JSON，交由 Claude 对提炼质量（证据充分性、越界/泄漏检查、去重效果）与人工审核结果（通过/编辑前后 Diff/拒绝率）打分。
+- **评估边界**：导出接口仅包含允许字段（运行元数据、生成/校验丢弃/去重计数、入库捕获的脱敏原始提案、最终状态与审核前后快照），不含原始会话记录与审核人身份。复用正确率与探索性工具调用步数节省仍需成对回放才能量化，暂记入 `docs/TODO.md` 后续跟进。
 
 ## 接口与存储变化
 
 - **数据库迁移**（基于 Alembic head `20261203_000049`，全部增量可空/带默认值，保证旧版应用在隔离新提案后可兼容运行）：
-  - `da_agent_experience` 新增列：`version INT NOT NULL DEFAULT 1`、`domain VARCHAR(64) NULL`、`canonical_subject VARCHAR(80) NULL`、`ontology_object_id VARCHAR(128) NULL`、`claim_key VARCHAR(80) NULL`、`entry_type VARCHAR(32) NULL`、`subtype VARCHAR(32) NULL`、`operation VARCHAR(16) NOT NULL DEFAULT 'add'`、`target_experience_id VARCHAR(64) NULL`、`target_version INT NULL`、`dedup_key VARCHAR(64) NULL`、`content_fingerprint VARCHAR(64) NULL`、`meta_json MEDIUMTEXT NULL`、`recheck_after DATETIME NULL`、`review_decision VARCHAR(24) NULL`、`reviewed_at DATETIME NULL`（**不加 `load_tier` 与 `superseded_by`**）；新增索引 `idx_da_agent_experience_domain_subject(status, domain, canonical_subject)`、`idx_da_agent_experience_ontology(ontology_object_id)`、`idx_da_agent_experience_target(target_experience_id)`、`idx_da_agent_experience_dedup(scope, agent_id, dedup_key)`。
+  - `da_agent_experience` 新增列：`version INT NOT NULL DEFAULT 1`、`domain VARCHAR(64) NULL`、`canonical_subject VARCHAR(80) NULL`、`ontology_object_id VARCHAR(128) NULL`、`claim_key VARCHAR(80) NULL`、`entry_type VARCHAR(32) NULL`、`subtype VARCHAR(32) NULL`、`operation VARCHAR(16) NOT NULL DEFAULT 'add'`、`target_experience_id VARCHAR(64) NULL`、`target_version INT NULL`、`dedup_key VARCHAR(64) NULL`、`content_fingerprint VARCHAR(64) NULL`、`meta_json MEDIUMTEXT NULL`、`recheck_after DATETIME NULL`、`review_decision VARCHAR(24) NULL`、`reviewed_at DATETIME NULL`、`original_proposal_json MEDIUMTEXT NULL`（入库时捕获的脱敏原始提案快照，**不加 `load_tier` 与 `superseded_by`**）；新增索引 `idx_da_agent_experience_domain_subject(status, domain, canonical_subject)`、`idx_da_agent_experience_ontology(ontology_object_id)`、`idx_da_agent_experience_target(target_experience_id)`、`idx_da_agent_experience_dedup(scope, agent_id, dedup_key)`。
+  - `da_agent_topic` 新增列：`digest_context_json MEDIUMTEXT NULL`（记录总结运行 `mode`/`selector`/`day`/`run_day`/`source_task_ids`/`source_task_count` 及采集统计 `counts`）。
   - 新增只追加审核表 `da_agent_experience_review`（`review_id`、`proposal_id`、`target_experience_id`、`operation`、`decision`、`target_version_before`、`target_version_after`、`before_json`、`after_json`、`reviewer_user_id`、`reviewed_at`），用于审批留痕与回退撤销。
-- **管理接口（`/api/v1/nl2sql-admin/experiences`）**：`GET /experiences` 增加 `domain`/`canonical_subject`/`entry_type`/`verified_by`/`operation` 筛选及 `version`/`target_item`/`needs_recheck`/`review_decision`/`ontology_object_id`；`POST`/`PATCH` 全部走统一脱敏校验、支持编辑 `domain` 与 `canonical_subject`（修改 `canonical_subject` 重算 `dedup_key`）、`update`/`deprecate` 强制校验同作用域活跃目标与 `expected_target_version`（冲突返回 `409`）；`GET /experiences/injection-preview` 返回按语义分组渲染的目录文本、条数、字节占用与溢出数。
-- **前端**：更新 `KnowledgeMemoryView.vue`、`ExperienceFields.vue`、`ExperienceDrawer.vue`、`ExperienceSources.vue`、`AgentExperienceCards.vue`、`entryForm.js`、`api/dataagent.js`、`demo/mockServer.js`。
+- **管理接口（`/api/v1/nl2sql-admin/experiences`）**：
+  - `GET /experiences` 增加 `domain`/`canonical_subject`/`entry_type`/`verified_by`/`operation` 筛选及 `version`/`target_item`/`needs_recheck`/`review_decision`/`ontology_object_id`；`POST`/`PATCH` 全部走统一脱敏校验、支持编辑 `domain` 与 `canonical_subject`（修改 `canonical_subject` 重算 `dedup_key`）、`update`/`deprecate` 强制校验同作用域活跃目标与 `expected_target_version`（冲突返回 `409`）；`GET /experiences/injection-preview` 返回按语义分组渲染的目录文本、条数、字节占用与溢出数。
+  - `POST /experiences/digest-runs`（管理员专用，不依赖定时开关）：接收 `{day: "YYYY-MM-DD", agent_id?}` 或 `{topic_ids: [string]}`（二选一，否则 422；`day` 按业务时区校验不可晚于今天，`topic_ids` 去重后最多 20 条，全助手按日上限 10 个助手）；复用 `eligible_digest_tasks` 统一筛选请求前已完成任务、脱敏上传与 `submit_message_task`，每次手动运行新建独立总结会话（标题不含源会话标题/内容），返回 `{runs, skipped, digest_agent_id}`（跳过原因含 `no_eligible_tasks`/`not_found`/`digest_topic`/`cap_exceeded`/`enqueue_failed`）。
+  - `GET /experiences/digest-runs/export?from=YYYY-MM-DD&to=YYYY-MM-DD&agent_id=`（管理员专用）：按总结业务日/运行日（非话题创建时间）筛选总结运行，按字段白名单导出运行状态、采集统计（`generated`/`stored`/`validation_dropped`/`deduplicated`）、脱敏原始提案、最终状态及审核记录 `before`/`after`（不含原始会话与审核人身份）。
+- **前端**：更新 `KnowledgeMemoryView.vue`（含「手动总结」与「导出评估」）、`NL2SqlChatV2.vue`（管理员会话菜单「总结这段会话」）、`ExperienceFields.vue`、`ExperienceDrawer.vue`、`ExperienceSources.vue`、`AgentExperienceCards.vue`、`entryForm.js`、`api/dataagent.js`、`demo/mockServer.js`。
 
 ## 取舍
 

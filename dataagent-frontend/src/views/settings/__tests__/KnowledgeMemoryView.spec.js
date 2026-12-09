@@ -3,7 +3,15 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import ElementPlus, { ElMessageBox } from 'element-plus'
 
 const api = vi.hoisted(() => Object.fromEntries(
-  ['listAgentProfiles', 'listExperiences', 'updateExperience', 'createExperience', 'deleteExperience'].map(k => [k, vi.fn()])
+  [
+    'listAgentProfiles',
+    'listExperiences',
+    'updateExperience',
+    'createExperience',
+    'deleteExperience',
+    'createExperienceDigestRuns',
+    'exportExperienceDigestRuns'
+  ].map(k => [k, vi.fn()])
 ))
 const push = vi.hoisted(() => vi.fn())
 const routeQuery = vi.hoisted(() => ({ value: {} }))
@@ -78,6 +86,8 @@ beforeEach(() => {
   api.createExperience.mockResolvedValue({})
   api.updateExperience.mockResolvedValue({})
   api.deleteExperience.mockResolvedValue({})
+  api.createExperienceDigestRuns.mockResolvedValue({ runs: [], skipped: [], digest_agent_id: 'digest-agent' })
+  api.exportExperienceDigestRuns.mockResolvedValue({ exported_at: '2026-12-09T00:00:00Z', run_count: 0, runs: [] })
 })
 
 describe('Knowledge management page', () => {
@@ -213,5 +223,110 @@ describe('Knowledge management page', () => {
     const wrapper = await mountPage({ status: 'pending' })
     expect(wrapper.find('.el-alert').text()).toContain('连接失败')
     expect(wrapper.find('.el-empty').exists()).toBe(false)
+  })
+
+  it('launches manual digest by day (default single assistant, explicit all assistants) and by topic ids with Chinese skip reasons', async () => {
+    api.listAgentProfiles.mockResolvedValue([
+      { agent_id: 'a', name: '销售助手' },
+      { agent_id: 'b', name: '运维助手' },
+      { agent_id: 'digest-agent', name: '经验总结' }
+    ])
+    let resolveRun
+    api.createExperienceDigestRuns.mockImplementationOnce(() => new Promise((resolve) => { resolveRun = resolve }))
+
+    const wrapper = await mountPage()
+    expect(wrapper.text()).toContain('手动总结')
+    expect(wrapper.text()).toContain('导出评估')
+
+    wrapper.vm.openManualDigestDialog()
+    await flushPromises()
+    // Defaults to day mode, yesterday date, and a single non-digest assistant.
+    expect(wrapper.vm.digestMode).toBe('day')
+    expect(wrapper.vm.digestDay).toMatch(/^\d{4}-\d{2}-\d{2}$/)
+    expect(wrapper.vm.digestAgentTarget).toBe('a')
+
+    // Submit while in flight disables repeat submissions.
+    const submitPromise = wrapper.vm.submitManualDigest()
+    expect(wrapper.vm.digestSubmitting).toBe(true)
+    await wrapper.vm.submitManualDigest()
+    expect(api.createExperienceDigestRuns).toHaveBeenCalledTimes(1)
+    expect(api.createExperienceDigestRuns).toHaveBeenCalledWith({
+      day: wrapper.vm.digestDay,
+      agent_id: 'a'
+    })
+
+    resolveRun({
+      runs: [{ agent_id: 'a', topic_id: 'digest-topic-9', task_id: 'dtask-9', source_task_count: 3 }],
+      skipped: [{ agent_id: 'b', reason: 'cap_exceeded' }],
+      digest_agent_id: 'digest-agent'
+    })
+    await submitPromise
+    await flushPromises()
+    expect(wrapper.vm.digestSubmitting).toBe(false)
+    expect(wrapper.text()).toContain('共 3 个任务')
+    expect(wrapper.text()).toContain('超出单次最多 10 个助手上限')
+
+    // Link navigates to the digest conversation via conversationLocation.
+    wrapper.vm.openDigestRun({ agent_id: 'a', topic_id: 'digest-topic-9' })
+    expect(push).toHaveBeenLastCalledWith({
+      path: '/chat',
+      query: { agent_id: 'digest-agent', topic_id: 'digest-topic-9' }
+    })
+
+    // Explicit all-assistants omits agent_id.
+    api.createExperienceDigestRuns.mockResolvedValueOnce({ runs: [], skipped: [], digest_agent_id: 'digest-agent' })
+    wrapper.vm.openManualDigestDialog()
+    wrapper.vm.digestAgentTarget = '__all__'
+    await wrapper.vm.submitManualDigest()
+    expect(api.createExperienceDigestRuns).toHaveBeenLastCalledWith({ day: wrapper.vm.digestDay })
+
+    // Topic IDs mode: deduplicates input and blocks > 20 IDs.
+    wrapper.vm.digestMode = 'topics'
+    wrapper.vm.digestTopicsInput = Array.from({ length: 21 }, (_, idx) => `t_${idx}`).join('\n')
+    await flushPromises()
+    expect(wrapper.vm.canSubmitManualDigest).toBe(false)
+
+    api.createExperienceDigestRuns.mockResolvedValueOnce({
+      runs: [],
+      skipped: [
+        { topic_id: 't_1', reason: 'not_found' },
+        { topic_id: 't_2', reason: 'digest_topic' }
+      ],
+      digest_agent_id: 'digest-agent'
+    })
+    wrapper.vm.digestTopicsInput = ' t_1 , t_2\nt_1 '
+    await flushPromises()
+    expect(wrapper.vm.canSubmitManualDigest).toBe(true)
+    await wrapper.vm.submitManualDigest()
+    expect(api.createExperienceDigestRuns).toHaveBeenLastCalledWith({ topic_ids: ['t_1', 't_2'] })
+    await flushPromises()
+    expect(wrapper.text()).toContain('会话不存在或不可见')
+    expect(wrapper.text()).toContain('总结会话本身不可再总结')
+  })
+
+  it('exports digest evaluation JSON from the knowledge page', async () => {
+    const createObjectURL = vi.fn(() => 'blob:eval-export')
+    const revokeObjectURL = vi.fn()
+    const origCreate = URL.createObjectURL
+    const origRevoke = URL.revokeObjectURL
+    URL.createObjectURL = createObjectURL
+    URL.revokeObjectURL = revokeObjectURL
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    try {
+      const wrapper = await mountPage({ agent_id: 'a' })
+      await wrapper.vm.exportDigestRuns()
+      expect(api.exportExperienceDigestRuns).toHaveBeenCalledWith(expect.objectContaining({
+        from: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
+        to: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
+        agent_id: 'a'
+      }))
+      expect(createObjectURL).toHaveBeenCalledTimes(1)
+      expect(clickSpy).toHaveBeenCalledTimes(1)
+      expect(revokeObjectURL).toHaveBeenCalledWith('blob:eval-export')
+    } finally {
+      clickSpy.mockRestore()
+      URL.createObjectURL = origCreate
+      URL.revokeObjectURL = origRevoke
+    }
   })
 })

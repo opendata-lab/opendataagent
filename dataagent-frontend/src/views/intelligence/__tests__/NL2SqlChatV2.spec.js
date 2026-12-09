@@ -45,6 +45,7 @@ const routeState = vi.hoisted(() => ({
 }))
 
 const routerReplace = vi.hoisted(() => vi.fn())
+const routerPush = vi.hoisted(() => vi.fn())
 const routerResolve = vi.hoisted(() => vi.fn())
 const copyText = vi.hoisted(() => vi.fn())
 
@@ -55,7 +56,8 @@ const dataagentApiMock = vi.hoisted(() => ({
   listUsers: vi.fn(),
   getAdminTopic: vi.fn(),
   getAdminTopicMessages: vi.fn(),
-  listAdminTopicFiles: vi.fn()
+  listAdminTopicFiles: vi.fn(),
+  createExperienceDigestRuns: vi.fn()
 }))
 
 vi.mock('@/api/nl2sql', () => ({
@@ -71,6 +73,7 @@ vi.mock('vue-router', () => ({
   useRoute: () => routeState,
   useRouter: () => ({
     replace: routerReplace,
+    push: routerPush,
     resolve: routerResolve
   })
 }))
@@ -270,6 +273,7 @@ describe('NL2SqlChatV2 URL location', () => {
     Object.values(apiMocks.agentApi).forEach((fn) => fn.mockReset())
     Object.values(dataagentApiMock).forEach((fn) => fn.mockReset())
     routerReplace.mockReset()
+    routerPush.mockReset()
     routerResolve.mockReset()
     copyText.mockReset()
     scrollbarSetScrollTop.mockReset()
@@ -278,6 +282,11 @@ describe('NL2SqlChatV2 URL location', () => {
     dataagentApiMock.listUsers.mockResolvedValue({ items: [] })
     dataagentApiMock.getAdminTopicMessages.mockResolvedValue({
       topic_id: '', page: 1, page_size: 500, order: 'asc', total: 0, items: []
+    })
+    dataagentApiMock.createExperienceDigestRuns.mockResolvedValue({
+      runs: [],
+      skipped: [],
+      digest_agent_id: 'agent_experience_digest'
     })
 
     routeState.path = '/chat'
@@ -842,5 +851,61 @@ describe('NL2SqlChatV2 URL location', () => {
     expect(dataagentApiMock.listAdminTopics).toHaveBeenLastCalledWith(
       expect.objectContaining({ agent_id: 'agent_default', source: 'widget' })
     )
+  })
+
+  it('shows admin-only "总结这段会话" menu action, posts current topic_id, and toasts result with link', async () => {
+    const { ElMessage } = await import('element-plus')
+    ElMessage.success.mockClear()
+    ElMessage.warning.mockClear()
+
+    // Non-admin user does not see the menu item.
+    routeState.query = { agent_id: 'agent_default', topic_id: 'topic-1' }
+    const userWrapper = mountChat({ admin: false })
+    await flushPromises()
+    expect(userWrapper.find('[data-command="digest-topic"]').exists()).toBe(false)
+
+    // Admin user with active topic sees the menu item and can trigger digest.
+    dataagentApiMock.listAdminTopics.mockResolvedValue({
+      items: [{ ...makeTopic('topic-1', 'Topic 1'), can_continue: true }],
+      total: 1,
+      page: 1,
+      page_size: 50
+    })
+    dataagentApiMock.createExperienceDigestRuns.mockResolvedValueOnce({
+      runs: [{ agent_id: 'agent_default', topic_id: 'digest-t-1', task_id: 'dtask-1', source_task_count: 2 }],
+      skipped: [],
+      digest_agent_id: 'agent_experience_digest'
+    })
+    routerResolve.mockReturnValue({ href: '/chat?agent_id=agent_experience_digest&topic_id=digest-t-1' })
+
+    const adminWrapper = mountChat({ admin: true })
+    await flushPromises()
+    expect(adminWrapper.find('[data-command="digest-topic"]').exists()).toBe(true)
+
+    const dropdown = adminWrapper.findComponent({ name: 'ElDropdown' })
+    dropdown.vm.$emit('command', 'digest-topic')
+    await flushPromises()
+
+    expect(dataagentApiMock.createExperienceDigestRuns).toHaveBeenCalledWith({ topic_ids: ['topic-1'] })
+    expect(ElMessage.success).toHaveBeenCalledTimes(1)
+    const toastArg = ElMessage.success.mock.calls[0][0]
+    expect(toastArg.message).toBeTruthy()
+    // Simulate clicking the link vnode inside the toast message.
+    const linkVNode = toastArg.message.children[1]
+    linkVNode.props.onClick({ preventDefault: vi.fn() })
+    expect(routerPush).toHaveBeenCalledWith({
+      path: '/chat',
+      query: { agent_id: 'agent_experience_digest', topic_id: 'digest-t-1' }
+    })
+
+    // Skipped result shows Chinese warning toast.
+    dataagentApiMock.createExperienceDigestRuns.mockResolvedValueOnce({
+      runs: [],
+      skipped: [{ topic_id: 'topic-1', reason: 'no_eligible_tasks' }],
+      digest_agent_id: 'agent_experience_digest'
+    })
+    dropdown.vm.$emit('command', 'digest-topic')
+    await flushPromises()
+    expect(ElMessage.warning).toHaveBeenCalledWith('没有符合条件的已完成任务')
   })
 })

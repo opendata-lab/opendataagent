@@ -3,9 +3,11 @@ Pydantic 数据模型
 """
 from __future__ import annotations
 
+import re
+from datetime import date, datetime
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class CreateTopicRequest(BaseModel):
@@ -703,6 +705,72 @@ class ExperienceUpdateRequest(BaseModel):
     expected_target_version: Optional[int] = Field(default=None, ge=1)
     expected_version: Optional[int] = Field(default=None, ge=1)
     review_decision: Optional[Literal["applied", "retired", "rejected", "quarantined"]] = None
+
+
+class DigestRunCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    day: Optional[str] = Field(default=None, description="业务日 YYYY-MM-DD（不可晚于今天）")
+    agent_id: Optional[str] = Field(default=None, description="仅按日总结时可选，省略表示全部助手（上限 10 个）")
+    topic_ids: Optional[List[str]] = Field(default=None, description="指定会话 ID 列表（去重后最多 20 条）")
+
+    @model_validator(mode="after")
+    def _validate_selector(self) -> "DigestRunCreateRequest":
+        has_day = self.day is not None
+        has_topics = self.topic_ids is not None
+        if has_day == has_topics:
+            raise ValueError("request must provide exactly one of {day, agent_id?} or {topic_ids}")
+        if has_topics:
+            if self.agent_id is not None:
+                raise ValueError("agent_id cannot be combined with topic_ids")
+            seen: set[str] = set()
+            normalized: list[str] = []
+            for raw in self.topic_ids or []:
+                tid = str(raw or "").strip()
+                if tid and tid not in seen:
+                    seen.add(tid)
+                    normalized.append(tid)
+            if not normalized:
+                raise ValueError("topic_ids must contain at least one topic_id")
+            if len(normalized) > 20:
+                raise ValueError("topic_ids must contain at most 20 unique topic_ids")
+            self.topic_ids = normalized
+        else:
+            raw_day = str(self.day or "").strip()
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_day):
+                raise ValueError("day must be formatted as YYYY-MM-DD")
+            try:
+                parsed = date.fromisoformat(raw_day)
+            except ValueError as exc:
+                raise ValueError("invalid calendar day") from exc
+            from core.time_utils import get_business_tz
+
+            if parsed > datetime.now(get_business_tz()).date():
+                raise ValueError("day cannot be in the future")
+            self.day = raw_day
+            if self.agent_id is not None:
+                cleaned = self.agent_id.strip()
+                self.agent_id = cleaned or None
+        return self
+
+
+class DigestRunAcceptedItem(BaseModel):
+    agent_id: str
+    topic_id: str
+    task_id: str
+    source_task_count: int
+
+
+class DigestRunSkippedItem(BaseModel):
+    agent_id: Optional[str] = None
+    topic_id: Optional[str] = None
+    reason: Literal["no_eligible_tasks", "not_found", "digest_topic", "cap_exceeded", "enqueue_failed"]
+
+
+class DigestRunCreateResponse(BaseModel):
+    runs: List[DigestRunAcceptedItem] = Field(default_factory=list)
+    skipped: List[DigestRunSkippedItem] = Field(default_factory=list)
+    digest_agent_id: str = ""
 
 
 class UpdateMessageFeedbackRequest(BaseModel):

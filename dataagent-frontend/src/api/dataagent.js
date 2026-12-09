@@ -219,6 +219,14 @@ export const dataagentApi = {
     return dataagentRequest.get('/v1/nl2sql-admin/experiences/injection-preview', { params: { agent_id: agentId } })
   },
 
+  createExperienceDigestRuns(data) {
+    return dataagentRequest.post('/v1/nl2sql-admin/experiences/digest-runs', data)
+  },
+
+  exportExperienceDigestRuns(params = {}) {
+    return dataagentRequest.get('/v1/nl2sql-admin/experiences/digest-runs/export', { params })
+  },
+
   listAdminTopics(params = {}) {
     return dataagentRequest.get('/v1/nl2sql-admin/topics', { params })
   },

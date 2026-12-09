@@ -14,11 +14,12 @@ import hashlib
 import json
 import logging
 import re
+import uuid
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from core.time_utils import business_day_bounds, to_rfc3339, utc_now
+from core.time_utils import business_day_bounds, get_business_tz, to_rfc3339, utc_now
 from core.topic_task_store import _new_id, _safe_json_load, get_topic_task_store
 
 logger = logging.getLogger(__name__)
@@ -30,6 +31,8 @@ EXISTING_KNOWLEDGE_FILE = "existing_knowledge.json"
 
 MAX_TASKS_PER_DIGEST = 40
 MAX_ERROR_TASKS_PER_DIGEST = 5
+MAX_MANUAL_DIGEST_TOPICS = 20
+MAX_MANUAL_DIGEST_ASSISTANTS = 10
 MAX_CANDIDATES = 10
 MAX_CONTENT_CHARS = 20000
 MAX_DIGEST_CONTENT_CHARS = 1200
@@ -132,6 +135,23 @@ def digest_agent_payload() -> dict[str, Any]:
 def digest_title(agent_name: str, agent_id: str, day: date) -> str:
     # The agent id makes the title unique: display names may repeat.
     return f"经验总结 · {agent_name}（{agent_id}）· {day.isoformat()}"
+
+
+def manual_digest_title(
+    agent_name: str,
+    agent_id: str,
+    *,
+    day: date | None = None,
+    topic_count: int | None = None,
+    run_id: str | None = None,
+) -> str:
+    """Manual digest title — never includes source conversation titles or content."""
+    label = str(agent_name or agent_id).strip() or agent_id
+    short_id = str(run_id or uuid.uuid4().hex[:6]).strip()[:8]
+    if day is not None:
+        return f"经验总结 · {label} · 手动 {day.isoformat()} · {short_id}"
+    count = max(1, int(topic_count or 1))
+    return f"经验总结 · {label} · 手动 指定会话 {count} 段 · {short_id}"
 
 
 # ---- sanitization & publish validation -----------------------------------
@@ -1058,6 +1078,7 @@ def create_experience(
     target_version: int | None = None,
     meta: dict[str, Any] | None = None,
     strict_meta: bool = False,
+    capture_original_proposal: bool = False,
 ) -> dict[str, Any]:
     scope, agent_id = _check_scope(scope, agent_id)
     normalized_digest_topic_id = str(digest_topic_id or "").strip() or None
@@ -1105,6 +1126,30 @@ def create_experience(
     ) if status == "active" else None
 
     experience_id = _new_id("exp")
+    original_proposal_json: str | None = None
+    if capture_original_proposal:
+        original_proposal_json = json.dumps(
+            {
+                "proposal_id": experience_id,
+                "operation": operation,
+                "target_experience_id": clean_target_id,
+                "target_version": int(target_version) if target_version is not None else None,
+                "scope": scope,
+                "agent_id": agent_id,
+                "domain": clean_domain,
+                "canonical_subject": clean_subject,
+                "ontology_object_id": clean_ontology_id,
+                "claim_key": clean_claim_key,
+                "entry_type": clean_entry_type,
+                "subtype": clean_subtype,
+                "title": title,
+                "when_text": when_text,
+                "body": body,
+                "source_task_ids": list(source_task_ids or []),
+                "meta": clean_meta,
+            },
+            ensure_ascii=False,
+        )
     conn = _connect()
     try:
         with conn.cursor() as cur:
@@ -1115,11 +1160,13 @@ def create_experience(
                      domain, canonical_subject, ontology_object_id, claim_key,
                      entry_type, subtype, operation, target_experience_id, target_version,
                      dedup_key, content_fingerprint, meta_json, recheck_after,
+                     original_proposal_json,
                      source_task_ids_json, digest_topic_id, status, user_id, updated_by)
                 VALUES (%s, 1, %s, %s, %s, %s, %s,
                         %s, %s, %s, %s,
                         %s, %s, %s, %s, %s,
                         %s, %s, %s, %s,
+                        %s,
                         %s, %s, %s, %s, %s)
                 """,
                 (
@@ -1142,6 +1189,7 @@ def create_experience(
                     content_fp,
                     json.dumps(clean_meta, ensure_ascii=False) if clean_meta is not None else None,
                     recheck_after,
+                    original_proposal_json,
                     json.dumps(source_task_ids or [], ensure_ascii=False),
                     normalized_digest_topic_id,
                     status,
@@ -1790,7 +1838,7 @@ def propagate_source_deletion(
     task_ids: list[str] | None = None,
     topic_id: str | None = None,
 ) -> dict[str, int]:
-    """Scrub dangling source_task_ids / source_ref references and remove stale digest session uploads."""
+    """Scrub dangling source_task_ids / source_ref references and remove stale digest workspace copies."""
     from core.topic_workspace import resolve_topic_workspace
 
     deleted_tasks = {str(t).strip() for t in (task_ids or []) if str(t or "").strip()}
@@ -1811,9 +1859,11 @@ def propagate_source_deletion(
                     params.append(tid)
                     like_clauses.append("LOCATE(%s, COALESCE(meta_json, '')) > 0")
                     params.append(tid)
+                    like_clauses.append("LOCATE(%s, COALESCE(original_proposal_json, '')) > 0")
+                    params.append(tid)
                 cur.execute(
                     f"""
-                    SELECT experience_id, source_task_ids_json, meta_json, digest_topic_id
+                    SELECT experience_id, source_task_ids_json, meta_json, original_proposal_json, digest_topic_id
                     FROM da_agent_experience
                     WHERE {' OR '.join(like_clauses)}
                     """,
@@ -1834,16 +1884,38 @@ def propagate_source_deletion(
                             meta["source_ref"] = scrubbed
                             meta_changed = True
 
-                    if new_ids != orig_ids or meta_changed:
+                    raw_orig = _safe_json_load(row.get("original_proposal_json"))
+                    orig_prop = dict(raw_orig) if isinstance(raw_orig, dict) else None
+                    orig_changed = False
+                    if orig_prop:
+                        op_ids = orig_prop.get("source_task_ids")
+                        if isinstance(op_ids, list):
+                            new_op_ids = [str(x) for x in op_ids if str(x) not in deleted_tasks]
+                            if new_op_ids != op_ids:
+                                orig_prop["source_task_ids"] = new_op_ids
+                                orig_changed = True
+                        op_meta = orig_prop.get("meta")
+                        if isinstance(op_meta, dict) and isinstance(op_meta.get("source_ref"), str):
+                            scrubbed_op = _scrub_source_ref(op_meta["source_ref"], deleted_tasks)
+                            if scrubbed_op != op_meta["source_ref"]:
+                                orig_prop["meta"] = {**op_meta, "source_ref": scrubbed_op}
+                                orig_changed = True
+
+                    if new_ids != orig_ids or meta_changed or orig_changed:
                         cur.execute(
                             """
                             UPDATE da_agent_experience
-                            SET source_task_ids_json = %s, meta_json = %s
+                            SET source_task_ids_json = %s, meta_json = %s, original_proposal_json = %s
                             WHERE experience_id = %s
                             """,
                             (
                                 json.dumps(new_ids, ensure_ascii=False),
                                 json.dumps(meta, ensure_ascii=False) if meta is not None else row.get("meta_json"),
+                                (
+                                    json.dumps(orig_prop, ensure_ascii=False)
+                                    if orig_prop is not None
+                                    else row.get("original_proposal_json")
+                                ),
                                 row["experience_id"],
                             ),
                         )
@@ -1851,14 +1923,39 @@ def propagate_source_deletion(
                     if row.get("digest_topic_id"):
                         digest_topics_to_check.add(str(row["digest_topic_id"]))
 
-            # Also scan recent digest topics to remove any session upload containing the deleted topic/task ids.
+            # Scan digest topics: scrub deleted source_task_ids / source_topic_ids from digest_context_json
+            # and collect digest topic ids to check workspace copies.
             cur.execute(
-                "SELECT topic_id FROM da_agent_topic WHERE agent_id = %s",
+                "SELECT topic_id, digest_context_json FROM da_agent_topic WHERE agent_id = %s",
                 (DIGEST_AGENT_ID,),
             )
             for row in cur.fetchall() or []:
-                if row.get("topic_id"):
-                    digest_topics_to_check.add(str(row["topic_id"]))
+                dtid = str(row.get("topic_id") or "").strip()
+                if not dtid:
+                    continue
+                digest_topics_to_check.add(dtid)
+                raw_ctx = _safe_json_load(row.get("digest_context_json"))
+                if not isinstance(raw_ctx, dict):
+                    continue
+                ctx = dict(raw_ctx)
+                ctx_changed = False
+                if deleted_tasks and isinstance(ctx.get("source_task_ids"), list):
+                    orig_ct = [str(x) for x in ctx["source_task_ids"]]
+                    new_ct = [x for x in orig_ct if x not in deleted_tasks]
+                    if new_ct != orig_ct:
+                        ctx["source_task_ids"] = new_ct
+                        ctx_changed = True
+                if deleted_topic and isinstance(ctx.get("source_topic_ids"), list):
+                    orig_tp = [str(x) for x in ctx["source_topic_ids"]]
+                    new_tp = [x for x in orig_tp if x != deleted_topic]
+                    if new_tp != orig_tp:
+                        ctx["source_topic_ids"] = new_tp
+                        ctx_changed = True
+                if ctx_changed:
+                    cur.execute(
+                        "UPDATE da_agent_topic SET digest_context_json = %s WHERE topic_id = %s",
+                        (json.dumps(ctx, ensure_ascii=False), dtid),
+                    )
         conn.commit()
     finally:
         conn.close()
@@ -1868,20 +1965,25 @@ def propagate_source_deletion(
         tokens.add(deleted_topic)
     upload_files_removed = 0
     for dtid in digest_topics_to_check:
-        uploads = resolve_topic_workspace(dtid) / "uploads"
-        if not uploads.is_dir():
-            continue
-        for session_file in uploads.glob("sessions-*.md"):
+        workspace = resolve_topic_workspace(dtid)
+        uploads = workspace / "uploads"
+        candidates_to_check: list[Path] = []
+        if uploads.is_dir():
+            candidates_to_check.extend(uploads.glob("sessions-*.md"))
+        cand_file = workspace / CANDIDATES_FILE
+        if cand_file.is_file():
+            candidates_to_check.append(cand_file)
+        for artifact_file in candidates_to_check:
             try:
-                content = session_file.read_text(encoding="utf-8", errors="ignore")
+                content = artifact_file.read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 continue
             if any(tok in content for tok in tokens):
                 try:
-                    session_file.unlink()
+                    artifact_file.unlink()
                     upload_files_removed += 1
                 except OSError:
-                    logger.warning("experience.propagate.unlink_failed path=%s", session_file, exc_info=True)
+                    logger.warning("experience.propagate.unlink_failed path=%s", artifact_file, exc_info=True)
     return {"entries_updated": entries_updated, "upload_files_removed": upload_files_removed}
 
 
@@ -2354,52 +2456,105 @@ def _group_tasks_by_topic(tasks: list[dict[str, Any]]) -> list[tuple[str, list[d
     return grouped
 
 
-def eligible_digest_tasks(day: date, *, agent_id: str | None = None) -> list[dict[str, Any]]:
-    """Single source of truth for digest task eligibility (shared by agents_with_tasks and build_session_records).
+_ERROR_SIGNAL_SQL = """(
+    (k.error_json IS NOT NULL AND k.error_json <> '' AND k.error_json <> '{}')
+    OR EXISTS (
+        SELECT 1 FROM da_agent_sdk_record r
+        WHERE r.task_id = k.task_id
+          AND (
+              r.event_type IN ('tool.denied', 'run.failed')
+              OR (
+                  r.event_type = 'tool.completed'
+                  AND (r.data LIKE '%%"is_error": true%%' OR r.data LIKE '%%"is_error":true%%')
+              )
+          )
+    )
+)"""
 
-    Includes non-preview, non-digest-agent tasks matching any of:
-    1. ``task_status='finished'`` with ``finished_at`` in ``day``.
-    2. ``task_status='error'`` with ``finished_at`` in ``day`` AND a tool or runtime error signal.
-    3. ``task_status='finished'`` (even from an earlier day) with assistant message ``feedback_at`` in ``day``.
+
+def eligible_digest_tasks(
+    day: date | None = None,
+    *,
+    agent_id: str | None = None,
+    topic_ids: list[str] | None = None,
+    cutoff: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Single source of truth for digest task eligibility (shared by daily and manual runs).
+
+    Accepts exactly one selector:
+    - ``day``: non-preview, non-digest tasks matching any of:
+      1. ``task_status='finished'`` with ``finished_at`` in ``day`` (and ``< cutoff`` if given).
+      2. ``task_status='error'`` with ``finished_at`` in ``day`` (and ``< cutoff``) AND a tool/runtime error signal.
+      3. ``task_status='finished'`` (even earlier) with assistant message ``feedback_at`` in ``day`` (and ``< cutoff``).
+    - ``topic_ids``: non-preview, non-digest tasks belonging to ``topic_ids`` with
+      ``task_status='finished'`` or ``task_status='error'`` (with error signal), completed before ``cutoff``
+      (running/waiting/parked/suspended turns are always omitted).
     """
-    start, end = business_day_bounds(day)
+    if (day is None) == (topic_ids is None):
+        raise ValueError("provide exactly one of day or topic_ids")
+
     where = [
         "t.is_agent_preview = 0",
         "t.agent_id <> %s",
         "COALESCE(NULLIF(k.agent_id, ''), t.agent_id) <> %s",
-        """(
-            (k.task_status = 'finished' AND k.finished_at >= %s AND k.finished_at < %s)
-            OR (
-                k.task_status = 'error'
-                AND k.finished_at >= %s AND k.finished_at < %s
-                AND (
-                    (k.error_json IS NOT NULL AND k.error_json <> '' AND k.error_json <> '{}')
-                    OR EXISTS (
-                        SELECT 1 FROM da_agent_sdk_record r
-                        WHERE r.task_id = k.task_id
-                          AND (
-                              r.event_type IN ('tool.denied', 'run.failed')
-                              OR (
-                                  r.event_type = 'tool.completed'
-                                  AND (r.data LIKE '%%"is_error": true%%' OR r.data LIKE '%%"is_error":true%%')
-                              )
-                          )
+    ]
+    params: list[Any] = [DIGEST_AGENT_ID, DIGEST_AGENT_ID]
+
+    if day is not None:
+        start, end = business_day_bounds(day)
+        upper = min(end, cutoff) if cutoff is not None else end
+        if upper <= start:
+            return []
+        where.append(
+            f"""(
+                (k.task_status = 'finished' AND k.finished_at >= %s AND k.finished_at < %s)
+                OR (
+                    k.task_status = 'error'
+                    AND k.finished_at >= %s AND k.finished_at < %s
+                    AND {_ERROR_SIGNAL_SQL}
+                )
+                OR (
+                    k.task_status = 'finished'
+                    AND (k.finished_at IS NULL OR k.finished_at < %s)
+                    AND EXISTS (
+                        SELECT 1 FROM da_agent_message fm
+                        WHERE fm.task_id = k.task_id
+                          AND fm.sender_type = 'assistant'
+                          AND fm.feedback IN ('like', 'dislike')
+                          AND fm.feedback_at >= %s AND fm.feedback_at < %s
                     )
                 )
+            )"""
+        )
+        params.extend([start, upper, start, upper, upper, start, upper])
+    else:
+        clean_topics = [str(tid).strip() for tid in (topic_ids or []) if str(tid or "").strip()]
+        if not clean_topics:
+            return []
+        placeholders = ", ".join(["%s"] * len(clean_topics))
+        where.append(f"t.topic_id IN ({placeholders})")
+        params.extend(clean_topics)
+        if cutoff is not None:
+            where.append(
+                f"""(
+                    (k.task_status = 'finished' AND k.finished_at IS NOT NULL AND k.finished_at <= %s)
+                    OR (
+                        k.task_status = 'error'
+                        AND k.finished_at IS NOT NULL
+                        AND k.finished_at <= %s
+                        AND {_ERROR_SIGNAL_SQL}
+                    )
+                )"""
             )
-            OR (
-                k.task_status = 'finished'
-                AND EXISTS (
-                    SELECT 1 FROM da_agent_message fm
-                    WHERE fm.task_id = k.task_id
-                      AND fm.sender_type = 'assistant'
-                      AND fm.feedback IN ('like', 'dislike')
-                      AND fm.feedback_at >= %s AND fm.feedback_at < %s
-                )
+            params.extend([cutoff, cutoff])
+        else:
+            where.append(
+                f"""(
+                    k.task_status = 'finished'
+                    OR (k.task_status = 'error' AND {_ERROR_SIGNAL_SQL})
+                )"""
             )
-        )""",
-    ]
-    params: list[Any] = [DIGEST_AGENT_ID, DIGEST_AGENT_ID, start, end, start, end, start, end]
+
     if agent_id:
         where.append("COALESCE(NULLIF(k.agent_id, ''), t.agent_id) = %s")
         params.append(agent_id)
@@ -2491,26 +2646,51 @@ def _select_digest_tasks(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return selected
 
 
-def build_session_records(agent_id: str, day: date) -> tuple[str, int]:
-    """Sanitized markdown of one assistant's eligible tasks on `day`, grouped by conversation."""
-    store = get_topic_task_store()
-    eligible = eligible_digest_tasks(day, agent_id=agent_id)
-    tasks = _select_digest_tasks(eligible)
-    grouped = _group_tasks_by_topic(tasks)
+def _render_session_records(
+    store,
+    *,
+    agent_id: str,
+    heading_label: str,
+    tasks: list[dict[str, Any]],
+) -> tuple[str, list[str], list[str]]:
+    """Select, group, and render sanitized session records for one assistant.
+
+    Returns ``(markdown, selected_task_ids, selected_topic_ids)``.
+    """
+    selected = _select_digest_tasks(tasks)
+    grouped = _group_tasks_by_topic(selected)
     sections = [
-        f"# 会话记录 · {agent_id} · {day.isoformat()}",
-        f"共 {len(tasks)} 个入选任务（含当日完成、当日报错与当日评价变更任务），按会话分组并按对话顺序排列。",
+        f"# 会话记录 · {agent_id} · {heading_label}",
+        f"共 {len(selected)} 个入选任务（含已完成、报错与评价变更任务），按会话分组并按对话顺序排列。",
         "",
     ]
+    selected_task_ids: list[str] = []
+    selected_topic_ids: list[str] = []
     index = 0
     for topic_id, topic_tasks in grouped:
+        selected_topic_ids.append(topic_id)
         sections.append(f"## 会话 {topic_id}")
         sections.append("")
         for task in topic_tasks:
             index += 1
-            records = _fetch_all_sdk_records(store, str(task["task_id"]))
+            tid = str(task["task_id"])
+            selected_task_ids.append(tid)
+            records = _fetch_all_sdk_records(store, tid)
             sections.append(_format_task_section(index, task, records))
-    return "\n".join(sections), len(tasks)
+    return "\n".join(sections), selected_task_ids, selected_topic_ids
+
+
+def build_session_records(agent_id: str, day: date) -> tuple[str, int]:
+    """Sanitized markdown of one assistant's eligible tasks on `day`, grouped by conversation."""
+    store = get_topic_task_store()
+    eligible = eligible_digest_tasks(day, agent_id=agent_id)
+    markdown, task_ids, _ = _render_session_records(
+        store,
+        agent_id=agent_id,
+        heading_label=day.isoformat(),
+        tasks=eligible,
+    )
+    return markdown, len(task_ids)
 
 
 def build_existing_knowledge_snapshot(agent_id: str) -> list[dict[str, Any]]:
@@ -2539,7 +2719,7 @@ def build_existing_knowledge_snapshot(agent_id: str) -> list[dict[str, Any]]:
     return snapshot
 
 
-# ---- daily run -----------------------------------------------------------
+# ---- daily & manual digest runs ------------------------------------------
 
 def agents_with_tasks(day: date) -> list[str]:
     tasks = eligible_digest_tasks(day)
@@ -2562,6 +2742,109 @@ def digest_exists(title: str) -> bool:
             return cur.fetchone() is not None
     finally:
         conn.close()
+
+
+async def _launch_digest_for_tasks(
+    store,
+    *,
+    digest_agent: dict[str, Any],
+    agent_id: str,
+    tasks: list[dict[str, Any]],
+    mode: str,
+    selector: str,
+    day: date | None = None,
+    cutoff: datetime | None = None,
+    title: str | None = None,
+) -> dict[str, Any] | None:
+    """Shared digest launcher used by both daily scheduler and manual runs."""
+    from core.agent_profile_service import get_agent_profile
+    from core.task_submission_service import submit_message_task
+    from core.topic_files import save_upload
+
+    profile = get_agent_profile(agent_id) or {}
+    agent_name = str(profile.get("name") or agent_id)
+    run_id = uuid.uuid4().hex[:6]
+    heading = day.isoformat() if day is not None else f"指定会话（{run_id}）"
+    records, selected_task_ids, selected_topic_ids = _render_session_records(
+        store,
+        agent_id=agent_id,
+        heading_label=heading,
+        tasks=tasks,
+    )
+    if not selected_task_ids:
+        return None
+
+    resolved_title = title
+    if not resolved_title:
+        if mode == "daily" and day is not None:
+            resolved_title = digest_title(agent_name, agent_id, day)
+        else:
+            resolved_title = manual_digest_title(
+                agent_name,
+                agent_id,
+                day=day,
+                topic_count=len(selected_topic_ids),
+                run_id=run_id,
+            )
+
+    run_day = (
+        day.isoformat()
+        if day is not None
+        else (cutoff or utc_now()).astimezone(get_business_tz()).date().isoformat()
+    )
+    digest_context = {
+        "mode": mode,
+        "selector": selector,
+        "day": day.isoformat() if day is not None else None,
+        "run_day": run_day,
+        "source_task_ids": selected_task_ids,
+        "source_topic_ids": selected_topic_ids,
+        "source_task_count": len(selected_task_ids),
+    }
+
+    existing_snapshot = build_existing_knowledge_snapshot(agent_id)
+    topic = store.create_topic(
+        title=resolved_title,
+        agent_snapshot=digest_agent,
+        context={"source": "web", "user_id": None, "system_digest": True},
+        digest_target_agent_id=agent_id,
+        digest_context=digest_context,
+    )
+    topic_id = str(topic["topic_id"])
+    filename = f"sessions-{day.isoformat()}.md" if day is not None else f"sessions-topics-{run_id}.md"
+    save_upload(topic_id, filename, records.encode("utf-8"))
+    save_upload(
+        topic_id,
+        EXISTING_KNOWLEDGE_FILE,
+        json.dumps(existing_snapshot, ensure_ascii=False, indent=2).encode("utf-8"),
+    )
+    scope_desc = f"在 {day.isoformat()} 的会话记录" if day is not None else f"指定的 {len(selected_topic_ids)} 段会话记录"
+    submitted = await submit_message_task(
+        topic_id=topic_id,
+        message_type="text",
+        agent_id=DIGEST_AGENT_ID,
+        message_content=(
+            f"请按 {DIGEST_SKILL} 技能先阅读 uploads/{EXISTING_KNOWLEDGE_FILE} 存量知识快照，"
+            f"再分段阅读 uploads/{filename} 中助手「{agent_name}」"
+            f"（agent_id: {agent_id}）{scope_desc}，将候选写入 {CANDIDATES_FILE}。"
+        ),
+    )
+    task_id = str((submitted or {}).get("task_id") or "")
+    logger.info(
+        "experience.digest.started mode=%s agent_id=%s day=%s tasks=%s topic_id=%s task_id=%s",
+        mode,
+        agent_id,
+        day.isoformat() if day is not None else "",
+        len(selected_task_ids),
+        topic_id,
+        task_id,
+    )
+    return {
+        "agent_id": agent_id,
+        "topic_id": topic_id,
+        "task_id": task_id,
+        "source_task_count": len(selected_task_ids),
+    }
 
 
 async def run_daily_digest(day: date) -> list[str]:
@@ -2588,40 +2871,152 @@ async def run_daily_digest(day: date) -> list[str]:
 
 async def _start_digest(store, digest_agent: dict[str, Any], agent_id: str, day: date) -> str | None:
     from core.agent_profile_service import get_agent_profile
-    from core.task_submission_service import submit_message_task
-    from core.topic_files import save_upload
 
     profile = get_agent_profile(agent_id) or {}
     title = digest_title(str(profile.get("name") or agent_id), agent_id, day)
     if digest_exists(title):
         return None
-    records, count = build_session_records(agent_id, day)
-    if not count:
+    eligible = eligible_digest_tasks(day, agent_id=agent_id)
+    if not eligible:
         return None
-    existing_snapshot = build_existing_knowledge_snapshot(agent_id)
-    topic = store.create_topic(
+    launched = await _launch_digest_for_tasks(
+        store,
+        digest_agent=digest_agent,
+        agent_id=agent_id,
+        tasks=eligible,
+        mode="daily",
+        selector="day",
+        day=day,
         title=title,
-        agent_snapshot=digest_agent,
-        context={"source": "web", "user_id": None, "system_digest": True},
-        digest_target_agent_id=agent_id,
     )
-    filename = f"sessions-{day.isoformat()}.md"
-    save_upload(topic["topic_id"], filename, records.encode("utf-8"))
-    save_upload(
-        topic["topic_id"],
-        EXISTING_KNOWLEDGE_FILE,
-        json.dumps(existing_snapshot, ensure_ascii=False, indent=2).encode("utf-8"),
-    )
-    await submit_message_task(
-        topic_id=topic["topic_id"], message_type="text", agent_id=DIGEST_AGENT_ID,
-        message_content=(
-            f"请按 {DIGEST_SKILL} 技能先阅读 uploads/{EXISTING_KNOWLEDGE_FILE} 存量知识快照，"
-            f"再分段阅读 uploads/{filename} 中助手「{profile.get('name') or agent_id}」"
-            f"（agent_id: {agent_id}）在 {day.isoformat()} 的会话记录，将候选写入 {CANDIDATES_FILE}。"
-        ),
-    )
-    logger.info("experience.digest.started agent_id=%s day=%s tasks=%s topic_id=%s", agent_id, day, count, topic["topic_id"])
-    return topic["topic_id"]
+    return str(launched["topic_id"]) if launched else None
+
+
+def normalize_topic_ids(topic_ids: list[str]) -> list[str]:
+    """Strip whitespace and deduplicate topic ids while preserving order."""
+    seen: set[str] = set()
+    normalized: list[str] = []
+    for raw in topic_ids:
+        tid = str(raw or "").strip()
+        if tid and tid not in seen:
+            seen.add(tid)
+            normalized.append(tid)
+    return normalized
+
+
+async def start_manual_digest_runs(
+    *,
+    day: date | None = None,
+    agent_id: str | None = None,
+    topic_ids: list[str] | None = None,
+    cutoff: datetime | None = None,
+) -> dict[str, Any]:
+    """Admin manual digest launcher supporting either `{day, agent_id?}` or `{topic_ids}`.
+
+    Works even when `dataagent_experience_digest_enabled` (the daily scheduler) is off.
+    Always creates a new digest topic per accepted assistant run (no title dedup).
+    """
+    from core.agent_profile_service import get_agent_profile
+
+    if (day is None) == (topic_ids is None):
+        raise ValueError("provide exactly one of day or topic_ids")
+    if topic_ids is not None and agent_id is not None:
+        raise ValueError("agent_id cannot be combined with topic_ids")
+
+    snapshot_cutoff = cutoff or utc_now()
+    today_biz = snapshot_cutoff.astimezone(get_business_tz()).date()
+    if day is not None and day > today_biz:
+        raise ValueError("day cannot be in the future")
+
+    store = get_topic_task_store()
+    digest_agent = get_agent_profile(DIGEST_AGENT_ID)
+    runs: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    grouped_tasks: dict[str, list[dict[str, Any]]] = {}
+
+    if day is not None:
+        clean_agent_id = str(agent_id or "").strip() or None
+        tasks = eligible_digest_tasks(day=day, agent_id=clean_agent_id, cutoff=snapshot_cutoff)
+        for task in tasks:
+            eff_agent = str(task.get("agent_id") or "").strip()
+            if eff_agent and eff_agent != DIGEST_AGENT_ID:
+                grouped_tasks.setdefault(eff_agent, []).append(task)
+
+        if clean_agent_id is not None:
+            if clean_agent_id not in grouped_tasks:
+                skipped.append({"agent_id": clean_agent_id, "reason": "no_eligible_tasks"})
+                return {"runs": runs, "skipped": skipped, "digest_agent_id": DIGEST_AGENT_ID}
+            candidate_agents = [clean_agent_id]
+        else:
+            all_agents = sorted(grouped_tasks.keys())
+            candidate_agents = all_agents[:MAX_MANUAL_DIGEST_ASSISTANTS]
+            for overflow_aid in all_agents[MAX_MANUAL_DIGEST_ASSISTANTS:]:
+                skipped.append({"agent_id": overflow_aid, "reason": "cap_exceeded"})
+        selector = "day"
+    else:
+        normalized_topics = normalize_topic_ids(topic_ids or [])
+        if not normalized_topics:
+            raise ValueError("topic_ids must contain at least one topic_id")
+        if len(normalized_topics) > MAX_MANUAL_DIGEST_TOPICS:
+            raise ValueError(f"topic_ids cannot exceed {MAX_MANUAL_DIGEST_TOPICS}")
+
+        valid_topic_ids: list[str] = []
+        for tid in normalized_topics:
+            topic = store.get_topic(tid, context=None)
+            if not topic or topic.get("is_agent_preview"):
+                skipped.append({"topic_id": tid, "reason": "not_found"})
+                continue
+            if str(topic.get("agent_id") or "") == DIGEST_AGENT_ID:
+                skipped.append({"topic_id": tid, "reason": "digest_topic"})
+                continue
+            valid_topic_ids.append(tid)
+
+        if not valid_topic_ids:
+            return {"runs": runs, "skipped": skipped, "digest_agent_id": DIGEST_AGENT_ID}
+
+        tasks = eligible_digest_tasks(topic_ids=valid_topic_ids, cutoff=snapshot_cutoff)
+        topics_with_eligible = {str(task.get("topic_id") or "") for task in tasks}
+        for tid in valid_topic_ids:
+            if tid not in topics_with_eligible:
+                skipped.append({"topic_id": tid, "reason": "no_eligible_tasks"})
+
+        for task in tasks:
+            eff_agent = str(task.get("agent_id") or "").strip()
+            if eff_agent and eff_agent != DIGEST_AGENT_ID:
+                grouped_tasks.setdefault(eff_agent, []).append(task)
+
+        all_agents = sorted(grouped_tasks.keys())
+        candidate_agents = all_agents[:MAX_MANUAL_DIGEST_ASSISTANTS]
+        for overflow_aid in all_agents[MAX_MANUAL_DIGEST_ASSISTANTS:]:
+            skipped.append({"agent_id": overflow_aid, "reason": "cap_exceeded"})
+        selector = "topic_ids"
+
+    for aid in candidate_agents:
+        if not digest_agent:
+            logger.warning("experience.digest.manual.no_agent agent_id=%s", DIGEST_AGENT_ID)
+            skipped.append({"agent_id": aid, "reason": "enqueue_failed"})
+            continue
+        try:
+            launched = await _launch_digest_for_tasks(
+                store,
+                digest_agent=digest_agent,
+                agent_id=aid,
+                tasks=grouped_tasks[aid],
+                mode="manual",
+                selector=selector,
+                day=day,
+                cutoff=snapshot_cutoff,
+            )
+        except Exception:
+            logger.exception("experience.digest.manual.enqueue_failed agent_id=%s", aid)
+            skipped.append({"agent_id": aid, "reason": "enqueue_failed"})
+            continue
+        if launched:
+            runs.append(launched)
+        else:
+            skipped.append({"agent_id": aid, "reason": "no_eligible_tasks"})
+
+    return {"runs": runs, "skipped": skipped, "digest_agent_id": DIGEST_AGENT_ID}
 
 
 def candidates_changed(topic_id: str, before: dict[str, Any]) -> bool:
@@ -2661,10 +3056,50 @@ def _contents_from_digest(topic_id: str) -> set[str]:
         conn.close()
 
 
+def _record_digest_collection_counts(
+    topic_id: str,
+    *,
+    generated: int,
+    stored: int,
+    validation_dropped: int,
+    deduplicated: int,
+) -> None:
+    """Persist per-run candidate collection stats onto the digest topic's digest_context_json."""
+    conn = _connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT digest_context_json FROM da_agent_topic WHERE topic_id = %s",
+                (topic_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return
+            raw_ctx = _safe_json_load(row.get("digest_context_json"))
+            ctx = dict(raw_ctx) if isinstance(raw_ctx, dict) else {}
+            prev = ctx.get("counts") if isinstance(ctx.get("counts"), dict) else {}
+            ctx["counts"] = {
+                "generated": int(prev.get("generated") or 0) + int(generated),
+                "stored": int(prev.get("stored") or 0) + int(stored),
+                "validation_dropped": int(prev.get("validation_dropped") or 0) + int(validation_dropped),
+                "deduplicated": int(prev.get("deduplicated") or 0) + int(deduplicated),
+            }
+            cur.execute(
+                "UPDATE da_agent_topic SET digest_context_json = %s WHERE topic_id = %s",
+                (json.dumps(ctx, ensure_ascii=False), topic_id),
+            )
+        conn.commit()
+    except Exception:
+        logger.warning("experience.digest.record_counts_failed topic_id=%s", topic_id, exc_info=True)
+    finally:
+        conn.close()
+
+
 def collect_candidates(topic_id: str, task_id: str) -> int:
     """Store validated digest proposals as `pending` (never auto-promoted/auto-applied).
 
-    Returns how many new pending proposals were stored.
+    Captures a sanitized original proposal snapshot per stored entry and records
+    per-run generated / validation-dropped / deduplicated counts on the digest topic.
     """
     from core.topic_files import safe_workspace_file
 
@@ -2684,35 +3119,49 @@ def collect_candidates(topic_id: str, task_id: str) -> int:
         logger.warning("experience.digest.missing_target_agent topic_id=%s task_id=%s", topic_id, task_id)
         return 0
 
+    raw_items = items if isinstance(items, list) else []
+    generated = len(raw_items)
+    validation_dropped = max(0, generated - MAX_CANDIDATES)
+    deduplicated = 0
     seen_contents = _contents_from_digest(topic_id)
     seen_fps = _existing_fingerprints_for_agent(target_agent)
     stored = 0
-    for item in (items if isinstance(items, list) else [])[:MAX_CANDIDATES]:
+    for item in raw_items[:MAX_CANDIDATES]:
         if not isinstance(item, dict):
+            validation_dropped += 1
             continue
         content = str(item.get("body") or "").strip()
-        if not content or len(content) > MAX_DIGEST_CONTENT_CHARS or content in seen_contents:
+        if not content or len(content) > MAX_DIGEST_CONTENT_CHARS:
+            validation_dropped += 1
+            continue
+        if content in seen_contents:
+            deduplicated += 1
             continue
 
         operation = str(item.get("operation") or "").strip()
         if operation not in OPERATIONS:
+            validation_dropped += 1
             continue
 
         domain = str(item.get("domain") or "").strip()
         canonical_subject = str(item.get("canonical_subject") or "").strip()
         claim_key = str(item.get("claim_key") or "").strip()
         if not domain or not canonical_subject or not claim_key:
+            validation_dropped += 1
             continue
 
         sources = item.get("source_task_ids")
         if not isinstance(sources, list):
+            validation_dropped += 1
             continue
         source_ids = [str(s).strip() for s in sources if str(s or "").strip()][:20]
         if not source_ids:
+            validation_dropped += 1
             continue
 
         meta = item.get("meta")
         if not isinstance(meta, dict):
+            validation_dropped += 1
             continue
 
         proposal_scope = "agent"
@@ -2722,11 +3171,14 @@ def collect_candidates(topic_id: str, task_id: str) -> int:
         if operation in ("update", "deprecate"):
             target_exp_id = str(item.get("target_experience_id") or "").strip() or None
             if not target_exp_id:
+                validation_dropped += 1
                 continue
             target_row = get_experience(target_exp_id)
             if not target_row or target_row.get("status") != "active":
+                validation_dropped += 1
                 continue
             if target_row["scope"] == "agent" and target_row.get("agent_id") != target_agent:
+                validation_dropped += 1
                 continue
             proposal_scope = target_row["scope"]
             proposal_agent_id = target_row["agent_id"]
@@ -2736,6 +3188,7 @@ def collect_candidates(topic_id: str, task_id: str) -> int:
         dedup_key = compute_dedup_key(proposal_scope, proposal_agent_id, canonical_subject, claim_key)
         fp = compute_content_fingerprint(dedup_key, content, str(meta.get("evidence") or ""))
         if fp in seen_fps:
+            deduplicated += 1
             continue
 
         try:
@@ -2762,16 +3215,339 @@ def collect_candidates(topic_id: str, task_id: str) -> int:
                 target_version=target_ver,
                 meta=meta,
                 strict_meta=True,
+                capture_original_proposal=True,
             )
             stored += 1
             seen_contents.add(content)
             seen_fps.add(fp)
         except ValueError:
+            validation_dropped += 1
             continue
-    logger.info("experience.digest.collected topic_id=%s task_id=%s candidates=%s", topic_id, task_id, stored)
+
+    _record_digest_collection_counts(
+        topic_id,
+        generated=generated,
+        stored=stored,
+        validation_dropped=validation_dropped,
+        deduplicated=deduplicated,
+    )
+    logger.info(
+        "experience.digest.collected topic_id=%s task_id=%s generated=%s stored=%s validation_dropped=%s deduplicated=%s",
+        topic_id,
+        task_id,
+        generated,
+        stored,
+        validation_dropped,
+        deduplicated,
+    )
     return stored
 
 
 def _digest_target_agent(topic: dict[str, Any]) -> str | None:
     """The assistant a digest conversation summarizes, from structured topic metadata."""
     return str(topic.get("digest_target_agent_id") or "").strip() or None
+
+
+# ---- post-launch evaluation export ---------------------------------------
+
+_TITLE_DAY_RE = re.compile(r"·\s*(?:手动\s+)?(\d{4}-\d{2}-\d{2})\b")
+_ALLOWED_EXPORT_META_KEYS = frozenset({
+    "verified_by",
+    "source_ref",
+    "checked_scope",
+    "applicability",
+    "targets",
+    "evidence",
+    "feedback_signal",
+    "recheck_days",
+    "fields",
+})
+_ALLOWED_EXPORT_SNAPSHOT_KEYS = (
+    "experience_id",
+    "proposal_id",
+    "version",
+    "operation",
+    "target_experience_id",
+    "target_version",
+    "scope",
+    "agent_id",
+    "status",
+    "domain",
+    "canonical_subject",
+    "ontology_object_id",
+    "claim_key",
+    "entry_type",
+    "subtype",
+    "title",
+    "when_text",
+    "body",
+    "source_task_ids",
+    "meta",
+    "recheck_after",
+    "review_decision",
+)
+
+
+def _allowlist_export_meta(meta: Any) -> dict[str, Any] | None:
+    if not isinstance(meta, dict):
+        return None
+    cleaned = {k: meta[k] for k in _ALLOWED_EXPORT_META_KEYS if k in meta}
+    return cleaned or None
+
+
+def _allowlist_export_snapshot(snapshot: Any) -> dict[str, Any] | None:
+    if not isinstance(snapshot, dict):
+        return None
+    out: dict[str, Any] = {}
+    for key in _ALLOWED_EXPORT_SNAPSHOT_KEYS:
+        if key not in snapshot:
+            continue
+        if key == "meta":
+            out["meta"] = _allowlist_export_meta(snapshot.get("meta"))
+        elif key == "source_task_ids":
+            raw_ids = snapshot.get("source_task_ids")
+            out["source_task_ids"] = [str(x) for x in raw_ids] if isinstance(raw_ids, list) else []
+        else:
+            out[key] = snapshot[key]
+    return out
+
+
+def _resolve_digest_topic_day(
+    row: dict[str, Any],
+    ctx: dict[str, Any] | None,
+) -> tuple[date | None, str | None, str]:
+    """Resolve ``(effective_run_date, digest_day_str, mode)`` without relying on topic creation time."""
+    mode = str((ctx or {}).get("mode") or "").strip()
+    raw_day = str((ctx or {}).get("day") or "").strip() or None
+    raw_run_day = str((ctx or {}).get("run_day") or "").strip() or None
+
+    if not mode:
+        title = str(row.get("title") or "")
+        mode = "manual" if "· 手动 " in title else "daily"
+
+    if raw_day:
+        try:
+            return date.fromisoformat(raw_day), raw_day, mode
+        except ValueError:
+            pass
+    if raw_run_day:
+        try:
+            return date.fromisoformat(raw_run_day), None, mode
+        except ValueError:
+            pass
+
+    title = str(row.get("title") or "")
+    match = _TITLE_DAY_RE.search(title)
+    if match:
+        parsed_str = match.group(1)
+        try:
+            return date.fromisoformat(parsed_str), parsed_str, mode
+        except ValueError:
+            pass
+
+    created = row.get("created_at")
+    if isinstance(created, datetime):
+        aware = created if created.tzinfo else created.replace(tzinfo=UTC)
+        fallback = aware.astimezone(get_business_tz()).date()
+        return fallback, None, mode
+    if isinstance(created, str) and created.strip():
+        try:
+            dt = datetime.fromisoformat(created.replace("Z", "+00:00"))
+            aware = dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+            fallback = aware.astimezone(get_business_tz()).date()
+            return fallback, None, mode
+        except ValueError:
+            pass
+    return None, None, mode
+
+
+def export_digest_runs(
+    *,
+    from_day: date | None = None,
+    to_day: date | None = None,
+    agent_id: str | None = None,
+) -> dict[str, Any]:
+    """Export digest runs, original proposals, review edits, and collection counts for post-launch evaluation.
+
+    Selects digest topics by their digest day / run day (not topic creation time),
+    applies a strict field allowlist, and omits raw session records and reviewer identities.
+    """
+    if from_day is not None and to_day is not None and from_day > to_day:
+        raise ValueError("from date must be <= to date")
+
+    clean_agent = str(agent_id or "").strip() or None
+    where = ["t.agent_id = %s"]
+    params: list[Any] = [DIGEST_AGENT_ID]
+    if clean_agent:
+        where.append("t.digest_target_agent_id = %s")
+        params.append(clean_agent)
+
+    conn = _connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT t.topic_id, t.title, t.digest_target_agent_id,
+                       t.current_task_status, t.digest_context_json, t.created_at
+                FROM da_agent_topic t
+                WHERE {' AND '.join(where)}
+                ORDER BY t.created_at DESC, t.topic_id DESC
+                """,
+                params,
+            )
+            topic_rows = list(cur.fetchall() or [])
+
+            selected_topics: list[tuple[date, dict[str, Any], dict[str, Any] | None, str | None, str]] = []
+            for row in topic_rows:
+                raw_ctx = _safe_json_load(row.get("digest_context_json"))
+                ctx = raw_ctx if isinstance(raw_ctx, dict) else None
+                eff_date, day_str, mode = _resolve_digest_topic_day(row, ctx)
+                if eff_date is None:
+                    if from_day is not None or to_day is not None:
+                        continue
+                    eff_date = date.min
+                if from_day is not None and eff_date < from_day:
+                    continue
+                if to_day is not None and eff_date > to_day:
+                    continue
+                selected_topics.append((eff_date, row, ctx, day_str, mode))
+
+            selected_topics.sort(key=lambda item: (item[0], str(item[1].get("topic_id") or "")), reverse=True)
+            topic_ids = [str(item[1]["topic_id"]) for item in selected_topics]
+
+            proposals_by_topic: dict[str, list[dict[str, Any]]] = {}
+            proposal_ids: list[str] = []
+            if topic_ids:
+                placeholders = ", ".join(["%s"] * len(topic_ids))
+                cur.execute(
+                    f"""
+                    SELECT *
+                    FROM da_agent_experience
+                    WHERE digest_topic_id IN ({placeholders})
+                    ORDER BY created_at ASC, experience_id ASC
+                    """,
+                    topic_ids,
+                )
+                for row in cur.fetchall() or []:
+                    dtid = str(row.get("digest_topic_id") or "")
+                    proposals_by_topic.setdefault(dtid, []).append(row)
+                    proposal_ids.append(str(row["experience_id"]))
+
+            reviews_by_proposal: dict[str, list[dict[str, Any]]] = {}
+            if proposal_ids:
+                placeholders = ", ".join(["%s"] * len(proposal_ids))
+                cur.execute(
+                    f"""
+                    SELECT review_id, proposal_id, target_experience_id, operation, decision,
+                           target_version_before, target_version_after, before_json, after_json, reviewed_at
+                    FROM da_agent_experience_review
+                    WHERE proposal_id IN ({placeholders})
+                    ORDER BY reviewed_at ASC, review_id ASC
+                    """,
+                    proposal_ids,
+                )
+                for rrow in cur.fetchall() or []:
+                    pid = str(rrow.get("proposal_id") or "")
+                    reviews_by_proposal.setdefault(pid, []).append({
+                        "review_id": str(rrow["review_id"]),
+                        "operation": str(rrow["operation"]),
+                        "decision": str(rrow["decision"]),
+                        "target_experience_id": str(rrow.get("target_experience_id") or "") or None,
+                        "target_version_before": rrow.get("target_version_before"),
+                        "target_version_after": rrow.get("target_version_after"),
+                        "before": _allowlist_export_snapshot(_safe_json_load(rrow.get("before_json"))),
+                        "after": _allowlist_export_snapshot(_safe_json_load(rrow.get("after_json"))),
+                        "reviewed_at": _safe_rfc3339(rrow.get("reviewed_at")) or None,
+                    })
+    finally:
+        conn.close()
+
+    exported_runs: list[dict[str, Any]] = []
+    for eff_date, row, ctx, day_str, mode in selected_topics:
+        topic_id = str(row["topic_id"])
+        ctx_dict = ctx or {}
+        raw_counts = ctx_dict.get("counts") if isinstance(ctx_dict.get("counts"), dict) else {}
+        topic_prop_rows = proposals_by_topic.get(topic_id, [])
+
+        exported_proposals: list[dict[str, Any]] = []
+        for prow in topic_prop_rows:
+            item = _row_to_item(prow)
+            pid = item["experience_id"]
+            reviews = reviews_by_proposal.get(pid, [])
+            raw_original = _safe_json_load(prow.get("original_proposal_json"))
+            if isinstance(raw_original, dict):
+                original_proposal = _allowlist_export_snapshot(raw_original)
+            elif reviews and item.get("operation") == "add" and reviews[0].get("before"):
+                original_proposal = reviews[0]["before"]
+            else:
+                original_proposal = _allowlist_export_snapshot({**item, "proposal_id": pid})
+
+            final_state = _allowlist_export_snapshot({
+                "status": item["status"],
+                "version": item["version"],
+                "scope": item["scope"],
+                "agent_id": item["agent_id"],
+                "domain": item["domain"],
+                "canonical_subject": item["canonical_subject"],
+                "ontology_object_id": item["ontology_object_id"],
+                "claim_key": item["claim_key"],
+                "entry_type": item["entry_type"],
+                "subtype": item["subtype"],
+                "title": item["title"],
+                "when_text": item["when_text"],
+                "body": item["body"],
+                "source_task_ids": item["source_task_ids"],
+                "meta": item["meta"],
+                "recheck_after": item["recheck_after"],
+            })
+            exported_proposals.append({
+                "proposal_id": pid,
+                "operation": item["operation"],
+                "target_experience_id": item["target_experience_id"],
+                "original_proposal": original_proposal,
+                "final_state": final_state,
+                "review_decision": item["review_decision"],
+                "reviewed_at": item["reviewed_at"],
+                "reviews": reviews,
+            })
+
+        stored_count = int(raw_counts.get("stored")) if "stored" in raw_counts else len(exported_proposals)
+        validation_dropped = int(raw_counts.get("validation_dropped") or 0)
+        deduplicated = int(raw_counts.get("deduplicated") or 0)
+        generated = (
+            int(raw_counts.get("generated"))
+            if "generated" in raw_counts
+            else (stored_count + validation_dropped + deduplicated)
+        )
+        source_task_count = ctx_dict.get("source_task_count")
+        if source_task_count is None and isinstance(ctx_dict.get("source_task_ids"), list):
+            source_task_count = len(ctx_dict["source_task_ids"])
+
+        exported_runs.append({
+            "topic_id": topic_id,
+            "target_agent_id": str(row.get("digest_target_agent_id") or "") or None,
+            "mode": mode,
+            "selector": str(ctx_dict.get("selector") or ("day" if day_str else "topic_ids")),
+            "day": day_str,
+            "run_day": eff_date.isoformat() if eff_date != date.min else None,
+            "source_task_count": int(source_task_count) if source_task_count is not None else None,
+            "status": str(row.get("current_task_status") or "unknown"),
+            "counts": {
+                "generated": generated,
+                "stored": stored_count,
+                "validation_dropped": validation_dropped,
+                "deduplicated": deduplicated,
+            },
+            "proposals": exported_proposals,
+        })
+
+    return {
+        "exported_at": to_rfc3339(utc_now()),
+        "filters": {
+            "from": from_day.isoformat() if from_day is not None else None,
+            "to": to_day.isoformat() if to_day is not None else None,
+            "agent_id": clean_agent,
+        },
+        "run_count": len(exported_runs),
+        "runs": exported_runs,
+    }

@@ -5,7 +5,11 @@
         <h1>知识</h1>
         <p class="muted">管理员添加的知识立即生效；每日总结提炼的候选需审核后生效。</p>
       </div>
-      <el-button type="primary" @click="openDrawer(null, true)">新增知识</el-button>
+      <div class="head-actions">
+        <el-button :loading="exporting" :disabled="exporting" @click="exportDigestRuns">导出评估</el-button>
+        <el-button @click="openManualDigestDialog">手动总结</el-button>
+        <el-button type="primary" @click="openDrawer(null, true)">新增知识</el-button>
+      </div>
     </header>
     <p v-if="flagsLoaded" class="deployment-note">
       注入{{ injectionEnabled ? '已开启' : '未开启' }} · 每日总结{{ digestEnabled ? '已开启' : '未开启' }}
@@ -129,11 +133,96 @@
       @delete="remove"
       @change="({ item, changes }) => changeStatus(item, changes.status, changes)"
     />
+    <el-dialog
+      v-model="digestDialogOpen"
+      title="手动总结"
+      width="540px"
+      destroy-on-close
+    >
+      <el-form label-position="top" @submit.prevent>
+        <el-form-item label="总结方式">
+          <el-radio-group v-model="digestMode">
+            <el-radio-button label="day">按日期</el-radio-button>
+            <el-radio-button label="topics">按会话 ID</el-radio-button>
+          </el-radio-group>
+        </el-form-item>
+        <template v-if="digestMode === 'day'">
+          <el-form-item label="业务日期">
+            <el-date-picker
+              v-model="digestDay"
+              type="date"
+              value-format="YYYY-MM-DD"
+              :clearable="false"
+              :disabled-date="isFutureCalendarDate"
+              placeholder="选择日期"
+            />
+          </el-form-item>
+          <el-form-item label="目标助手">
+            <el-select v-model="digestAgentTarget" filterable placeholder="选择助手" style="width: 100%">
+              <el-option
+                v-for="agent in digestSelectableAgents"
+                :key="agent.agent_id"
+                :label="agent.name"
+                :value="agent.agent_id"
+              />
+              <el-option label="全部助手（单次最多 10 个助手）" :value="ALL_ASSISTANTS_VALUE" />
+            </el-select>
+          </el-form-item>
+        </template>
+        <template v-else>
+          <el-form-item label="会话 ID 列表">
+            <el-input
+              v-model="digestTopicsInput"
+              type="textarea"
+              :rows="4"
+              placeholder="粘贴会话 ID，支持换行、空格或逗号分隔（最多 20 条）"
+            />
+            <div class="digest-hint" :class="{ 'is-error': parsedDigestTopicIds.length > MAX_MANUAL_DIGEST_TOPICS }">
+              已识别 {{ parsedDigestTopicIds.length }} / {{ MAX_MANUAL_DIGEST_TOPICS }} 条（自动去重）
+            </div>
+          </el-form-item>
+        </template>
+      </el-form>
+      <div v-if="digestResult" class="digest-result">
+        <div v-if="digestResult.runs.length" class="digest-result-group">
+          <h4>已发起总结（{{ digestResult.runs.length }}）</h4>
+          <ul>
+            <li v-for="run in digestResult.runs" :key="run.topic_id">
+              <span>{{ agentName(run.agent_id) }} · 共 {{ run.source_task_count }} 个任务</span>
+              <el-link type="primary" @click="openDigestRun(run)">查看总结会话</el-link>
+            </li>
+          </ul>
+        </div>
+        <div v-if="digestResult.skipped.length" class="digest-result-group">
+          <h4>已跳过（{{ digestResult.skipped.length }}）</h4>
+          <ul>
+            <li v-for="(skip, idx) in digestResult.skipped" :key="`${skip.topic_id || skip.agent_id || idx}-${skip.reason}`">
+              <span>{{ skip.topic_id || agentName(skip.agent_id) }}</span>
+              <span class="muted">{{ formatSkipReason(skip.reason) }}</span>
+            </li>
+          </ul>
+        </div>
+        <p v-if="!digestResult.runs.length && !digestResult.skipped.length" class="muted">
+          没有符合条件的已完成任务。
+        </p>
+      </div>
+      <template #footer>
+        <el-button @click="digestDialogOpen = false">关闭</el-button>
+        <el-button
+          type="primary"
+          :loading="digestSubmitting"
+          :disabled="digestSubmitting || !canSubmitManualDigest"
+          @click="submitManualDigest"
+        >
+          开始总结
+        </el-button>
+      </template>
+    </el-dialog>
   </section>
 </template>
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { MoreFilled } from '@element-plus/icons-vue'
 import { dataagentApi } from '@/api/dataagent'
@@ -142,9 +231,21 @@ import ExperienceSources from '@/components/experience/ExperienceSources.vue'
 import { formatDate as formatCalendarDate } from '@/utils/time'
 import ExperienceDrawer from '@/components/experience/ExperienceDrawer.vue'
 import { entryForm, entryPayload } from '@/components/experience/entryForm'
+import {
+  DIGEST_AGENT_ID,
+  MAX_MANUAL_DIGEST_TOPICS,
+  defaultExportDateRange,
+  defaultYesterdayDate,
+  digestConversationLocation,
+  formatSkipReason,
+  parseTopicIdsInput
+} from '@/components/experience/digestRuns'
 import { pendingKnowledgeCount, refreshPendingKnowledgeCount } from '@/composables/experienceCounts'
 
+const ALL_ASSISTANTS_VALUE = '__all__'
+
 const route = useRoute()
+const router = useRouter()
 const initialStatus = ['active', 'pending', 'disabled'].includes(String(route.query.status || ''))
   ? String(route.query.status)
   : 'active'
@@ -172,14 +273,120 @@ const drawerOpen = ref(false)
 const drawerItem = ref(null)
 const drawerEditing = ref(false)
 
+const digestDialogOpen = ref(false)
+const digestMode = ref('day')
+const digestDay = ref(defaultYesterdayDate())
+const digestAgentTarget = ref('')
+const digestTopicsInput = ref('')
+const digestSubmitting = ref(false)
+const digestResult = ref(null)
+const exporting = ref(false)
+
 const selected = computed(() => items.value.find(item => item.experience_id === selectedId.value))
+const digestSelectableAgents = computed(() => {
+  const excluded = digestAgentId.value || DIGEST_AGENT_ID
+  return agents.value.filter(a => a.agent_id && a.agent_id !== excluded)
+})
+const parsedDigestTopicIds = computed(() => parseTopicIdsInput(digestTopicsInput.value))
+const canSubmitManualDigest = computed(() => {
+  if (digestMode.value === 'day') {
+    return Boolean(digestDay.value && digestAgentTarget.value)
+  }
+  return parsedDigestTopicIds.value.length > 0 && parsedDigestTopicIds.value.length <= MAX_MANUAL_DIGEST_TOPICS
+})
 let sequence = 0
 let timer
 
+const agentName = id => agents.value.find(a => a.agent_id === id)?.name || id || '未知助手'
 const scopeName = item => item.scope === 'global'
   ? '全局'
-  : agents.value.find(a => a.agent_id === item.agent_id)?.name || item.agent_id
+  : agentName(item.agent_id)
 const formatDate = value => formatCalendarDate(value, { format: 'MM-DD', fallback: '' })
+
+function isFutureCalendarDate(dateObj) {
+  const today = new Date()
+  const endOfToday = new Date(today.getFullYear(), today.getMonth(), today.getDate(), 23, 59, 59, 999)
+  return dateObj.getTime() > endOfToday.getTime()
+}
+
+function defaultDigestAgentSelection() {
+  const list = digestSelectableAgents.value
+  if (target.value && target.value !== 'global' && list.some(a => a.agent_id === target.value)) {
+    return target.value
+  }
+  return list[0]?.agent_id || ALL_ASSISTANTS_VALUE
+}
+
+function openManualDigestDialog() {
+  digestMode.value = 'day'
+  digestDay.value = defaultYesterdayDate()
+  digestAgentTarget.value = defaultDigestAgentSelection()
+  digestTopicsInput.value = ''
+  digestResult.value = null
+  digestDialogOpen.value = true
+}
+
+function openDigestRun(run) {
+  const targetAgent = digestResult.value?.digest_agent_id || digestAgentId.value || DIGEST_AGENT_ID
+  digestDialogOpen.value = false
+  router.push(digestConversationLocation(run.topic_id, targetAgent))
+}
+
+async function submitManualDigest() {
+  if (digestSubmitting.value || !canSubmitManualDigest.value) return
+  digestSubmitting.value = true
+  try {
+    const payload = digestMode.value === 'day'
+      ? (digestAgentTarget.value === ALL_ASSISTANTS_VALUE
+        ? { day: digestDay.value }
+        : { day: digestDay.value, agent_id: digestAgentTarget.value })
+      : { topic_ids: parsedDigestTopicIds.value }
+    const res = await dataagentApi.createExperienceDigestRuns(payload)
+    digestResult.value = {
+      runs: Array.isArray(res?.runs) ? res.runs : [],
+      skipped: Array.isArray(res?.skipped) ? res.skipped : [],
+      digest_agent_id: res?.digest_agent_id || digestAgentId.value || DIGEST_AGENT_ID
+    }
+    if (digestResult.value.runs.length) {
+      ElMessage.success(`已发起 ${digestResult.value.runs.length} 个总结任务`)
+    } else if (digestResult.value.skipped.length) {
+      ElMessage.warning(formatSkipReason(digestResult.value.skipped[0].reason))
+    } else {
+      ElMessage.warning('没有符合条件的已完成任务')
+    }
+  } catch (error) {
+    if (!error?.__odwNotified) ElMessage.error(error?.message || '发起总结失败，请重试')
+  } finally {
+    digestSubmitting.value = false
+  }
+}
+
+async function exportDigestRuns() {
+  if (exporting.value) return
+  exporting.value = true
+  try {
+    const { from, to } = defaultExportDateRange()
+    const params = { from, to }
+    if (target.value && target.value !== 'global') {
+      params.agent_id = target.value
+    }
+    const payload = await dataagentApi.exportExperienceDigestRuns(params)
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `digest-runs-eval-${from}_${to}.json`
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    URL.revokeObjectURL(url)
+    ElMessage.success('已导出评估数据')
+  } catch (error) {
+    if (!error?.__odwNotified) ElMessage.error(error?.message || '导出失败，请重试')
+  } finally {
+    exporting.value = false
+  }
+}
 
 function selectCandidate(item) {
   selectedId.value = item.experience_id
@@ -331,6 +538,14 @@ onBeforeUnmount(() => {
 <style scoped>
 .library-view { color: #1f2d3d; }
 .library-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; padding: 0 0 12px; }
+.head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.digest-hint { margin-top: 6px; font-size: 12px; color: #64748b; }
+.digest-hint.is-error { color: #dc2626; }
+.digest-result { margin-top: 16px; padding-top: 12px; border-top: 1px solid #eef2f8; }
+.digest-result-group + .digest-result-group { margin-top: 12px; }
+.digest-result h4 { margin: 0 0 8px; font-size: 13px; font-weight: 600; color: #1f2d3d; }
+.digest-result ul { list-style: none; padding: 0; margin: 0; }
+.digest-result li { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 6px 0; border-bottom: 1px solid #f1f5f9; font-size: 13px; }
 h1 { font-size: 18px; line-height: 1.4; margin: 0 0 4px; font-weight: 600; }
 .library-head p { margin: 0; font-size: 13px; color: #6b7280; }
 .muted, .deployment-note { color: #64748b; }

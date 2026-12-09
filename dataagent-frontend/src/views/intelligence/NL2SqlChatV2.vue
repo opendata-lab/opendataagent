@@ -194,6 +194,13 @@
             <template #dropdown>
               <el-dropdown-menu>
                 <el-dropdown-item command="copy-link">复制链接</el-dropdown-item>
+                <el-dropdown-item
+                  v-if="canDigestCurrentTopic"
+                  command="digest-topic"
+                  :disabled="digestingTopic"
+                >
+                  {{ digestingTopic ? '正在发起总结…' : '总结这段会话' }}
+                </el-dropdown-item>
                 <el-dropdown-item command="mcp-config">MCP 配置</el-dropdown-item>
               </el-dropdown-menu>
             </template>
@@ -366,7 +373,7 @@
 </template>
 
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, h, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { MoreFilled } from '@element-plus/icons-vue'
@@ -374,6 +381,7 @@ import { createNl2SqlApiClient, DATAAGENT_CLIENT_HEADERS } from '@/api/nl2sql'
 import { dataagentApi } from '@/api/dataagent'
 import { useAuthStore } from '@/stores/auth'
 import { conversationLocation } from '@/router/agentContext'
+import { DIGEST_AGENT_ID, digestConversationLocation, formatSkipReason } from '@/components/experience/digestRuns'
 import { copyText } from '@/utils/clipboard'
 import { formatRelativeTime } from '@/utils/time'
 import { topicStatusKind } from './topicStatus'
@@ -425,12 +433,16 @@ const searchKeyword = ref('')
 const topics = ref([])
 const activeTopicId = ref('')
 const mcpConfigOpen = ref(false)
+const digestingTopic = ref(false)
 const activeTaskId = ref('')
 const isStreaming = computed(() => Boolean(activeTaskId.value))
 const conversationRef = ref(null)
 const pendingMessageId = ref('')
 
 const usesAdminList = computed(() => authStore.isAdmin)
+const canDigestCurrentTopic = computed(() => Boolean(
+  authStore.isAdmin && activeTopicId.value && agentSelectValue.value !== DIGEST_AGENT_ID
+))
 // Sources are metadata. Administrators list everyone's conversations; each row's
 // can_continue decides whether it opens as a chat or read-only, so there is no
 // separate review mode to switch into.
@@ -611,9 +623,55 @@ function replaceRouteTopic(topicId, messageId = '') {
   }
 }
 
+async function triggerCurrentTopicDigest() {
+  if (!canDigestCurrentTopic.value || digestingTopic.value) return
+  digestingTopic.value = true
+  try {
+    const res = await dataagentApi.createExperienceDigestRuns({ topic_ids: [activeTopicId.value] })
+    const runs = Array.isArray(res?.runs) ? res.runs : []
+    const skipped = Array.isArray(res?.skipped) ? res.skipped : []
+    if (runs.length) {
+      const run = runs[0]
+      const targetLocation = digestConversationLocation(run.topic_id, res?.digest_agent_id || DIGEST_AGENT_ID)
+      const resolvedHref = router.resolve?.(targetLocation)?.href || '/chat'
+      ElMessage.success({
+        showClose: true,
+        duration: 6000,
+        message: h('span', [
+          `已发起总结（${run.source_task_count} 个任务） `,
+          h(
+            'a',
+            {
+              href: resolvedHref,
+              style: 'color: #2563eb; text-decoration: underline; margin-left: 6px; cursor: pointer;',
+              onClick: (event) => {
+                event.preventDefault()
+                router.push?.(targetLocation)
+              }
+            },
+            '查看总结会话'
+          )
+        ])
+      })
+    } else if (skipped.length) {
+      ElMessage.warning(formatSkipReason(skipped[0].reason))
+    } else {
+      ElMessage.warning('没有符合条件的已完成任务')
+    }
+  } catch (error) {
+    if (!error?.__odwNotified) ElMessage.error(error?.message || '发起总结失败，请重试')
+  } finally {
+    digestingTopic.value = false
+  }
+}
+
 async function handleChatAction(command) {
   if (command === 'mcp-config') {
     mcpConfigOpen.value = true
+    return
+  }
+  if (command === 'digest-topic') {
+    await triggerCurrentTopicDigest()
     return
   }
   if (command !== 'copy-link') return
