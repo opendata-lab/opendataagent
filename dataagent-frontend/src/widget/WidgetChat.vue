@@ -93,326 +93,62 @@
         <button v-else class="query-login-required-action" type="button" @click="reloadPage">刷新页面</button>
       </div>
 
-      <div v-if="!loginRequired && copyNotice" class="query-copy-toast" role="status">{{ copyNotice }}</div>
+      <template v-else>
+        <div v-if="copyNotice" class="query-copy-toast" role="status">{{ copyNotice }}</div>
 
-      <div v-if="!loginRequired" ref="messagesEl" class="query-messages" @scroll="onMessagesScroll">
-        <div
-          class="query-messages-inner"
-          :class="{ 'is-empty': !messages.length }"
-          @click="handleWorkspaceFileClick"
-        >
-          <div v-if="errorText" class="query-error-card query-error-banner">
-            <span class="query-error-label">错误</span>
-            <span>{{ errorText }}</span>
-          </div>
-
-          <template v-for="msg in messages" :key="msg.id">
-            <div v-if="msg.role === 'user'" class="query-message-row query-message-user">
-              <div class="query-user-message-shell">
-                <div class="query-user-bubble">{{ msg.content }}</div>
-                <div class="query-message-footer query-message-footer-user">
-                  <span v-if="msg.created_at" class="query-message-time">{{ formatMessageTime(msg.created_at) }}</span>
-                  <button
-                    type="button"
-                    class="query-message-tool query-message-copy"
-                    title="复制"
-                    aria-label="复制消息"
-                    :data-testid="`copy-message-${msg.id}`"
-                    @click.stop="handleCopyMessage(msg)"
-                  >
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><rect x="9" y="9" width="10" height="10" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v1" /></svg>
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <div v-else class="query-message-row query-message-assistant">
-              <div class="query-assistant-body">
-                <template v-if="msg._v2state">
-                  <div v-if="!msg._v2state.turns.length && isActiveTask(msg)" class="query-typing-indicator">
-                    <span /><span /><span />
-                  </div>
-
-                  <template v-for="(turn, ti) in msg._v2state.turns" :key="ti">
-                    <template v-for="block in turn.blocks" :key="block.blockIndex + '-' + ti">
-                      <!-- Thinking block -->
-                      <div v-if="block.type === 'thinking'" class="query-process-panel">
-                        <button
-                          type="button"
-                          class="query-process-summary"
-                          @click.stop="toggleThinking(msg.id + '-' + ti + '-' + block.blockIndex)"
-                        >
-                          <span class="query-process-label">
-                            <span v-if="block.status === 'streaming'" class="query-process-badge-dot" />
-                            深度思考
-                          </span>
-                          <svg class="query-process-chevron" :class="{ open: isThinkingExpanded(msg.id + '-' + ti + '-' + block.blockIndex) }" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M9 18l6-6-6-6" />
-                          </svg>
-                        </button>
-                        <div v-if="isThinkingExpanded(msg.id + '-' + ti + '-' + block.blockIndex)" class="query-process-content">
-                          <div class="query-process-thought" v-html="renderMarkdown(block.content)" />
-                          <span v-if="block.status === 'streaming'" class="query-cursor">|</span>
-                        </div>
-                      </div>
-
-                      <!-- Tool use block (chart-producing tools render their chart directly below the block) -->
-                      <div v-else-if="block.type === 'tool_use' && !isQuestionToolBlock(block)" class="query-tool-row">
-                        <ToolOutputRenderer :tool="blockToToolProp(block)" :file-url-resolver="resolveWorkspaceFileHref" />
-                      </div>
-
-                      <!-- Generic Chat V2 permission confirmation card -->
-                      <PermissionConfirmationCard
-                        v-else-if="block.type === 'permission_request'"
-                        :block="block"
-                        :disabled="msg._v2state.status !== 'streaming'"
-                        @decide="(payload) => handlePermissionDecision(msg, payload)"
-                      />
-
-                      <QuestionCard
-                        v-else-if="block.type === 'question_request'"
-                        :block="block"
-                        :disabled="msg._v2state.status !== 'streaming'"
-                        @answer="(payload) => handleQuestionAnswer(msg, payload)"
-                      />
-
-                      <!-- Text block (inline chart_spec rendered as a real chart) -->
-                      <div v-else-if="block.type === 'text' && block.content" class="query-main-text">
-                        <MarkdownText
-                          :text="block.content"
-                          :streaming="block.status === 'streaming'"
-                          :file-url="resolveWorkspaceFileHref"
-                          @rendered="onMarkdownRendered"
-                        />
-                        <span v-if="block.status === 'streaming'" class="query-cursor">|</span>
-                      </div>
-                    </template>
-                  </template>
-
-                  <!-- Keep an activity cue visible whenever the run is still
-                       going but no block is currently streaming (between turns,
-                       before a new turn's first block, or after a tool/text
-                       block settled while the run continues). -->
-                  <div v-if="showTrailingActivity(msg)" class="query-typing-indicator query-typing-indicator-trailing">
-                    <span /><span /><span />
-                  </div>
-
-                  <div v-if="msg._v2state.status === 'error'" class="query-error-card">
-                    <span class="query-error-label">错误</span>
-                    <span>{{ msg._v2state.errorText || '处理出错' }}</span>
-                  </div>
-                </template>
-
-                <template v-else>
-                  <div v-if="msg.content" class="query-main-text">
-                    <MarkdownText
-                      :text="msg.content"
-                      :file-url="resolveWorkspaceFileHref"
-                    />
-                  </div>
-                  <div v-if="msg.error" class="query-error-card">
-                    <span class="query-error-label">错误</span>
-                    <span>{{ extractErrorText(msg.error) || '请求失败' }}</span>
-                  </div>
-                </template>
-                <!-- Files generated by this run: direct download cards -->
-                <div v-if="msg.attachments?.length" class="query-msg-attachments">
-                  <a
-                    v-for="file in msg.attachments"
-                    :key="file.rel_path"
-                    class="query-msg-attachment"
-                    :href="resolveWorkspaceFileHref(file.rel_path)"
-                    :data-file-name="file.name"
-                    :title="'下载 ' + file.name"
-                  >
-                    <svg class="query-msg-attachment-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><path d="M14 2v6h6" /></svg>
-                    <span class="query-msg-attachment-name">{{ file.name }}</span>
-                    <span class="query-msg-attachment-size">{{ formatBytes(file.size) }}</span>
-                    <svg class="query-msg-attachment-dl" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 21h14" /></svg>
-                  </a>
-                </div>
-                <div class="query-message-footer query-message-footer-assistant">
-                  <span v-if="msg.finished_at || msg.created_at" class="query-message-time">{{ formatMessageTime(msg.finished_at || msg.created_at) }}</span>
-                  <button
-                    type="button"
-                    class="query-message-tool query-message-copy"
-                    title="复制"
-                    aria-label="复制消息"
-                    :data-testid="`copy-message-${msg.id}`"
-                    @click.stop="handleCopyMessage(msg)"
-                  >
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><rect x="9" y="9" width="10" height="10" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v1" /></svg>
-                  </button>
-                  <button
-                    type="button"
-                    class="query-message-tool query-message-feedback query-message-feedback-like"
-                    :class="{ active: msg.feedback === 'like' }"
-                    :aria-pressed="msg.feedback === 'like'"
-                    title="有帮助"
-                    aria-label="有帮助"
-                    :data-testid="`feedback-like-${msg.id}`"
-                    @click.stop="toggleMessageFeedback(msg, 'like')"
-                  >
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><path d="M7 11v10H4a2 2 0 0 1-2-2v-6a2 2 0 0 1 2-2h3Z" /><path d="M7 11 12 2a3 3 0 0 1 3 3v4h4a2 2 0 0 1 2 2l-1 8a2 2 0 0 1-2 2H7" /></svg>
-                  </button>
-                  <button
-                    type="button"
-                    class="query-message-tool query-message-feedback query-message-feedback-dislike"
-                    :class="{ active: msg.feedback === 'dislike' }"
-                    :aria-pressed="msg.feedback === 'dislike'"
-                    title="没帮助"
-                    aria-label="没帮助"
-                    :data-testid="`feedback-dislike-${msg.id}`"
-                    @click.stop="toggleMessageFeedback(msg, 'dislike')"
-                  >
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><path d="M17 13V3h3a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2h-3Z" /><path d="M17 13 12 22a3 3 0 0 1-3-3v-4H5a2 2 0 0 1-2-2l1-8a2 2 0 0 1 2-2h11" /></svg>
-                  </button>
-                </div>
-              </div>
-            </div>
-          </template>
+        <div v-if="errorText" class="query-error-card query-error-banner" role="alert">
+          <span class="query-error-label">错误</span>
+          <span>{{ errorText }}</span>
         </div>
-      </div>
 
-      <!-- Composer bar -->
-      <form v-if="!loginRequired" class="query-composer-bar" :class="{ 'is-landing': !messages.length }" @submit.prevent="send">
-        <div class="query-composer-wrap">
-          <template v-if="!messages.length">
-            <div v-if="!providers.length" class="query-config-empty">
+        <!-- `.prop` writes camelCase JS properties directly on the custom element. -->
+        <dataagent-conversation
+          ref="conversationRef"
+          class="widget-conversation"
+          :endpoint="topicId"
+          placeholder="输入数据问题…（输入 / 调用命令）"
+          :transportFactory.prop="conversationTransportFactory"
+          :endpointResolver.prop="resolveConversationEndpoint"
+          :composerConfig.prop="conversationComposerConfig"
+          @dataagent-ready="handleConversationReady"
+          @dataagent-send-start="handleSendStart"
+          @dataagent-send-accepted="handleSendAccepted"
+          @dataagent-run-change="handleConversationRunChange"
+          @dataagent-complete="handleConversationComplete"
+          @dataagent-error="handleConversationError"
+          @dataagent-message-copied="handleMessageCopied"
+          @dataagent-message-feedback="handleMessageFeedback"
+          @dataagent-queue-change="handleQueueChange"
+        >
+          <div slot="empty" class="query-sdk-empty">
+            <div v-if="configLoaded && !hasAvailableModel" class="query-config-empty">
               <div class="query-config-empty-title">还没有可用的模型</div>
               <div class="query-config-empty-text">请先完成模型配置。</div>
             </div>
             <div class="query-landing-greeting">您好，我是<span class="query-landing-agent-name">{{ agentName }}</span>。</div>
-
             <div class="query-landing-suggestions-title">您可以问我以下问题</div>
-            <div class="query-suggestions">
-              <button
-                v-for="suggestion in suggestions"
-                :key="suggestion"
-                class="query-suggestion-pill"
-                type="button"
-                :disabled="isBusy"
-                @click="handleSuggestion(suggestion)"
-              >
-                {{ suggestion }}
-              </button>
-            </div>
-          </template>
-
-          <!-- Input pill -->
-          <div class="query-composer">
-            <SlashCommandMenu
-              :visible="slash.visible.value"
-              :commands="slash.filtered.value"
-              :active-index="slash.activeIndex.value"
-              @select="slash.select"
-              @hover="slash.setActive"
-            />
-            <textarea
-              ref="textareaRef"
-              v-model="inputText"
-              class="query-textarea"
-              rows="1"
-              placeholder="输入数据问题…（输入 / 调用命令）"
-              @keydown="onComposerKeydown"
-              @input="onComposerInput"
-            />
-            <div class="query-composer-actions">
-              <div class="query-composer-hint">Enter 发送，Shift + Enter 换行</div>
-              <button
-                type="button"
-                class="query-send-btn"
-                :class="{ 'query-cancel-btn': activeTaskId }"
-                :disabled="activeTaskId ? false : !canSend"
-                :aria-label="activeTaskId ? '取消当前任务' : '发送消息'"
-                @click="activeTaskId ? cancel() : send()"
-              >
-                <svg v-if="activeTaskId" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="15" height="15">
-                  <rect x="8" y="8" width="8" height="8" rx="1.5" />
-                </svg>
-                <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="15" height="15">
-                  <line x1="12" y1="19" x2="12" y2="5" /><polyline points="5 12 12 5 19 12" />
-                </svg>
-              </button>
-            </div>
           </div>
-          <!-- Toolbar row -->
-          <div class="query-composer-toolbar">
-            <div class="query-composer-toolbar-left">
-              <div ref="permissionDropdownRef" class="query-dropdown" :class="{ 'is-open': permissionMenuOpen }">
-                <button
-                  type="button"
-                  class="query-dropdown-trigger query-permission-select"
-                  title="Session permission mode"
-                  @click="togglePermissionMenu"
-                >
-                  <span class="query-dropdown-trigger-label">{{ permissionModeLabel }}</span>
-                  <svg class="query-dropdown-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="10" height="10"><polyline points="6 9 12 15 18 9" /></svg>
-                </button>
-                <div v-if="permissionMenuOpen" class="query-dropdown-menu">
-                  <button
-                    v-for="opt in PERMISSION_MODE_OPTIONS"
-                    :key="opt.value"
-                    type="button"
-                    class="query-dropdown-item"
-                    :class="{ 'is-active': opt.value === permissionMode }"
-                    @click="selectPermissionMode(opt.value)"
-                  >
-                    {{ opt.label }}
-                  </button>
-                </div>
-              </div>
-            </div>
-            <div ref="modelDropdownRef" class="query-model-selector query-dropdown" :class="{ 'is-open': modelMenuOpen }">
-              <button
-                type="button"
-                class="query-dropdown-trigger query-model-select"
-                :disabled="!availableModels.length || isBusy"
-                title="Switch model"
-                @click="toggleModelMenu"
-              >
-                <span class="query-dropdown-trigger-label">{{ selectedModel }}</span>
-                <svg class="query-dropdown-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="10" height="10"><polyline points="6 9 12 15 18 9" /></svg>
-              </button>
-              <div v-if="modelMenuOpen" class="query-dropdown-menu query-dropdown-menu-right">
-                <button
-                  v-for="modelName in availableModels"
-                  :key="modelName"
-                  type="button"
-                  class="query-dropdown-item"
-                  :class="{ 'is-active': modelName === selectedModel }"
-                  @click="selectModelOption(modelName)"
-                >
-                  {{ modelName }}
-                </button>
-              </div>
-            </div>
-          </div>
-
-        </div>
-      </form>
+        </dataagent-conversation>
+      </template>
     </main>
   </div>
 </template>
 
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, triggerRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { Lock } from '@element-plus/icons-vue'
+import { ACTIVE_RUN_STATUSES, buildCommands, defineAgentConversation } from '@opendataagent/agent-conversation'
 import { createNl2SqlApiClient } from '@/api/nl2sql'
-import ToolOutputRenderer from '../../packages/agent-conversation/src/ui/ToolOutput.vue'
-import MarkdownText from '../../packages/agent-conversation/src/ui/MarkdownText.vue'
-import QuestionCard from '../../packages/agent-conversation/src/ui/QuestionCard.vue'
-import PermissionConfirmationCard from '../../packages/agent-conversation/src/ui/PermissionCard.vue'
-import { stripChartSpecsFromText } from '@/views/intelligence/chartSpec'
-import { blockToToolProp, processV2Record } from '@/views/intelligence/v2StreamParser'
-import { extractErrorText, isPlainEnterSubmit, renderMarkdown as renderMarkdownBase } from '@/views/intelligence/chatMessage'
-import { useNl2SqlChat } from '@/views/intelligence/useNl2SqlChat'
 import { createNl2SqlTransport } from '@/views/intelligence/nl2sqlTransport'
-import { useChatMessageActions } from '@/views/intelligence/useChatMessageActions'
-import SlashCommandMenu from '@/views/intelligence/SlashCommandMenu.vue'
-import { useSlashCommands, buildCommands } from '@/views/intelligence/useSlashCommands'
-import { formatClockTime, formatRelativeTime } from '@/utils/time'
+import { useTopicList } from '@/views/intelligence/useTopicList'
+import { normalizeTopic } from '@/views/intelligence/topicHelpers'
+import { formatRelativeTime } from '@/utils/time'
 import { isWidgetLoginRequired, normalizePermissionMode } from './config'
+import { createWidgetDemoStore, DEMO_PROVIDERS } from './demoTransport'
+
+if (typeof customElements !== 'undefined') {
+  defineAgentConversation()
+}
 
 const props = defineProps({
   config: {
@@ -427,11 +163,40 @@ const props = defineProps({
 
 const emit = defineEmits(['event', 'consumed-outbound'])
 
+const DEFAULT_SUGGESTIONS = [
+  '各数据层表数量对比',
+  '最近 30 天工作流发布次数趋势',
+  '各工作流发布操作类型占比'
+]
+const TOPIC_STATUS_REFRESH_INTERVAL_MS = 3000
+const PERMISSION_MODE_OPTIONS = [
+  { value: 'default', label: 'Default' },
+  { value: 'acceptEdits', label: 'Accept edits' },
+  { value: 'plan', label: 'Plan mode' },
+  { value: 'bypassPermissions', label: 'Bypass permissions' },
+]
+const SDK_TO_TOPIC_STATUS = {
+  queued: 'waiting',
+  running: 'running',
+  waiting_input: 'waiting_input',
+  waiting_permission: 'waiting_permission',
+  finished: 'finished',
+  failed: 'error',
+  cancelled: 'suspended',
+}
+
+let unmounted = false
+let sessionEpoch = 0
+
 const loginRequired = ref(isWidgetLoginRequired(props.config))
 const requireLogin = () => {
+  if (loginRequired.value) return
+  sessionEpoch += 1
   loginRequired.value = true
   props.state.loginRequired = true
   props.state.historyOpen = false
+  activeTaskId.value = ''
+  activeRunStatus.value = ''
   emit('event', { name: 'login:required' })
 }
 
@@ -441,128 +206,74 @@ const api = createNl2SqlApiClient({
   defaultHeaders: props.config.headers,
   onUnauthorized: requireLogin
 })
-provide('nl2sqlApi', api)
-
-const DEFAULT_SUGGESTIONS = [
-  '各数据层表数量对比',
-  '最近 30 天工作流发布次数趋势',
-  '各工作流发布操作类型占比'
-]
-const TOPIC_STATUS_REFRESH_INTERVAL_MS = 3000
-
-const agentPresetQuestions = ref([])
-const slashCommandNames = ref([])
-const agentName = ref('智能数据助手')
-const suggestions = computed(() => agentPresetQuestions.value.length ? agentPresetQuestions.value : DEFAULT_SUGGESTIONS)
-const permissionMode = ref(normalizePermissionMode(props.config?.permissionMode))
-const PERMISSION_MODE_OPTIONS = [
-  { value: 'default', label: 'Default' },
-  { value: 'acceptEdits', label: 'Accept edits' },
-  { value: 'plan', label: 'Plan mode' },
-  { value: 'bypassPermissions', label: 'Bypass permissions' },
-]
-const permissionModeLabel = computed(() => (
-  PERMISSION_MODE_OPTIONS.find((opt) => opt.value === permissionMode.value)?.label || 'Default'
-))
-
-// Composer toolbar dropdowns (permission mode + model). Plain buttons/menus
-// instead of native <select> so the closed/expanded look can be fully styled
-// (native select popups ignore most author styles across browsers).
-const permissionMenuOpen = ref(false)
-const modelMenuOpen = ref(false)
-const permissionDropdownRef = ref(null)
-const modelDropdownRef = ref(null)
-
-const togglePermissionMenu = () => {
-  // Permission mode is read at run start, so switching it while a run is busy
-  // only affects the next turn — allow it (parity with chat v2).
-  modelMenuOpen.value = false
-  permissionMenuOpen.value = !permissionMenuOpen.value
-}
-const toggleModelMenu = () => {
-  if (!availableModels.value.length || isBusy.value) return
-  permissionMenuOpen.value = false
-  modelMenuOpen.value = !modelMenuOpen.value
-}
-const selectPermissionMode = (value) => {
-  permissionMenuOpen.value = false
-  void changePermissionMode(value)
-}
-const selectModelOption = (modelName) => {
-  modelMenuOpen.value = false
-  selectedModel.value = modelName
-}
-const handleToolbarDropdownOutsideClick = (event) => {
-  const path = typeof event.composedPath === 'function' ? event.composedPath() : []
-  if (permissionMenuOpen.value && permissionDropdownRef.value && !path.includes(permissionDropdownRef.value)) {
-    permissionMenuOpen.value = false
-  }
-  if (modelMenuOpen.value && modelDropdownRef.value && !path.includes(modelDropdownRef.value)) {
-    modelMenuOpen.value = false
-  }
-}
-
-// widget-only UI state
-const inputSource = ref('typed')
-const pendingOutboundMessage = ref('')
-const copyNotice = ref('')
 
 const isInline = computed(() => props.config.displayMode === 'inline')
 const agentId = computed(() => String(props.config.agentId || '').trim())
 const loginUrl = computed(() => String(props.config.loginUrl || '').trim())
 const reloadPage = () => window.location.reload()
 
-// Shared NL2SQL conversation engine. The widget keeps its own demo/mock send,
-// tracking, outbound API, and shadow-DOM template; everything else is the engine.
-const chat = useNl2SqlChat({
-  api,
-  getAgentId: () => agentId.value,
-  getPermissionMode: () => permissionMode.value || '',
-  messagePageSize: 500,
-  topicTitleLength: 60,
-  listTopicsParams: () => ({ page: 1, page_size: 50, agent_id: agentId.value || undefined }),
-  afterRun: () => loadTopics(),
-  emitEvent: (event) => emit('event', event),
-})
-const {
-  topics, topicId, messages, errorText,
-  providers, defaultProviderId, defaultModel, selectedProvider, selectedModel,
-  inputText, searchKeyword,
-  isSubmitting, activeTaskId, activeAssistantId, abortController, hydratedTopicIds,
-  isBusy, availableModels, canSend, filteredTopics,
-  isTopicWorking, topicBadgeKind, upsertTopicAtTop, updateActiveTopicAfterSend,
-  appendUserMessage, appendAssistantMessage,
-  toggleThinking, isThinkingExpanded, isActiveTask,
-  loadConfig: loadRuntimeConfig, loadTopics, refreshTopics,
-  send: sendReal, cancel,
-  selectTopic: selectTopicEngine, newConversation: newConversationEngine, deleteConversation,
-} = chat
-watch(topicId, (value) => { props.state.topicId = value || null }, { immediate: true, flush: 'sync' })
-// Same reason as the web: the SQL panel's only route to the network is this
-// injection, and until the widget moves onto the SDK element (T11-C) the shell
-// has to provide it.
-provide('agentConversationTransport', computed(() => createNl2SqlTransport(api, topicId.value)))
+const conversationRef = ref(null)
+const topicId = ref('')
+const activeTaskId = ref('')
+const activeRunStatus = ref('')
+const errorText = ref('')
+const copyNotice = ref('')
+const demoMode = ref(false)
+const configLoaded = ref(false)
 
-const historyVisible = computed(() => isInline.value || Boolean(props.state.historyOpen))
-const hasWorkingTopicRecord = computed(() => topics.value.some((topic) => isTopicWorking(topic)))
-const canDeliverPendingOutbound = computed(() => (
-  Boolean(pendingOutboundMessage.value)
-  && !isBusy.value
-  && Boolean(selectedProvider.value)
-  && Boolean(selectedModel.value)
+const runtimeConfig = reactive({
+  providers: [],
+  default_provider_id: '',
+  default_model: '',
+})
+
+const agentPresetQuestions = ref([])
+const slashCommandNames = ref([])
+const agentName = ref('智能数据助手')
+const suggestions = computed(() => (
+  agentPresetQuestions.value.length ? agentPresetQuestions.value : DEFAULT_SUGGESTIONS
+))
+const slashCommands = computed(() => buildCommands(slashCommandNames.value))
+const permissionMode = ref(normalizePermissionMode(props.config?.permissionMode))
+
+const hasAvailableModel = computed(() => (
+  runtimeConfig.providers.some((p) => p?.enabled !== false && Array.isArray(p?.models) && p.models.length > 0)
 ))
 
-watch(
-  isBusy,
-  (value, previous) => {
-    props.state.isBusy = value
-    // A finished run may have reported new SDK slash commands (built-ins surface
-    // only after the first run); refresh the authoritative list.
-    if (previous && !value) void loadSlashCommands()
-  },
-  { immediate: true }
-)
+// Only queued/running count as "working" for the topic spinner and background
+// completion notice transitions; parked waiting_input / waiting_permission runs
+// surface their own awaiting/permission badges while keeping isBusy true.
+const workingTaskId = computed(() => (
+  activeRunStatus.value === 'queued' || activeRunStatus.value === 'running'
+    ? activeTaskId.value
+    : ''
+))
+const isBusy = computed(() => Boolean(activeTaskId.value) && ACTIVE_RUN_STATUSES.has(activeRunStatus.value))
 
+const {
+  topics,
+  searchKeyword,
+  filteredTopics,
+  activeTopic,
+  isTopicWorking,
+  topicBadgeKind,
+  setTopicTaskStatus,
+  moveTopicToTop,
+  upsertTopicAtTop,
+  refreshTopics: refreshTopicList,
+} = useTopicList({
+  api,
+  topicId,
+  activeTaskId: workingTaskId,
+  listTopicsParams: () => ({ page: 1, page_size: 50, agent_id: agentId.value || undefined }),
+})
+
+const currentTopic = activeTopic
+const historyVisible = computed(() => isInline.value || Boolean(props.state.historyOpen))
+const hasWorkingTopicRecord = computed(() => topics.value.some((topic) => isTopicWorking(topic)))
+
+watch(topicId, (value) => { props.state.topicId = value || null }, { immediate: true, flush: 'sync' })
+watch(isBusy, (value) => { props.state.isBusy = value }, { immediate: true })
 watch(
   loginRequired,
   (value) => {
@@ -571,155 +282,205 @@ watch(
   },
   { immediate: true }
 )
+watch(currentTopic, (topic) => {
+  if (topic?.permission_mode) permissionMode.value = topic.permission_mode
+}, { immediate: true })
 
 const truncate = (value, max) => {
   const text = String(value || '新话题')
   return text.length > max ? `${text.slice(0, max)}...` : text
 }
-
 const formatTime = (value) => formatRelativeTime(value)
 
-const currentTopic = computed(() => topics.value.find((topic) => topic.topic_id === topicId.value) || null)
-watch(currentTopic, (topic) => {
-  if (topic && topic.permission_mode) permissionMode.value = topic.permission_mode
-}, { immediate: true })
+const demoStore = createWidgetDemoStore({
+  onReply: ({ id, content }) => {
+    if (unmounted) return
+    emit('event', { name: 'message', payload: { id, content } })
+  },
+})
 
-const changePermissionMode = async (mode) => {
-  const next = String(mode || '').trim()
-  if (!PERMISSION_MODE_OPTIONS.some((opt) => opt.value === next)) return
-  const previous = permissionMode.value
-  permissionMode.value = next
-  if (!topicId.value || next === previous) return
-  try {
-    const topic = await api.topicApi.updateTopic(topicId.value, { permission_mode: next })
-    if (topic?.permission_mode) permissionMode.value = topic.permission_mode
-    const target = topics.value.find((item) => item.topic_id === topicId.value)
-    if (target) target.permission_mode = permissionMode.value
-  } catch (_err) {
-    permissionMode.value = previous
-    errorText.value = '切换权限模式失败'
+const conversationComposerConfig = computed(() => ({
+  providers: runtimeConfig.providers,
+  default_provider_id: runtimeConfig.default_provider_id,
+  default_model: runtimeConfig.default_model,
+  permissionModes: PERMISSION_MODE_OPTIONS,
+  permissionMode: currentTopic.value?.permission_mode || permissionMode.value,
+  slashCommands: slashCommands.value,
+  suggestions: suggestions.value,
+  uploadBeforeConversation: !demoMode.value,
+}))
+
+// Keep factory and resolver references stable for the widget instance lifetime.
+function conversationTransportFactory(targetTopicId) {
+  if (demoMode.value || String(targetTopicId || '').startsWith('topic_mock_')) {
+    return demoStore.createTransport(targetTopicId)
   }
+  return createNl2SqlTransport(api, targetTopicId, {
+    getAgentId: () => agentId.value,
+  })
 }
 
-const formatMessageTime = (value) => formatClockTime(value)
+async function resolveConversationEndpoint(context = {}) {
+  if (loginRequired.value || unmounted) return ''
+  if (topicId.value) return topicId.value
+  const epochAtStart = sessionEpoch
+  const content = String(context.content || '').trim()
+  const requestedMode = context.settings?.permission_mode || permissionMode.value || undefined
+  const title = content ? truncate(content, 60) : '新话题'
 
-const uid = () => `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
-
-// Inline chart_spec written into the model's prose is stripped from plain-text
-// uses (copy/preview); rendering splits it into text/chart segments instead.
-const cleanTextForDisplay = (content) => stripChartSpecsFromText(String(content || '')).trim()
-
-const WORKSPACE_FILE_FRAGMENT = '#odw-file='
-
-// Message markdown and attachment cards use a self-describing fragment. The
-// message container intercepts it and downloads with the widget context headers.
-const renderMarkdown = (text) => renderMarkdownBase(text, { resolveFileHref: resolveWorkspaceFileHref })
-const resolveWorkspaceFileHref = (relPath) => (
-  topicId.value ? `${WORKSPACE_FILE_FRAGMENT}${encodeURIComponent(String(relPath || ''))}` : ''
-)
-
-const downloadWorkspaceFile = async (relPath, fileName = '') => {
-  if (!topicId.value || !relPath) return
-  try {
-    const blob = await api.topicApi.fetchFileBlob(topicId.value, relPath)
-    const objectUrl = URL.createObjectURL(blob)
-    const anchor = document.createElement('a')
-    anchor.href = objectUrl
-    anchor.download = fileName || String(relPath).split('/').pop() || 'download'
-    document.body.appendChild(anchor)
-    anchor.click()
-    anchor.remove()
-    URL.revokeObjectURL(objectUrl)
-  } catch (error) {
-    errorText.value = `下载失败: ${error?.message || error}`
+  if (demoMode.value) {
+    const mockTopic = demoStore.createTopic(title, requestedMode)
+    if (unmounted || loginRequired.value || epochAtStart !== sessionEpoch || topicId.value) return ''
+    upsertTopicAtTop(mockTopic)
+    topicId.value = mockTopic.topic_id
+    return mockTopic.topic_id
   }
+
+  const created = normalizeTopic(await api.topicApi.createTopic(title, {
+    agent_id: agentId.value || undefined,
+    permission_mode: requestedMode,
+  }))
+  if (!created.topic_id) throw new Error('创建话题未返回 topic_id')
+  // Guard against switching, new conversation, logout, or destroy while createTopic was in flight.
+  if (unmounted || loginRequired.value || epochAtStart !== sessionEpoch || topicId.value) {
+    return ''
+  }
+  upsertTopicAtTop(created)
+  topicId.value = created.topic_id
+  if (created.permission_mode) permissionMode.value = created.permission_mode
+  return created.topic_id
 }
 
-const handleWorkspaceFileClick = (event) => {
-  const anchor = event.target?.closest?.('a[href*="#odw-file="]')
-  if (!anchor) return
-  const href = anchor.getAttribute('href') || ''
-  const index = href.indexOf(WORKSPACE_FILE_FRAGMENT)
-  if (index < 0) return
-  event.preventDefault()
-  let relPath = href.slice(index + WORKSPACE_FILE_FRAGMENT.length)
-  try { relPath = decodeURIComponent(relPath) } catch { /* keep raw */ }
-  void downloadWorkspaceFile(relPath, anchor.dataset.fileName || '')
+// Track runs genuinely observed as active so loading an already-finished topic
+// never produces a synthetic send/completion notification, and deduplicate terminals.
+const observedActiveRuns = new Set()
+const handledTerminalRuns = new Set()
+const nextComposerSource = ref('typed')
+
+const runKeyFor = (targetTopicId, taskId) => `${String(targetTopicId || '')}:${String(taskId || '')}`
+
+const updateTopicOnAcceptedSend = (targetTopicId, content, taskId) => {
+  const target = topics.value.find((item) => item.topic_id === targetTopicId)
+  if (!target) return
+  if (content && (!target.title || target.title === '新话题')) {
+    target.title = truncate(content, 60)
+  }
+  target.current_task_id = taskId
+  target.current_task_status = 'waiting'
+  if (content) target.last_message_preview = content
+  target.message_count = Number(target.message_count || 0) + 1
+  target.updated_at = new Date().toISOString()
+  moveTopicToTop(target.topic_id)
 }
 
-const formatBytes = (size) => {
-  const n = Number(size) || 0
-  if (n < 1024) return `${n} B`
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
-  return `${(n / (1024 * 1024)).toFixed(1)} MB`
+function handleConversationReady() {
+  errorText.value = ''
 }
 
-const isQuestionToolBlock = (block) => String(block?.name || '').split('__').pop() === 'AskUserQuestion'
+function handleSendStart(event) {
+  const detail = event?.detail || {}
+  const rawSource = String(detail.source || 'typed')
+  let inputSource = 'typed'
+  if (rawSource === 'suggestion') {
+    inputSource = 'suggestion'
+  } else if (rawSource === 'outbound' || rawSource === 'api') {
+    inputSource = 'outbound'
+  } else if (rawSource === 'composer' && nextComposerSource.value === 'outbound') {
+    inputSource = 'outbound'
+  }
+  nextComposerSource.value = 'typed'
+  errorText.value = ''
 
-// A block conveys its own live progress: streaming text/thinking shows the
-// blinking cursor (or the "深度思考" badge dot), and a tool_use shows its
-// running state until its result lands. While one of these is the tail block,
-// the trailing dots would be redundant.
-const isBlockActivelyProgressing = (block) => {
-  if (!block) return false
-  if (block.type === 'text' || block.type === 'thinking') return block.status === 'streaming'
-  if (block.type === 'tool_use') return block.output == null
-  return false
-}
-
-// Show the trailing typing dots whenever the task is still running but the tail
-// block is not itself streaming — this fills the gaps the inline cursor leaves
-// (between turns, before a turn's first block, after a settled block). A pending
-// permission or question card means the run is waiting on the user, so suppress.
-const showTrailingActivity = (msg) => {
-  if (!isActiveTask(msg)) return false
-  const state = msg._v2state
-  if (!state?.turns?.length) return false
-  if (state.status === 'done' || state.status === 'error') return false
-  const lastTurn = state.turns[state.turns.length - 1]
-  const lastBlock = lastTurn?.blocks?.[lastTurn.blocks.length - 1]
-  if (lastBlock?.type === 'permission_request' && lastBlock.decision === 'pending') return false
-  if (lastBlock?.type === 'question_request' && !lastBlock.answered) return false
-  return !isBlockActivelyProgressing(lastBlock)
-}
-
-// Generic Chat V2 permission confirmation handler (shared with NL2SqlChatV2).
-const handlePermissionDecision = async (msg, payload) => {
-  const taskId = String(msg?.task_id || activeTaskId.value || '').trim()
-  const requestId = String(payload?.requestId || '').trim()
-  const decision = payload?.decision
-  if (!taskId || !requestId || (decision !== 'allow' && decision !== 'deny')) return
   try {
-    const args = [taskId, requestId, decision, String(payload?.note || '')]
-    if (payload?.remember) args.push(payload.remember)
-    await api.taskApi.submitPermissionDecision(...args)
-  } catch (_err) {
-    const block = (msg?._v2state?.blocks || []).find(
-      (b) => b.type === 'permission_request' && b.requestId === requestId,
-    )
-    if (block && block.decision === 'pending') {
-      block.summary = (block.summary || '') + '\n[提交失败，请重试]'
-      block._submitFailed = Date.now()
+    props.state.track?.('message_send', {
+      input_source: inputSource,
+      length: String(detail.content || '').length,
+      provider_id: String(detail.settings?.provider_id || ''),
+      model: String(detail.settings?.model || ''),
+      topic_id: String(detail.endpoint || topicId.value || '') || null,
+    })
+  } catch { /* best-effort */ }
+}
+
+function handleSendAccepted(event) {
+  const detail = event?.detail || {}
+  const taskId = String(detail.taskId || '')
+  const targetTopicId = String(detail.endpoint || topicId.value || '')
+  const text = String(detail.content || '')
+  if (taskId) {
+    observedActiveRuns.add(runKeyFor(targetTopicId, taskId))
+    activeTaskId.value = taskId
+    activeRunStatus.value = 'queued'
+  }
+  if (targetTopicId) {
+    updateTopicOnAcceptedSend(targetTopicId, text, taskId)
+  }
+  emit('event', { name: 'message:sent', payload: { taskId, text } })
+}
+
+function handleConversationRunChange(event) {
+  const detail = event?.detail || {}
+  const taskId = String(detail.taskId || '')
+  const status = String(detail.status || '')
+  const currentTopicId = topicId.value
+  const active = ACTIVE_RUN_STATUSES.has(status)
+
+  if (active && taskId) {
+    observedActiveRuns.add(runKeyFor(currentTopicId, taskId))
+    activeTaskId.value = taskId
+    activeRunStatus.value = status
+    if (currentTopicId) {
+      const target = topics.value.find((item) => item.topic_id === currentTopicId)
+      if (target) {
+        target.current_task_id = taskId
+        target.current_task_status = SDK_TO_TOPIC_STATUS[status] || status
+      }
     }
+    return
+  }
+
+  if (!active && (!taskId || activeTaskId.value === taskId)) {
+    activeTaskId.value = ''
+    activeRunStatus.value = ''
+  }
+  if (currentTopicId && taskId && observedActiveRuns.has(runKeyFor(currentTopicId, taskId))) {
+    setTopicTaskStatus(currentTopicId, SDK_TO_TOPIC_STATUS[status] || status)
   }
 }
 
-// Streamed question_answer records remain the source of the answered state.
-const handleQuestionAnswer = async (msg, payload) => {
-  const taskId = String(msg?.task_id || activeTaskId.value || '').trim()
-  const requestId = String(payload?.requestId || '').trim()
-  if (!taskId || !requestId) return
-  try {
-    await api.taskApi.submitQuestionAnswer(taskId, requestId, payload.answers || [])
-  } catch (_err) {
-    const block = (msg?._v2state?.blocks || []).find(
-      (b) => b.type === 'question_request' && b.requestId === requestId,
-    )
-    if (block && !block.answered) {
-      block._submitFailed = (block._submitFailed || 0) + 1
-      triggerRef(messages)
-    }
+function handleConversationComplete(event) {
+  const detail = event?.detail || {}
+  const taskId = String(detail.taskId || '')
+  const status = String(detail.status || '')
+  const currentTopicId = topicId.value
+
+  if (!taskId || activeTaskId.value === taskId) {
+    activeTaskId.value = ''
+    activeRunStatus.value = ''
   }
+
+  const key = runKeyFor(currentTopicId, taskId)
+  if (!taskId || !observedActiveRuns.has(key) || handledTerminalRuns.has(key)) return
+  handledTerminalRuns.add(key)
+
+  if (currentTopicId) {
+    setTopicTaskStatus(currentTopicId, SDK_TO_TOPIC_STATUS[status] || status)
+  }
+
+  // Explicit cancellation never emitted message:done in the legacy engine.
+  if (status === 'finished' && !demoMode.value) {
+    emit('event', { name: 'message:done', payload: { taskId } })
+  }
+
+  if (!demoMode.value && !loginRequired.value) {
+    void loadSlashCommands()
+    void refreshTopicsSafe()
+  }
+}
+
+function handleConversationError(event) {
+  const message = String(event?.detail?.message || '请求失败')
+  emit('event', { name: 'error', payload: message })
 }
 
 let copyNoticeTimer = null
@@ -732,14 +493,102 @@ const showCopyNotice = (message) => {
   }, 1400)
 }
 
-const { handleCopyMessage, toggleMessageFeedback } = useChatMessageActions({
-  api,
-  topicId,
-  cleanText: cleanTextForDisplay,
-  notifyCopied: showCopyNotice,
-  notifyError: (message) => emit('event', { name: 'error', payload: message }),
-  emitEvent: (event) => emit('event', event),
-})
+function handleMessageCopied(event) {
+  const detail = event?.detail || {}
+  showCopyNotice('已复制')
+  emit('event', { name: 'message:copied', payload: { id: String(detail.messageId || '') } })
+}
+
+function handleMessageFeedback(event) {
+  const detail = event?.detail || {}
+  emit('event', {
+    name: 'message:feedback',
+    payload: { id: String(detail.messageId || ''), feedback: String(detail.feedback || '') },
+  })
+}
+
+const queueCount = ref(0)
+const queuePaused = ref(false)
+function handleQueueChange(event) {
+  const detail = event?.detail || {}
+  queueCount.value = Number(detail.count || 0)
+  queuePaused.value = Boolean(detail.paused)
+}
+
+// ---- Draft prefill & host outbound pending message -------------------------
+const pendingOutboundMessage = ref('')
+const deliveringOutbound = ref(false)
+
+const applyPendingDraft = () => {
+  if (!props.state.draftSignal || loginRequired.value) return
+  const el = conversationRef.value
+  if (!el) return
+  const draftText = props.state.requestedDraft || ''
+  props.state.requestedDraft = ''
+  props.state.draftSignal = 0
+  nextComposerSource.value = draftText ? 'outbound' : 'typed'
+  el.value = draftText
+  el.focus?.()
+}
+
+watch(
+  () => [props.state.draftSignal, conversationRef.value, loginRequired.value],
+  () => applyPendingDraft(),
+  { immediate: true, flush: 'post' }
+)
+
+const canDeliverPendingOutbound = computed(() => (
+  Boolean(pendingOutboundMessage.value)
+  && !loginRequired.value
+  && Boolean(conversationRef.value)
+  && configLoaded.value
+  && hasAvailableModel.value
+  && !isBusy.value
+  && !deliveringOutbound.value
+  && (queueCount.value === 0 || queuePaused.value)
+))
+
+const deliverPendingOutbound = async () => {
+  if (!canDeliverPendingOutbound.value) return
+  const text = pendingOutboundMessage.value.trim()
+  if (!text) return
+  pendingOutboundMessage.value = ''
+  deliveringOutbound.value = true
+  try {
+    // Wait for Vue to flush updated `.prop` bindings (e.g. composerConfig.providers)
+    // onto `<dataagent-conversation>` before calling `sendMessage()`.
+    await nextTick()
+    if (unmounted || loginRequired.value) return
+    const el = conversationRef.value
+    if (!el || typeof el.sendMessage !== 'function') return
+    const accepted = await el.sendMessage(text, { source: 'outbound', clearDraft: false })
+    if (!accepted && !unmounted && !loginRequired.value && !pendingOutboundMessage.value) {
+      if (isBusy.value || (queueCount.value > 0 && !queuePaused.value)) {
+        pendingOutboundMessage.value = text
+      }
+    }
+  } finally {
+    deliveringOutbound.value = false
+  }
+}
+
+watch(
+  () => props.state.outboundMessage,
+  (value) => {
+    const text = String(value || '').trim()
+    if (!text) return
+    pendingOutboundMessage.value = text
+    emit('consumed-outbound')
+    void deliverPendingOutbound()
+  },
+  { immediate: true }
+)
+
+watch(canDeliverPendingOutbound, (ready) => {
+  if (ready) void deliverPendingOutbound()
+}, { flush: 'post' })
+
+// ---- History drawer, notifications, and background status polling ----------
 const closeHistory = () => {
   props.state.historyOpen = false
 }
@@ -801,311 +650,126 @@ const handleViewCapsule = async (targetTopicId) => {
   clearTopicNotice(targetTopicId)
   closeHistory()
   if (targetTopicId !== topicId.value) {
-    await selectTopicEngine(targetTopicId)
+    await selectTopic(targetTopicId)
   }
 }
 
-// Engine navigation, plus closing the floating history drawer.
 const selectTopic = async (targetTopicId) => {
   if (!targetTopicId) return
   clearTopicNotice(targetTopicId)
   closeHistory()
   if (targetTopicId === topicId.value) return
-  await selectTopicEngine(targetTopicId)
+  sessionEpoch += 1
+  errorText.value = ''
+  activeTaskId.value = ''
+  activeRunStatus.value = ''
+  queueCount.value = 0
+  queuePaused.value = false
+  topicId.value = targetTopicId
 }
 
 const newConversation = async () => {
-  await newConversationEngine()
+  sessionEpoch += 1
+  errorText.value = ''
+  searchKeyword.value = ''
+  activeTaskId.value = ''
+  activeRunStatus.value = ''
+  queueCount.value = 0
+  queuePaused.value = false
+  nextComposerSource.value = 'typed'
   permissionMode.value = normalizePermissionMode(props.config?.permissionMode)
+  topicId.value = ''
   closeHistory()
 }
 
-// Runtime config with the widget's demo/mock fallback when the backend is
-// unreachable (only for the built-in demo agent).
+const deleteConversation = async (targetTopicId) => {
+  if (!targetTopicId) return
+  if (demoMode.value || String(targetTopicId).startsWith('topic_mock_')) {
+    demoStore.deleteTopic(targetTopicId)
+  } else {
+    await api.topicApi.deleteTopic(targetTopicId)
+  }
+  topics.value = topics.value.filter((item) => item.topic_id !== targetTopicId)
+  clearTopicNotice(targetTopicId)
+  if (topicId.value !== targetTopicId) return
+  sessionEpoch += 1
+  activeTaskId.value = ''
+  activeRunStatus.value = ''
+  queueCount.value = 0
+  queuePaused.value = false
+  topicId.value = topics.value[0]?.topic_id || ''
+}
+
+const refreshTopicsSafe = async () => {
+  if (demoMode.value || loginRequired.value || unmounted) return
+  try {
+    await refreshTopicList()
+  } catch {
+    // Keep the current list; transient refresh errors do not wipe history.
+  }
+}
+
+const loadTopics = async () => {
+  if (demoMode.value || loginRequired.value || unmounted) return
+  try {
+    await refreshTopicList()
+  } catch (error) {
+    if (unmounted || loginRequired.value) return
+    topics.value = []
+    if (agentId.value !== 'demo') {
+      errorText.value = String(error?.message || '加载历史会话失败')
+      emit('event', { name: 'error', payload: errorText.value })
+    }
+  }
+}
+
 const loadConfig = async () => {
   try {
-    await loadRuntimeConfig()
+    const config = await api.runtimeApi.getConfig()
+    if (unmounted || loginRequired.value) return
+    const enabledProviders = Array.isArray(config?.providers)
+      ? config.providers.filter((p) => p?.enabled !== false && Array.isArray(p?.models) && p.models.length)
+      : []
+    runtimeConfig.providers = enabledProviders
+    runtimeConfig.default_provider_id = config?.default_provider_id || enabledProviders[0]?.provider_id || ''
+    runtimeConfig.default_model = config?.default_model || enabledProviders[0]?.default_model || enabledProviders[0]?.models?.[0] || ''
+    demoMode.value = false
+    configLoaded.value = true
   } catch (error) {
+    if (unmounted || loginRequired.value) return
     if (agentId.value === 'demo') {
-      const mockProviders = [{
-        provider_id: 'mock',
-        display_name: '演示模型 (Mock AI)',
-        models: ['mock-gpt-4o', 'mock-claude-3.5'],
-        default_model: 'mock-gpt-4o'
-      }]
-      providers.value = mockProviders
-      defaultProviderId.value = 'mock'
-      defaultModel.value = 'mock-gpt-4o'
-      selectedProvider.value = 'mock'
-      selectedModel.value = 'mock-gpt-4o'
+      demoMode.value = true
+      runtimeConfig.providers = DEMO_PROVIDERS
+      runtimeConfig.default_provider_id = 'mock'
+      runtimeConfig.default_model = 'mock-gpt-4o'
       errorText.value = ''
+      configLoaded.value = true
       console.warn('[DataAgentWidget] Running in DEMO Mock mode because backend is unreachable.')
     } else {
+      runtimeConfig.providers = []
+      runtimeConfig.default_provider_id = ''
+      runtimeConfig.default_model = ''
+      configLoaded.value = true
       errorText.value = String(error?.message || '加载智能问数配置失败')
       emit('event', { name: 'error', payload: errorText.value })
     }
   }
 }
 
-// Demo/mock send: drives the engine's message primitives locally with a
-// scripted reply when running the built-in demo agent without a backend.
-const runMockSend = async (text) => {
-  isSubmitting.value = true
-  inputText.value = ''
-  errorText.value = ''
-  const mockTaskId = `task_mock_${uid()}`
-  appendUserMessage(text)
-  const assistant = appendAssistantMessage(mockTaskId)
-
-  if (!topicId.value) {
-    const mockTopicId = `topic_mock_${uid()}`
-    const newTopic = {
-      topic_id: mockTopicId,
-      title: truncate(text, 30),
-      message_count: 2,
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString()
-    }
-    upsertTopicAtTop(newTopic)
-    topicId.value = mockTopicId
-    hydratedTopicIds.add(mockTopicId)
-  } else {
-    updateActiveTopicAfterSend(text, '')
-  }
-
-  activeTaskId.value = mockTaskId
-  activeAssistantId.value = assistant.id
-  assistant.status = 'running'
-
-  emit('event', { name: 'message:sent', payload: { taskId: activeTaskId.value, text } })
-
-  const replyText = `您好！检测到当前处于本地静态演示（Demo）模式，后端 API 服务未连接。
-
-这是模拟的 AI 回复：
-- 您提问的内容是：”${text}”
-- 智能小组件包含悬浮触发（Floating）、侧边栏内嵌（Inline）、API 控制等多种集成能力。
-- 接入真实后端服务时，请在引入小组件的 HTML 中指定正确的 \`data-api-base-url\`。
-
-如有其他疑问，请随时提问！`
-
-    const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-    const v2 = assistant._v2state
-    const mockProgressSteps = [
-      { id: 'tool-0', step: '正在解析问题语义...', label: 'text-to-sql' },
-      { id: 'tool-1', step: '正在匹配数据库 Schema...', label: 'text-to-sql' },
-      { id: 'tool-2', step: '正在生成执行 SQL 语句...', label: 'run-sql' },
-      { id: 'tool-3', step: '已成功获取数据，正在整理报表...', label: 'render-chart' },
-    ]
-
-    try {
-      processV2Record(v2, { record_type: 'stream', data: { type: 'message_start', usage: {} } })
-      triggerRef(messages)
-
-      for (let i = 0; i < mockProgressSteps.length; i++) {
-        if (activeTaskId.value !== assistant.task_id) break
-        const { id, step, label } = mockProgressSteps[i]
-        processV2Record(v2, { record_type: 'stream', data: { type: 'content_block_start', index: i, content_block: { type: 'tool_use', id, name: label } } })
-        triggerRef(messages)
-        await delay(500)
-        processV2Record(v2, { record_type: 'stream', data: { type: 'content_block_stop', index: i } })
-        processV2Record(v2, { record_type: 'tool_result', data: { tool_use_id: id, content: `[Demo] 已完成: ${step}` } })
-        triggerRef(messages)
-      }
-
-      const textIdx = mockProgressSteps.length
-      processV2Record(v2, { record_type: 'stream', data: { type: 'content_block_start', index: textIdx, content_block: { type: 'text' } } })
-      for (const char of replyText) {
-        if (activeTaskId.value !== assistant.task_id) break
-        processV2Record(v2, { record_type: 'stream', data: { type: 'content_block_delta', index: textIdx, delta: { type: 'text_delta', text: char } } })
-        triggerRef(messages)
-        await delay(15)
-      }
-      processV2Record(v2, { record_type: 'stream', data: { type: 'content_block_stop', index: textIdx } })
-      processV2Record(v2, { record_type: 'done', data: {} })
-      triggerRef(messages)
-
-      assistant.status = 'success'
-      assistant.finished_at = new Date().toISOString()
-      emit('event', { name: 'message', payload: { id: assistant.id, content: replyText } })
-    } catch (e) {
-      console.error(e)
-    } finally {
-      activeTaskId.value = ''
-      isSubmitting.value = false
-    }
-}
-
-// Track the send, then dispatch to the demo/mock flow or the shared engine.
-const send = async () => {
-  slash.close()
-  const text = inputText.value.trim()
-  if (!text || isBusy.value) return
-  const currentInputSource = inputSource.value
-  inputSource.value = 'typed'
-  try {
-    props.state.track?.('message_send', {
-      input_source: currentInputSource,
-      length: text.length,
-      provider_id: selectedProvider.value,
-      model: selectedModel.value,
-      topic_id: topicId.value || null
-    })
-  } catch (_e) { /* best-effort */ }
-  if (selectedProvider.value === 'mock') {
-    await runMockSend(text)
-  } else {
-    await sendReal()
-  }
-}
-
-const sendPendingOutbound = () => {
-  const text = pendingOutboundMessage.value.trim()
-  if (!text || !canDeliverPendingOutbound.value) return
-  pendingOutboundMessage.value = ''
-  inputText.value = text
-  inputSource.value = 'outbound'
-  void send()
-}
-
-const handleSuggestion = (suggestion) => {
-  if (isBusy.value) return
-  inputText.value = suggestion
-  inputSource.value = 'suggestion'
-  void send()
-}
-
-
-const textareaRef = ref(null)
-
-const resizeTextarea = () => {
-  const el = textareaRef.value
-  if (!el) return
-  el.style.height = 'auto'
-  el.style.height = `${Math.min(el.scrollHeight, 160)}px`
-}
-
-// ── Slash commands ─────────────────────────────────────────────────────────
-// Typing "/" opens a menu of the agent's authoritative SDK slash commands
-// (built-ins + skills + custom commands), fetched from the backend. Selecting
-// one autocompletes the "/<name> " token for the user to send.
-const slashCommands = computed(() => buildCommands(slashCommandNames.value))
-const slash = useSlashCommands({
-  getCommands: () => slashCommands.value,
-  inputText,
-  focusInput: () => nextTick(() => { textareaRef.value?.focus(); resizeTextarea() }),
-})
-
 const loadSlashCommands = async () => {
-  const id = String(agentId.value || '').trim()
-  if (!id || id === 'demo') {
+  const id = agentId.value
+  if (!id || id === 'demo' || demoMode.value || loginRequired.value) {
     slashCommandNames.value = []
     return
   }
   try {
     const data = await api.agentApi.getAgentSlashCommands(id)
+    if (unmounted || loginRequired.value) return
     slashCommandNames.value = Array.isArray(data?.slash_commands) ? data.slash_commands : []
   } catch {
     slashCommandNames.value = []
   }
 }
-
-const onComposerInput = () => {
-  slash.syncFromInput()
-  resizeTextarea()
-}
-
-// Sending clears inputText programmatically, which does not fire the textarea's
-// input event. Re-measure after Vue flushes the empty value so a multiline
-// question cannot leave the composer stuck at its previous height.
-watch(inputText, (value) => {
-  if (!value) nextTick(() => resizeTextarea())
-})
-
-// Enter 发送，Shift + Enter 换行;输入法组合输入期间的回车用于确认候选词,不发送。
-const onComposerKeydown = (event) => {
-  if (slash.handleKeydown(event)) return
-  if (event.key === 'Enter' || event.keyCode === 13) onEnterKey(event)
-}
-
-const onEnterKey = (event) => {
-  if (!isPlainEnterSubmit(event)) return
-  event.preventDefault()
-  send()
-}
-
-// Pin the message list to the latest content while streaming, but only when the
-// user is already near the bottom (same rule as the web's autoScroll).
-const messagesEl = ref(null)
-const autoScroll = ref(true)
-const onMessagesScroll = () => {
-  const el = messagesEl.value
-  if (!el) return
-  autoScroll.value = el.scrollHeight - el.scrollTop - el.clientHeight < 60
-}
-const scrollMessagesToBottom = () => {
-  nextTick(() => {
-    const el = messagesEl.value
-    if (el) el.scrollTop = el.scrollHeight
-  })
-}
-const onMarkdownRendered = () => {
-  if (autoScroll.value) scrollMessagesToBottom()
-}
-watch(
-  () => {
-    const list = messages.value
-    const last = list[list.length - 1]
-    const blocks = last?._v2state?.blocks
-    const tail = blocks?.[blocks.length - 1]
-    return [
-      list.length,
-      last?.id,
-      last?.content?.length || 0,
-      blocks?.length || 0,
-      tail?.content?.length || 0,
-      tail?.status,
-      tail?.output != null,
-      last?._v2state?.status,
-      last?.attachments?.length || 0,
-    ]
-  },
-  () => {
-    if (autoScroll.value) scrollMessagesToBottom()
-  },
-  { flush: 'post' }
-)
-
-watch(
-  () => props.state.draftSignal,
-  (value) => {
-    if (!value || loginRequired.value) return
-    inputText.value = props.state.requestedDraft || ''
-    props.state.requestedDraft = ''
-    props.state.draftSignal = 0
-    inputSource.value = 'outbound'
-    nextTick(() => {
-      resizeTextarea()
-      textareaRef.value?.focus()
-    })
-  },
-  { immediate: true }
-)
-
-watch(
-  () => props.state.outboundMessage,
-  (value) => {
-    const text = String(value || '').trim()
-    if (!text) return
-    pendingOutboundMessage.value = text
-    inputText.value = text
-    emit('consumed-outbound')
-    sendPendingOutbound()
-  }
-)
-
-watch(canDeliverPendingOutbound, (value) => {
-  if (value) sendPendingOutbound()
-})
 
 let topicStatusRefreshTimer = null
 const stopTopicStatusRefresh = () => {
@@ -1114,18 +778,14 @@ const stopTopicStatusRefresh = () => {
   topicStatusRefreshTimer = null
 }
 const refreshTopicStatuses = async () => {
-  if (!hasWorkingTopicRecord.value) {
+  if (!hasWorkingTopicRecord.value || demoMode.value || loginRequired.value) {
     stopTopicStatusRefresh()
     return
   }
-  try {
-    await refreshTopics()
-  } catch {
-    // Keep the current list; the next interval will retry while a topic is marked running.
-  }
+  await refreshTopicsSafe()
 }
 const startTopicStatusRefresh = () => {
-  if (topicStatusRefreshTimer) return
+  if (topicStatusRefreshTimer || demoMode.value) return
   topicStatusRefreshTimer = window.setInterval(() => {
     void refreshTopicStatuses()
   }, TOPIC_STATUS_REFRESH_INTERVAL_MS)
@@ -1218,11 +878,12 @@ watch(
   { deep: true, immediate: true }
 )
 
+// ---- Controller signal bridges ---------------------------------------------
 watch(
   () => props.state.cancelSignal,
   (value) => {
     if (!value) return
-    void cancel()
+    void conversationRef.value?.cancel?.()
   }
 )
 
@@ -1234,17 +895,18 @@ watch(
   }
 )
 
-// The panel is hidden, not unmounted, while minimized: reload the list on reopen as
-// a fresh mount used to.
+// The panel is hidden, not unmounted, while minimized: reload the list on reopen.
 watch(
   () => props.state.isOpen,
   (open, wasOpen) => {
-    if (open && wasOpen === false && !loginRequired.value) void refreshTopics()
+    if (open && wasOpen === false && !loginRequired.value && !demoMode.value) {
+      void refreshTopicsSafe()
+    }
   }
 )
 
-// Opening the panel shows the current topic, so its notice counts as viewed, unless the
-// same open also navigates away (launcher notice, selectConversation, newConversation).
+// Opening the panel shows the current topic, so its notice counts as viewed,
+// unless the same open also navigates away (launcher notice, selectConversation, newConversation).
 watch(
   () => [props.state.isOpen, props.state.selectConversationSignal, props.state.newConversationSignal],
   ([open, selectSignal, newSignal], [wasOpen, prevSelectSignal, prevNewSignal]) => {
@@ -1271,159 +933,39 @@ watch(
 )
 
 onMounted(async () => {
-  document.addEventListener('click', handleToolbarDropdownOutsideClick, true)
   if (loginRequired.value) return
   await loadConfig()
-  if (loginRequired.value) return
-  if (agentId.value && agentId.value !== 'demo') {
+  if (unmounted || loginRequired.value) return
+  if (agentId.value && agentId.value !== 'demo' && !demoMode.value) {
     try {
       const agentProfile = await api.agentApi.getAgent(agentId.value)
-      if (agentProfile?.name) agentName.value = String(agentProfile.name)
-      const questions = Array.isArray(agentProfile?.preset_questions) ? agentProfile.preset_questions.filter(Boolean) : []
-      agentPresetQuestions.value = questions.slice(0, 3)
+      if (!unmounted && !loginRequired.value) {
+        if (agentProfile?.name) agentName.value = String(agentProfile.name)
+        const questions = Array.isArray(agentProfile?.preset_questions)
+          ? agentProfile.preset_questions.filter(Boolean)
+          : []
+        agentPresetQuestions.value = questions.slice(0, 3)
+      }
     } catch {
       // non-fatal, fall back to defaults
     }
     void loadSlashCommands()
   }
-  void loadTopics()
+  if (!demoMode.value) {
+    void loadTopics()
+  }
 })
 
 onBeforeUnmount(() => {
-  document.removeEventListener('click', handleToolbarDropdownOutsideClick, true)
+  unmounted = true
+  sessionEpoch += 1
   stopTopicStatusRefresh()
   if (copyNoticeTimer) window.clearTimeout(copyNoticeTimer)
   if (capsuleTimer) window.clearTimeout(capsuleTimer)
-  abortController.value?.abort()
 })
 </script>
 
 <style scoped>
-.query-msg-attachments {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 10px;
-}
-
-.query-msg-attachment {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  max-width: 320px;
-  padding: 8px 12px;
-  border: 1px solid #e5eaf1;
-  border-radius: 10px;
-  background: #f8fafc;
-  color: #1f2937;
-  font-size: 13px;
-  text-decoration: none;
-}
-
-.query-msg-attachment:hover {
-  background: #eef2f7;
-  border-color: #d4dce6;
-}
-
-.query-msg-attachment-icon {
-  flex: none;
-  color: var(--odw-widget-color, #4a90a4);
-}
-
-.query-msg-attachment-name {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.query-msg-attachment-size {
-  flex: none;
-  font-size: 11px;
-  color: #9aa4b2;
-}
-
-.query-msg-attachment-dl {
-  flex: none;
-  color: #6b7280;
-}
-
-.query-msg-attachment:hover .query-msg-attachment-dl {
-  color: #111827;
-}
-
-.query-user-message-shell {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  max-width: 100%;
-}
-
-.query-message-footer {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 4px;
-  min-height: 24px;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.16s ease;
-}
-
-.query-message-row:hover .query-message-footer,
-.query-message-footer:focus-within {
-  opacity: 1;
-  pointer-events: auto;
-}
-
-.query-message-footer-user {
-  justify-content: flex-end;
-}
-
-.query-message-footer-assistant {
-  justify-content: flex-start;
-}
-
-.query-message-time {
-  font-size: 11px;
-  color: #8a96a8;
-}
-
-.query-message-tool {
-  width: 24px;
-  height: 24px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: #8a96a8;
-  cursor: pointer;
-  transition: background 120ms ease, color 120ms ease;
-}
-
-.query-message-tool svg {
-  width: 14px;
-  height: 14px;
-  stroke-width: 2;
-}
-
-.query-message-tool:hover,
-.query-message-tool.active {
-  background: #eef4ff;
-  color: var(--odw-widget-color, #4A90A4);
-}
-
-.query-message-feedback.active svg {
-  fill: currentColor;
-}
-
-.query-message-feedback-dislike.active {
-  background: #fff1f0;
-  color: #d93025;
-}
-
 .query-copy-toast {
   position: absolute;
   top: 14px;

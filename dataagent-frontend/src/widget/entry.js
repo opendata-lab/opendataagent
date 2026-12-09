@@ -1,4 +1,5 @@
 import { createApp, reactive, watch } from 'vue'
+import { defineAgentConversation } from '@opendataagent/agent-conversation'
 import DataAgentWidget from './DataAgentWidget.vue'
 import { isWidgetLoginRequired, normalizePanelWidth, normalizePermissionMode, parseWidgetConfig, resolveCurrentScript, resolveFullscreenUrl } from './config'
 import { WIDGET_STYLES } from './styles'
@@ -662,6 +663,9 @@ export function installWidget(scriptOrConfig = resolveCurrentScript()) {
     })
   }
 
+  if (typeof customElements !== 'undefined') {
+    defineAgentConversation()
+  }
   const app = createApp(DataAgentWidget, { config, state, emit })
   app.mount(mountPoint)
 

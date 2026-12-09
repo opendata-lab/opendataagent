@@ -18,10 +18,24 @@ vi.mock('@/api/nl2sql', () => ({
   createNl2SqlApiClient: apiMocks.createClient
 }))
 
-/** Poll until the shadow root shows `needle`, rather than guessing tick counts. */
+/** Read text across nested shadow roots (widget outer shadow + conversation inner shadow). */
+const deepShadowText = (root) => {
+  if (!root) return ''
+  let out = root.textContent || ''
+  const children = root.querySelectorAll ? root.querySelectorAll('*') : []
+  for (const el of children) {
+    if (el.shadowRoot) out += deepShadowText(el.shadowRoot)
+  }
+  return out
+}
+
+const findConversation = (host) => host?.shadowRoot?.querySelector('dataagent-conversation') || null
+const findComposerInput = (host) => findConversation(host)?.shadowRoot?.querySelector('.dac-input') || null
+
+/** Poll until the nested shadow roots show `needle`, rather than guessing tick counts. */
 const waitForText = async (root, needle, attempts = 40) => {
   for (let i = 0; i < attempts; i += 1) {
-    if (root.shadowRoot.textContent.includes(needle)) return true
+    if (deepShadowText(root.shadowRoot).includes(needle)) return true
     await flushPromises()
     await new Promise((resolve) => setTimeout(resolve, 0))
     await nextTick()
@@ -56,16 +70,18 @@ describe('installWidget', () => {
 
   it('prefills a closed panel without sending and consumes each draft once', async () => {
     const ctrl = installWidget({ websiteId: 'draft', userId: 'u1', agentId: 'demo' })
-    const root = document.querySelector('[data-odw-widget-root]').shadowRoot
+    const host = document.querySelector('[data-odw-widget-root]')
     const sent = vi.fn()
     ctrl.on('message:sent', sent)
     ctrl.open({ draft: '帮我分析数据表结构' })
     await flushPromises()
     await nextTick()
-    const input = root.querySelector('textarea')
+    const conv = findConversation(host)
+    const input = findComposerInput(host)
+    expect(conv.value).toBe('帮我分析数据表结构')
     expect(input.value).toBe('帮我分析数据表结构')
-    expect(root.activeElement).toBe(input)
-    expect(root.querySelector('.query-user-message-shell')).toBeNull()
+    expect(conv.shadowRoot.activeElement).toBe(input)
+    expect(conv.shadowRoot.querySelector('.dac-message-user')).toBeNull()
     expect(sent).not.toHaveBeenCalled()
     ctrl.open({ draft: '新提示' })
     await nextTick()
@@ -77,22 +93,24 @@ describe('installWidget', () => {
     await nextTick()
     ctrl.open()
     await flushPromises()
-    expect(root.querySelector('textarea').value).toBe('')
+    expect(findComposerInput(host).value).toBe('')
     window.DataAgentWidget.open({ draft: '全局预填' })
     await nextTick()
-    expect(root.querySelector('textarea').value).toBe('全局预填')
+    expect(findComposerInput(host).value).toBe('全局预填')
     expect(sent).not.toHaveBeenCalled()
   })
 
-  it('switches fixed panels without remounting the composer and releases host space', async () => {
+  it('switches fixed panels without remounting the conversation element and releases host space', async () => {
     window.innerWidth = 1440
     const ctrl = installWidget({ agentId: 'demo', panelMode: 'docked-right' })
     const layout = vi.fn()
     ctrl.on('panel-layout', layout)
     ctrl.open({ draft: '保留输入' })
     await flushPromises()
-    const root = document.querySelector('[data-odw-widget-root]').shadowRoot
-    const input = root.querySelector('textarea')
+    const host = document.querySelector('[data-odw-widget-root]')
+    const root = host.shadowRoot
+    const conv = findConversation(host)
+    const input = findComposerInput(host)
     expect(ctrl.getPanelLayout()).toMatchObject({ mode: 'docked-right', width: 440, reservedWidth: 440, side: 'right' })
     expect(root.querySelector('.odw-resize-handle')).toBeNull()
     root.querySelector('[aria-label="面板布局"]').click()
@@ -103,13 +121,15 @@ describe('installWidget', () => {
     items[1].click()
     await nextTick()
     expect(ctrl.getPanelMode()).toBe('docked-left')
-    expect(root.querySelector('textarea')).toBe(input)
+    expect(findConversation(host)).toBe(conv)
+    expect(findComposerInput(host)).toBe(input)
     expect(input.value).toBe('保留输入')
     expect(root.querySelector('.is-docked-left')).toBeTruthy()
     expect(layout).toHaveBeenLastCalledWith(expect.objectContaining({ side: 'left', reservedWidth: 440 }))
     ctrl.setPanelMode('floating')
     await nextTick()
-    expect(root.querySelector('textarea')).toBe(input)
+    expect(findConversation(host)).toBe(conv)
+    expect(findComposerInput(host)).toBe(input)
     expect(root.querySelector('.odw-resize-handle')).toBeTruthy()
     expect(ctrl.setPanelMode('invalid')).toBe(false)
     ctrl.setPanelMode('docked-right')
@@ -120,6 +140,9 @@ describe('installWidget', () => {
     expect(layout).toHaveBeenLastCalledWith(expect.objectContaining({ width: 0, reservedWidth: 0, isOpen: false }))
     expect(ctrl.getPanelMode()).toBe('docked-right')
     ctrl.open()
+    await nextTick()
+    expect(findConversation(host)).toBe(conv)
+    expect(findComposerInput(host).value).toBe('保留输入')
     ctrl.destroy()
     expect(layout).toHaveBeenLastCalledWith(expect.objectContaining({ width: 0, isOpen: false }))
     window.innerWidth = 1024
@@ -211,16 +234,16 @@ describe('installWidget', () => {
 
     const controller = installWidget(script)
     const root = document.querySelector('[data-odw-widget-root]')
+    const sent = vi.fn()
+    controller.on('message:sent', sent)
 
     controller.sendMessage('hello from closed panel')
 
-    // Opening a closed panel mounts the chat, which loads its topic list and
-    // falls back to demo mode — several awaits deep, and how many depends on
-    // how the runner scheduled the file. A fixed tick count passed or failed
-    // according to what else was in the suite; waiting for the text does not.
     await waitForText(root, 'hello from closed panel')
 
-    expect(root.shadowRoot.textContent).toContain('hello from closed panel')
+    expect(sent).toHaveBeenCalledWith(expect.objectContaining({ text: 'hello from closed panel' }))
+    const userBubble = findConversation(root)?.shadowRoot?.querySelector('.dac-message-user .dac-bubble')
+    expect(userBubble?.textContent).toContain('hello from closed panel')
   })
 
   it('opens the built-in ask modal with a mock answer', async () => {
@@ -531,5 +554,44 @@ describe('installWidget', () => {
     expect(shadow.querySelector('.odw-panel__header')).toBeNull()
     expect(shadow.querySelector('.odw-fullscreen-button')).toBeNull()
     controller.destroy()
+  })
+
+  it('isolates drafts, events, and identity headers across two instances on one page', async () => {
+    const a = installWidget({ websiteId: 'site-a', userId: 'alice', agentId: 'demo', projectName: '实例A' })
+    const b = installWidget({ websiteId: 'site-b', userId: 'bob', agentId: 'demo', projectName: '实例B' })
+    const sentA = vi.fn()
+    const sentB = vi.fn()
+    a.on('message:sent', sentA)
+    b.on('message:sent', sentB)
+
+    a.open({ draft: '实例A草稿' })
+    b.open({ draft: '实例B草稿' })
+    await flushPromises()
+    await nextTick()
+
+    const roots = document.querySelectorAll('[data-odw-widget-root]')
+    expect(roots).toHaveLength(2)
+    expect(findComposerInput(roots[0]).value).toBe('实例A草稿')
+    expect(findComposerInput(roots[1]).value).toBe('实例B草稿')
+
+    // Verify each instance created its own API client with its own identity headers
+    const clientHeaders = apiMocks.createClient.mock.calls.map(([opts]) => opts.defaultHeaders)
+    expect(clientHeaders).toContainEqual(expect.objectContaining({
+      'X-DataAgent-Website-Id': 'site-a',
+      'X-DataAgent-User-Id': 'alice',
+    }))
+    expect(clientHeaders).toContainEqual(expect.objectContaining({
+      'X-DataAgent-Website-Id': 'site-b',
+      'X-DataAgent-User-Id': 'bob',
+    }))
+
+    a.sendMessage('只发给A')
+    await waitForText(roots[0], '只发给A')
+    expect(sentA).toHaveBeenCalledWith(expect.objectContaining({ text: '只发给A' }))
+    expect(sentB).not.toHaveBeenCalled()
+    expect(findConversation(roots[1]).shadowRoot.querySelector('.dac-message-user')).toBeNull()
+
+    a.destroy()
+    b.destroy()
   })
 })

@@ -3,13 +3,26 @@ import vue from '@vitejs/plugin-vue'
 import { resolve } from 'path'
 
 export default defineConfig({
-  plugins: [vue()],
+  plugins: [
+    vue({
+      customElement: /packages\/agent-conversation\/src\/.*\.vue$/,
+      template: {
+        compilerOptions: {
+          isCustomElement: (tag) => tag.startsWith('dataagent-')
+        }
+      }
+    })
+  ],
   define: {
     'process.env.NODE_ENV': JSON.stringify('production')
   },
   resolve: {
     alias: {
-      '@': resolve(__dirname, 'src')
+      '@': resolve(__dirname, 'src'),
+      '@opendataagent/agent-conversation': resolve(
+        __dirname,
+        'packages/agent-conversation/src/index.js'
+      )
     }
   },
   build: {
