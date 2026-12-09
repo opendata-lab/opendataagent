@@ -34,10 +34,39 @@ def sandbox_root(monkeypatch, tmp_path: Path):
 def test_save_upload_writes_into_uploads_dir(sandbox_root: Path):
     meta = save_upload("topic_1", "a b!.csv", b"col\n1\n")
 
-    assert meta["rel_path"] == "uploads/a_b_.csv"
+    assert meta["rel_path"] == "uploads/a b.csv"
     assert meta["kind"] == "input"
     assert meta["size"] == 6
-    assert (sandbox_root / "topic_1" / "workspace" / "uploads" / "a_b_.csv").read_bytes() == b"col\n1\n"
+    assert (sandbox_root / "topic_1" / "workspace" / "uploads" / "a b.csv").read_bytes() == b"col\n1\n"
+
+
+def test_save_upload_preserves_unicode_and_spaces(sandbox_root: Path):
+    meta = save_upload("topic_1", "上传 样例.csv", b"col\n1\n")
+
+    assert meta["name"] == "上传 样例.csv"
+    assert meta["rel_path"] == "uploads/上传 样例.csv"
+    assert (sandbox_root / "topic_1" / "workspace" / "uploads" / "上传 样例.csv").read_bytes() == b"col\n1\n"
+
+
+def test_save_upload_strips_traversal_for_unicode_filename(sandbox_root: Path):
+    meta = save_upload("topic_1", "../../报表.xlsx", b"xlsx")
+
+    assert meta["name"] == "报表.xlsx"
+    assert meta["rel_path"] == "uploads/报表.xlsx"
+
+
+def test_save_upload_sanitizes_mixed_separators_and_disallowed_chars(sandbox_root: Path):
+    meta = save_upload("topic_1", r"a/b\c:d*?.csv", b"x")
+
+    assert meta["name"].endswith(".csv")
+    assert meta["name"] == "c_d.csv"
+    assert meta["rel_path"] == "uploads/c_d.csv"
+
+
+def test_save_upload_normalizes_nfd_and_keeps_parentheses(sandbox_root: Path):
+    meta = save_upload("topic_1", "cafe\u0301 (2026).csv", b"x")
+
+    assert meta["name"] == "café (2026).csv"
 
 
 def test_save_upload_dedupes_colliding_names(sandbox_root: Path):
@@ -48,9 +77,58 @@ def test_save_upload_dedupes_colliding_names(sandbox_root: Path):
     assert second["rel_path"] == "uploads/data-1.csv"
 
 
+def test_save_upload_dedupes_colliding_unicode_names(sandbox_root: Path):
+    first = save_upload("topic_1", "上传 样例.csv", b"a")
+    second = save_upload("topic_1", "上传 样例.csv", b"b")
+
+    assert first["rel_path"] == "uploads/上传 样例.csv"
+    assert second["rel_path"] == "uploads/上传 样例-1.csv"
+
+
 def test_save_upload_rejects_blocked_extensions(sandbox_root: Path):
     with pytest.raises(TopicFileError):
         save_upload("topic_1", "evil.sh", b"#!/bin/sh\n")
+    with pytest.raises(TopicFileError):
+        save_upload("topic_1", "脚本.sh", b"#!/bin/sh\n")
+    with pytest.raises(TopicFileError):
+        save_upload("topic_1", "脚本.SH", b"#!/bin/sh\n")
+
+
+def test_save_upload_truncates_long_unicode_and_ascii_names_preserving_suffix(sandbox_root: Path):
+    long_zh = "销售报表" * 40 + ".csv"
+    first = save_upload("topic_1", long_zh, b"1")
+    second = save_upload("topic_1", long_zh, b"2")
+
+    for meta in (first, second):
+        assert meta["name"].endswith(".csv")
+        assert len(meta["name"]) <= 200
+        assert len(meta["name"].encode("utf-8")) <= 255
+    assert second["name"] != first["name"]
+    assert second["name"].endswith("-1.csv")
+
+    long_ascii = "a" * 240 + ".csv"
+    ascii_meta = save_upload("topic_1", long_ascii, b"3")
+    assert ascii_meta["name"].endswith(".csv")
+    assert len(ascii_meta["name"]) == 200
+    assert len(ascii_meta["name"].encode("utf-8")) <= 255
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("", "file"),
+        ("   ", "file"),
+        ("!!!???", "file"),
+        ("...", "file"),
+        ("___", "file"),
+        ("!@#.csv", "file.csv"),
+    ],
+)
+def test_save_upload_falls_back_when_empty_or_only_symbols(sandbox_root: Path, raw: str, expected: str):
+    meta = save_upload("topic_1", raw, b"x")
+
+    assert meta["name"] == expected
+    assert meta["rel_path"] == f"uploads/{expected}"
 
 
 def test_list_files_only_output_and_uploads_tags_kind(sandbox_root: Path):

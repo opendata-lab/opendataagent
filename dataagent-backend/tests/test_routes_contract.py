@@ -1361,3 +1361,41 @@ def test_card_persistence_does_not_block_the_event_loop(monkeypatch):
         return await routes.api_submit_question_answer('task', QuestionAnswerRequest(request_id='q', answers=[]), None)
     assert asyncio.run(run()) == 'recorded'
     assert worker_observed_progress == [True]
+
+
+def test_upload_and_download_unicode_filename_route(monkeypatch, tmp_path: Path):
+    from urllib.parse import quote
+    import core.topic_files as topic_files
+
+    monkeypatch.setattr(
+        topic_files,
+        "resolve_topic_workspace",
+        lambda topic_id: tmp_path / str(topic_id) / "workspace",
+    )
+    client, _store, _coordinator, _submit_calls = _build_client(monkeypatch)
+    with client:
+        topic_id = client.post("/api/v1/nl2sql/topics", json={"title": "中文附件"}).json()["topic_id"]
+        payload = "地区,金额\n华东,100\n".encode("utf-8")
+
+        uploaded = client.post(
+            f"/api/v1/nl2sql/topics/{topic_id}/files",
+            files={"file": ("上传 样例.csv", payload, "text/csv")},
+        )
+        assert uploaded.status_code == 200
+        meta = uploaded.json()
+        assert meta["name"] == "上传 样例.csv"
+        assert meta["rel_path"] == "uploads/上传 样例.csv"
+        assert meta["kind"] == "input"
+
+        encoded_rel_path = "/".join(quote(seg, safe="") for seg in meta["rel_path"].split("/"))
+        downloaded = client.get(
+            f"/api/v1/nl2sql/topics/{topic_id}/files/{encoded_rel_path}",
+            params={"download": 1},
+        )
+        assert downloaded.status_code == 200
+        assert downloaded.content == payload
+        assert f"filename*=utf-8''{quote('上传 样例.csv')}" in downloaded.headers.get("content-disposition", "")
+
+        listed = client.get(f"/api/v1/nl2sql/topics/{topic_id}/files")
+        assert listed.status_code == 200
+        assert [item["rel_path"] for item in listed.json()["files"]] == ["uploads/上传 样例.csv"]

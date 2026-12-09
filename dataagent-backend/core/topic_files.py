@@ -15,6 +15,7 @@ resolution is confined to those directories to prevent traversal/symlink escape.
 import mimetypes
 import os
 import re
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -43,10 +44,65 @@ def _iso(ts: float) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
 
 
+_MAX_FILENAME_CHARS = 200
+_MAX_FILENAME_BYTES = 255
+_MAX_SUFFIX_CHARS = 32
+_MAX_SUFFIX_BYTES = 64
+_ALLOWED_FILENAME_CHARS = frozenset(" _.-()")
+_TRIM_FILENAME_CHARS = " ._-"
+
+
+def _split_stem_suffix(name: str) -> tuple[str, str]:
+    stem, suffix = os.path.splitext(name)
+    if (
+        len(suffix) > 1
+        and " " not in suffix
+        and len(suffix) <= _MAX_SUFFIX_CHARS
+        and len(suffix.encode("utf-8")) <= _MAX_SUFFIX_BYTES
+    ):
+        return stem, suffix
+    return name, ""
+
+
+def _truncate_to_budget(text: str, max_chars: int, max_bytes: int) -> str:
+    if max_chars <= 0 or max_bytes <= 0:
+        return ""
+    out: list[str] = []
+    used_bytes = 0
+    for ch in text:
+        if len(out) >= max_chars:
+            break
+        ch_bytes = len(ch.encode("utf-8"))
+        if used_bytes + ch_bytes > max_bytes:
+            break
+        out.append(ch)
+        used_bytes += ch_bytes
+    return "".join(out)
+
+
+def _fit_filename(stem: str, suffix: str) -> str:
+    max_stem_chars = _MAX_FILENAME_CHARS - len(suffix)
+    max_stem_bytes = _MAX_FILENAME_BYTES - len(suffix.encode("utf-8"))
+    if len(stem) > max_stem_chars or len(stem.encode("utf-8")) > max_stem_bytes:
+        stem = _truncate_to_budget(stem, max_stem_chars, max_stem_bytes).rstrip(_TRIM_FILENAME_CHARS)
+    return f"{stem or 'file'}{suffix}"
+
+
 def _safe_filename(filename: str) -> str:
-    base = os.path.basename(str(filename or "").strip().replace("\\", "/"))
-    base = re.sub(r"[^A-Za-z0-9_.\-]+", "_", base).strip("._-")
-    return base or "file"
+    normalized = unicodedata.normalize("NFC", str(filename or ""))
+    base = os.path.basename(normalized.replace("\\", "/"))
+    cleaned = "".join(
+        ch if (ch.isalnum() or ch in _ALLOWED_FILENAME_CHARS) else "_"
+        for ch in base
+    )
+    cleaned = re.sub(r"_+", "_", cleaned).rstrip(_TRIM_FILENAME_CHARS)
+    if not cleaned:
+        return "file"
+    stem, suffix = _split_stem_suffix(cleaned)
+    stem = stem.strip(_TRIM_FILENAME_CHARS)
+    if not stem and not suffix:
+        return "file"
+    return _fit_filename(stem or "file", suffix)
 
 
 def _file_meta(root: Path, path: Path) -> dict:
@@ -93,10 +149,10 @@ def save_upload(topic_id: str, filename: str, data: bytes) -> dict:
 
     target = uploads / safe_name
     if target.exists():
-        stem, suffix = Path(safe_name).stem, Path(safe_name).suffix
+        stem, suffix = _split_stem_suffix(safe_name)
         counter = 1
         while target.exists():
-            target = uploads / f"{stem}-{counter}{suffix}"
+            target = uploads / _fit_filename(stem, f"-{counter}{suffix}")
             counter += 1
     target.write_bytes(data)
     return _file_meta(root, target)
