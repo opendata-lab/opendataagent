@@ -6,7 +6,7 @@
 
 ## 1. 现状
 
-- 对话组件（`packages/agent-conversation`）在运行中只显示停止按钮，不能发送；用户只能等待或停止后再输入。DataAgent 主站、Widget 和 OntoFoundry 建模页都用这个组件。
+- 对话组件（`packages/agent-conversation`）在运行中只显示停止按钮，不能发送；用户只能等待或停止后再输入。当时 DataAgent 主站和 OntoFoundry 建模页使用该组件；Widget 仍有自己的消息区和输入区，没有接入（2026-12-08 更正，见 [Widget 对话组件统一设计](2026-12-08-widget-conversation-unification-design.md)）。
 - 后端已有 `da_agent_message_queue` 表和增删改、`consume` 接口（主要服务于定时消息），前端没有界面使用，任务结束后也不会自动消费。
 - OntoFoundry 在会话运行中拒绝新消息（`SESSION_RUNNING`，HTTP 409）；运行成功后处理结果期间同样拒绝（`RESULT_PROCESSING`，HTTP 409）。它在转发前给消息加上运行上下文，并在建模会话上记录任务 ID。
 
