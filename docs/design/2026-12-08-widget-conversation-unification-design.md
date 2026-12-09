@@ -1,6 +1,6 @@
 # Widget 对话组件统一设计
 
-日期：2026-12-08。状态：待评审。来源：用户 2026-12-08 决定统一 Widget 与主站对话组件。初稿由 Codex 只读核对代码后起草，Claude 抽查依据。关联计划：[2026-12-08-widget-conversation-unification-plan.md](../plans/2026-12-08-widget-conversation-unification-plan.md)。
+日期：2026-12-08。状态：已实施。来源：用户 2026-12-08 决定统一 Widget 与主站对话组件。初稿由 Codex 只读核对代码后起草，Claude 抽查依据。关联计划：[2026-12-08-widget-conversation-unification-plan.md](../plans/2026-12-08-widget-conversation-unification-plan.md)。
 
 
 ## 现状
