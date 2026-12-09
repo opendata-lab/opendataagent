@@ -110,6 +110,7 @@ function createAxiosClient(baseURL, prefix, timeout, defaultHeaders = {}, onUnau
         ? responseDetail?.code
         : error?.response?.data?.code
       if (responseCode) error.code = String(responseCode)
+      if (error?.response?.status && !error.status) error.status = error.response.status
       error.message = String(responseMessage || error.message || '网络错误')
 
       // 认证 401 交给调用方：SPA 可跳转登录页，Widget 切换到未登录状态。
@@ -131,6 +132,15 @@ export function createNl2SqlApiClient(options = {}) {
   const runtimeRequest = createAxiosClient(baseURL, RUNTIME_PREFIX, timeout, defaultHeaders, onUnauthorized)
   const adminRequest = createAxiosClient(baseURL, ADMIN_PREFIX, timeout, defaultHeaders, onUnauthorized)
   const dataagentRequest = createAxiosClient(baseURL, DATAAGENT_PREFIX, timeout, defaultHeaders, onUnauthorized)
+
+  const buildFetchHttpError = async (response) => {
+    const error = new Error(await extractHttpError(response))
+    error.status = response.status
+    if (response.status === 401 && typeof onUnauthorized === 'function') {
+      onUnauthorized(error)
+    }
+    return error
+  }
 
   const runtimeApi = {
     getConfig() {
@@ -185,7 +195,7 @@ export function createNl2SqlApiClient(options = {}) {
         headers: { ...defaultHeaders }
       })
       if (!response.ok) {
-        throw new Error(await extractHttpError(response))
+        throw await buildFetchHttpError(response)
       }
       return response.text()
     },
@@ -197,7 +207,7 @@ export function createNl2SqlApiClient(options = {}) {
         headers: { ...defaultHeaders }
       })
       if (!response.ok) {
-        throw new Error(await extractHttpError(response))
+        throw await buildFetchHttpError(response)
       }
       return response.blob()
     }
@@ -243,7 +253,7 @@ export function createNl2SqlApiClient(options = {}) {
         }
       )
       if (!response.ok) {
-        throw new Error(await extractHttpError(response))
+        throw await buildFetchHttpError(response)
       }
       if (!response.body) {
         throw new Error('SSE stream body is empty')

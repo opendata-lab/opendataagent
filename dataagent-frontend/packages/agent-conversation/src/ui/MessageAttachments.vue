@@ -29,12 +29,14 @@
           <a
             class="dac-attachment-btn"
             :href="fileUrl(file.relPath)"
+            :data-dac-file-path="file.relPath"
+            :data-dac-file-name="file.name"
             target="_blank"
             rel="noreferrer"
             :download="file.name"
             title="下载"
             aria-label="下载"
-            @click.stop
+            @click.stop="onDownloadClick($event, file)"
           >
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 21h14" /></svg>
           </a>
@@ -46,9 +48,12 @@
         class="dac-attachment"
         part="attachment"
         :href="fileUrl(file.relPath)"
+        :data-dac-file-path="file.relPath"
+        :data-dac-file-name="file.name"
         target="_blank"
         rel="noreferrer"
         :title="'下载 ' + file.name"
+        @click="onDownloadClick($event, file)"
       >
         <svg class="dac-attachment-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><path d="M14 2v6h6" /></svg>
         <span class="dac-attachment-name" part="attachment-name">{{ file.name }}</span>
@@ -68,10 +73,16 @@ const props = defineProps({
   canPreviewFiles: { type: Boolean, default: false },
 })
 
-defineEmits(['preview'])
+const emit = defineEmits(['preview', 'download'])
 
 const canPreview = (file) =>
   props.canPreviewFiles && Boolean(previewKindFor(file?.relPath || file?.name))
+
+const onDownloadClick = (event, file) => {
+  if (!props.canPreviewFiles) return
+  event.preventDefault()
+  emit('download', { relPath: file.relPath, name: file.name })
+}
 
 const formatBytes = (size) => {
   const n = Number(size) || 0

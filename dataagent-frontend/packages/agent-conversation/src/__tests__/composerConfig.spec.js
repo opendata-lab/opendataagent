@@ -611,6 +611,27 @@ describe('after a plan is approved', () => {
     el.remove()
   })
 
+  it('keeps acceptEdits across unrelated composerConfig object refreshes, and restores saved mode on switch', async () => {
+    const transport = { ...planRun(), setPermissionMode: vi.fn(async () => {}) }
+    const el = await mount({ transportFactory: () => transport, composerConfig: { permissionModes: MODES, permissionMode: 'plan' } })
+    await el.sendMessage('建模')
+    await flush()
+
+    await approve(el)
+    expect(picker(el).value).toBe('acceptEdits')
+
+    // Host recomputes composerConfig with a fresh object (e.g. after topic list refresh)
+    el.composerConfig = { permissionModes: MODES, permissionMode: 'plan', suggestions: ['新推荐'] }
+    await settle()
+    expect(picker(el).value).toBe('acceptEdits')
+
+    // Switching to another conversation whose saved mode is also 'plan' restores 'plan'
+    el.endpoint = '/conv/b'
+    await settle()
+    expect(picker(el).value).toBe('plan')
+    el.remove()
+  })
+
   it('keeps the picker when the host does not offer acceptEdits', async () => {
     const transport = planRun()
     const modes = MODES.filter((item) => item.value !== 'acceptEdits')

@@ -244,7 +244,7 @@ is rendered that would silently discard the user's action.
 | `setPermissionMode(mode)` | The permission picker persists the choice, rolling back if the call rejects | The picker still works; the mode only travels with each message |
 | `submitFeedback({ messageId, feedback })` | 👍 / 👎 appear under finished answers; applied optimistically and rolled back if the call rejects | No rating buttons |
 | `uploadFiles(files)` | The composer gets an attach button, upload state, and removable chips; references ride with the next message | No attach button |
-| `readFile(relPath)` | Attachments get **预览** and **下载**: images through a revoked object URL, HTML inside `sandbox=""`, text files as plain text. Saving goes through this too, because a bare link cannot carry auth headers | Attachments stay plain links |
+| `readFile(relPath)` | Attachments get **预览** and **下载**, and workspace links in Markdown, thinking blocks, attachment cards and tool exports download through this method so auth headers apply; images preview through a revoked object URL, HTML inside `sandbox=""`, text files as plain text | Attachments and workspace links stay plain `<a href>` links via `fileUrl` |
 
 `uploadFiles` and message history use the same attachment shape:
 
@@ -317,6 +317,12 @@ All events bubble and compose across Shadow DOM (`bubbles: true, composed: true`
 | `dataagent-ready` | `{}` | Emitted when conversation snapshot finishes loading. |
 | `dataagent-draft-change` | `{ value: string }` | Emitted whenever user edits the input text. |
 | `dataagent-composer-resize` | `{ height: number }` | Reports the composer height in pixels, including attachments and growing input, so a host debug overlay can leave the input accessible. |
+| `dataagent-send-start` | `{ content, settings, attachments, source, endpoint }` | Emitted once when a logical send begins (after `beforeSend` passes; queueing and 409 busy retries do not repeat it). |
+| `dataagent-send-accepted` | `{ taskId, content, settings, attachments, source, endpoint }` | Emitted once the transport accepts a send and returns a `taskId`. |
+| `dataagent-send-end` | `{ accepted, taskId, content, settings, attachments, source, endpoint }` | Emitted when a logical send finishes (accepted or failed/aborted). |
+| `dataagent-queue-change` | `{ count: number, paused: boolean }` | Emitted whenever the in-memory message queue size or paused state changes. |
+| `dataagent-message-copied` | `{ messageId: string, role: string }` | Emitted when a message copy button succeeds. |
+| `dataagent-message-feedback` | `{ messageId: string, feedback: string }` | Emitted when a thumbs up/down rating is persisted (`''` when cleared). |
 | `dataagent-run-change` | `{ taskId: string, status: RunStatus, detail: string }` | Emitted when the task status changes, including live `waiting_permission` / `waiting_input` transitions and their return to `running`. |
 | `dataagent-complete` | `{ taskId: string, status: RunStatus, metadata?: object }` | Emitted when a run reaches terminal status. |
 | `dataagent-error` | `{ code: ErrorCode, message: string, hint?: string }` | Emitted when transport or protocol errors occur. |

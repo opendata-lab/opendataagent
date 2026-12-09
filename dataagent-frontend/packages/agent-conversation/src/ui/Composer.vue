@@ -167,6 +167,7 @@ const props = defineProps({
   config: { type: Object, default: () => ({}) },
   endpointReady: { type: Boolean, default: false },
   ensureEndpoint: { type: Function, default: null },
+  generation: { type: Number, default: 0 },
 })
 const emit = defineEmits(['update:modelValue', 'send', 'cancel', 'settings-change', 'permission-error', 'resize'])
 
@@ -258,15 +259,21 @@ watch(() => [
 
 // The host supplies the conversation's saved mode; switching conversations
 // changes it, and the picker has to follow or it shows the previous one's.
-watch(() => [permissionModes.value, props.config?.permissionMode], ([list, saved]) => {
-  const options = list || []
+// Watch the individual sources (not a newly allocated tuple) so unrelated
+// composerConfig refreshes (like topic-list reloads after a turn finishes) do
+// not overwrite an adopted post-plan mode or an in-session selection.
+const syncPermissionMode = () => {
+  const options = permissionModes.value || []
+  const saved = props.config?.permissionMode
   if (saved && options.some((item) => item.value === saved)) {
     permissionMode.value = saved
     return
   }
   if (options.some((item) => item.value === permissionMode.value)) return
   permissionMode.value = options[0]?.value || ''
-}, { immediate: true })
+}
+
+watch([permissionModes, () => props.config?.permissionMode], syncPermissionMode, { immediate: true })
 
 watch(settings, (value) => emit('settings-change', value), { immediate: true })
 
@@ -288,6 +295,7 @@ const permissionModeLabel = computed(() =>
   permissionModes.value.find((item) => item.value === permissionMode.value)?.label || ''
 )
 
+let permissionChangeSeq = 0
 const onPermissionChange = async (value) => {
   const previous = permissionMode.value
   const next = String(value)
@@ -295,9 +303,12 @@ const onPermissionChange = async (value) => {
 
   const save = unref(transport)?.setPermissionMode
   if (typeof save !== 'function') return
+  const at = props.generation
+  const seq = ++permissionChangeSeq
   try {
     await save(next)
   } catch (error) {
+    if (props.generation !== at || seq !== permissionChangeSeq) return
     permissionMode.value = previous
     emit('permission-error', error)
   }
@@ -314,6 +325,7 @@ const fileRef = ref(null)
 const attachments = ref([])
 const uploading = ref(false)
 const uploadError = ref('')
+let uploadSeq = 0
 
 const onFilesPicked = async (event) => {
   const picked = [...(event.target.files || [])]
@@ -322,18 +334,32 @@ const onFilesPicked = async (event) => {
   event.target.value = ''
   if (!picked.length) return
 
+  const myUploadSeq = ++uploadSeq
+  const genBeforeEnsure = props.generation
   uploading.value = true
   uploadError.value = ''
+  let genAfterEnsure = genBeforeEnsure
   try {
     if (!props.endpointReady) {
-      const address = await props.ensureEndpoint?.({ reason: 'upload', files: picked })
-      if (!address) throw new Error('无法创建会话，文件未上传')
+      const currentSettings = settings.value
+      const context = Object.keys(currentSettings).length
+        ? { reason: 'upload', files: picked, settings: { ...currentSettings } }
+        : { reason: 'upload', files: picked }
+      const address = await props.ensureEndpoint?.(context)
+      if (!address) {
+        // Empty address after a generation bump means the user switched
+        // conversations while creation was in flight — silently drop.
+        if (props.generation !== genBeforeEnsure) return
+        throw new Error('无法创建会话，文件未上传')
+      }
+      genAfterEnsure = props.generation
     }
     const activeTransport = unref(transport)
     if (typeof activeTransport?.uploadFiles !== 'function') {
       throw new Error('当前会话不支持文件上传')
     }
     const uploaded = await activeTransport.uploadFiles(picked)
+    if (props.generation !== genAfterEnsure || myUploadSeq !== uploadSeq) return
     const known = new Set(attachments.value.map((file) => file.relPath))
     for (const file of uploaded || []) {
       if (!file?.relPath || known.has(file.relPath)) continue
@@ -341,9 +367,11 @@ const onFilesPicked = async (event) => {
       known.add(file.relPath)
     }
   } catch (error) {
+    // Discard stale errors from an abandoned endpoint after switching.
+    if (props.generation !== genAfterEnsure) return
     uploadError.value = error?.message || '上传失败'
   } finally {
-    uploading.value = false
+    if (myUploadSeq === uploadSeq) uploading.value = false
   }
 }
 
@@ -415,10 +443,17 @@ const adoptPermissionMode = (mode) => {
 
 defineExpose({
   adoptPermissionMode,
+  syncPermissionMode,
   focus: () => nextTick(() => { inputRef.value?.focus(); autoResize() }),
   getSettings: () => settings.value,
   getAttachments: () => attachments.value,
-  clearAttachments: () => { attachments.value = [] }
+  setAttachments: (list) => { attachments.value = Array.isArray(list) ? [...list] : [] },
+  clearAttachments: () => {
+    uploadSeq += 1
+    attachments.value = []
+    uploading.value = false
+    uploadError.value = ''
+  }
 })
 
 const hasContent = computed(() => Boolean(props.modelValue.trim() || attachments.value.length))

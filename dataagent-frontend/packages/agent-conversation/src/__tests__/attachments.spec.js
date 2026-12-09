@@ -205,4 +205,101 @@ describe('attachments across conversations', () => {
     expect(chips(el)).toHaveLength(0)
     el.remove()
   })
+
+  it('discards an in-flight upload that finishes after switching conversations', async () => {
+    let resolveUpload
+    const uploadFilesA = vi.fn(() => new Promise((resolve) => { resolveUpload = resolve }))
+    const uploadFilesB = vi.fn(async () => [])
+    const el = document.createElement(DEFAULT_TAG)
+    Object.assign(el, {
+      endpoint: '/conv/a',
+      transportFactory: (ep) => makeTransport({ uploadFiles: ep === '/conv/a' ? uploadFilesA : uploadFilesB })
+    })
+    document.body.appendChild(el)
+    await settle()
+
+    const input = el.shadowRoot.querySelector('input[type="file"]')
+    Object.defineProperty(input, 'files', { value: [file('旧会话.csv')], configurable: true })
+    input.dispatchEvent(new Event('change'))
+    await settle()
+
+    // Switch to /conv/b while /conv/a upload is still pending
+    el.endpoint = '/conv/b'
+    await settle()
+
+    // Old upload resolves late -> must NOT appear in /conv/b
+    resolveUpload([{ name: '旧会话.csv', relPath: 'uploads/旧会话.csv' }])
+    await settle()
+
+    expect(chips(el)).toHaveLength(0)
+    el.remove()
+  })
+
+  it('forwards composer permission settings when an upload triggers lazy conversation creation', async () => {
+    const uploadFiles = vi.fn(async (files) => files.map((f) => ({ name: f.name, relPath: `uploads/${f.name}` })))
+    const resolver = vi.fn(async () => 'topic-upload-with-perm')
+    const el = document.createElement(DEFAULT_TAG)
+    Object.assign(el, {
+      endpointResolver: resolver,
+      transportFactory: () => makeTransport({ uploadFiles }),
+      composerConfig: {
+        uploadBeforeConversation: true,
+        permissionModes: [{ value: 'default', label: 'Default' }, { value: 'plan', label: 'Plan' }],
+        permissionMode: 'plan',
+      }
+    })
+    document.body.appendChild(el)
+    await settle()
+
+    const picked = file('plan.csv')
+    await pickFiles(el, [picked])
+
+    expect(resolver).toHaveBeenCalledWith({
+      reason: 'upload',
+      files: [picked],
+      settings: { permission_mode: 'plan' },
+    })
+    expect(chips(el)).toHaveLength(1)
+    el.remove()
+  })
+
+  it('ignores a stale permission mode save rejection after switching conversations', async () => {
+    let rejectPermA
+    const setPermA = vi.fn(() => new Promise((_resolve, reject) => { rejectPermA = reject }))
+    const setPermB = vi.fn(async () => {})
+    const errors = []
+    const el = document.createElement(DEFAULT_TAG)
+    el.addEventListener('dataagent-error', (e) => errors.push(e.detail))
+    Object.assign(el, {
+      endpoint: '/conv/a',
+      transportFactory: (ep) => makeTransport({ setPermissionMode: ep === '/conv/a' ? setPermA : setPermB }),
+      composerConfig: {
+        permissionModes: [{ value: 'default', label: 'Default' }, { value: 'plan', label: 'Plan' }, { value: 'acceptEdits', label: 'Accept edits' }],
+        permissionMode: 'default',
+      }
+    })
+    document.body.appendChild(el)
+    await settle()
+
+    const select = el.shadowRoot.querySelector('[data-control="permission-mode"]')
+    select.value = 'plan'
+    select.dispatchEvent(new Event('change'))
+    await settle()
+
+    // Switch to /conv/b with acceptEdits while /conv/a save is still in flight
+    el.composerConfig = {
+      permissionModes: [{ value: 'default', label: 'Default' }, { value: 'plan', label: 'Plan' }, { value: 'acceptEdits', label: 'Accept edits' }],
+      permissionMode: 'acceptEdits',
+    }
+    el.endpoint = '/conv/b'
+    await settle()
+
+    // Now /conv/a's save rejects -> must NOT revert /conv/b or emit an error
+    rejectPermA(new Error('old permission save failed'))
+    await settle()
+
+    expect(el.shadowRoot.querySelector('[data-control="permission-mode"]').value).toBe('acceptEdits')
+    expect(errors).toEqual([])
+    el.remove()
+  })
 })

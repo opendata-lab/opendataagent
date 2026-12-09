@@ -188,4 +188,120 @@ describe('message queue', () => {
     expect(errors).toEqual([])
     el.remove()
   })
+
+  it('edit restores queued attachments as well as text, and blocks edit when attachments are staged', async () => {
+    const { transport } = makeTransport()
+    transport.uploadFiles = vi.fn(async (files) => files.map((f) => ({ name: f.name, relPath: `uploads/${f.name}` })))
+    const el = mount(transport)
+    const errors = []
+    el.addEventListener('dataagent-error', (event) => errors.push(event.detail))
+    await settle()
+
+    await type(el, '运行中')
+    sendButton(el).click()
+    await settle()
+
+    const fileInput = el.shadowRoot.querySelector('input[type="file"]')
+    const picked = new File(['csv'], '报表.csv', { type: 'text/csv' })
+    Object.defineProperty(fileInput, 'files', { value: [picked], configurable: true })
+    fileInput.dispatchEvent(new Event('change'))
+    await settle()
+    await type(el, '带附件排队')
+    sendButton(el).click()
+    await settle()
+
+    expect(el.shadowRoot.querySelectorAll('.dac-chip')).toHaveLength(0)
+    expect(el.shadowRoot.querySelector('.dac-queue-files')?.textContent).toContain('1 个附件')
+
+    // Stage another file -> edit must be blocked so staged attachment is not lost
+    const staged = new File(['x'], '已选.csv', { type: 'text/csv' })
+    Object.defineProperty(fileInput, 'files', { value: [staged], configurable: true })
+    fileInput.dispatchEvent(new Event('change'))
+    await settle()
+    el.shadowRoot.querySelector('[part~="queue-edit"]').click()
+    await settle()
+    expect(errors.some((e) => e.code === 'QUEUE_EDIT_BLOCKED')).toBe(true)
+    expect(queueTexts(el)).toEqual(['带附件排队'])
+
+    // Remove staged file -> edit now restores BOTH text and queued attachment
+    el.shadowRoot.querySelector('.dac-chip-remove').click()
+    await settle()
+    el.shadowRoot.querySelector('[part~="queue-edit"]').click()
+    await settle()
+
+    expect(queueTexts(el)).toEqual([])
+    expect(el.value).toBe('带附件排队')
+    expect([...el.shadowRoot.querySelectorAll('.dac-chip-name')].map((n) => n.textContent)).toEqual(['报表.csv'])
+    el.remove()
+  })
+
+  it('立即 cancels the running task and waits for its terminal status before sending the chosen item', async () => {
+    const { transport, end } = makeTransport()
+    // cancelRun only accepts cancellation (status stays running until stream terminal arrives)
+    transport.cancelRun = vi.fn(async ({ taskId }) => ({ taskId, status: 'running', detail: '' }))
+    const el = mount(transport)
+    await settle()
+
+    await type(el, '开始')
+    sendButton(el).click()
+    await settle()
+    for (const text of ['甲', '乙']) {
+      await type(el, text)
+      sendButton(el).click()
+      await settle()
+    }
+
+    el.shadowRoot.querySelectorAll('[part~="queue-send-now"]')[1].click()
+    await settle()
+
+    // Cancel was sent, but since t-1 has not reached terminal yet, 乙 must wait!
+    expect(transport.cancelRun).toHaveBeenCalledWith({ taskId: 't-1' })
+    expect(sentContents(transport)).toEqual(['开始'])
+
+    // Once t-1 reaches terminal cancelled, 乙 is dispatched next and 甲 remains queued
+    end('t-1', 'cancelled')
+    await settle()
+    expect(sentContents(transport)).toEqual(['开始', '乙'])
+    expect(queueTexts(el)).toEqual(['甲'])
+    el.remove()
+  })
+
+  it('preserves the next queued run messages when the previous run terminal refresh resolves late', async () => {
+    const { transport, end } = makeTransport()
+    let releaseRefresh
+    transport.loadConversation
+      .mockResolvedValueOnce({ messages: [], run: null })
+      .mockImplementationOnce(() => new Promise((resolve) => { releaseRefresh = resolve }))
+    const el = mount(transport)
+    await settle()
+
+    await type(el, '第一条')
+    sendButton(el).click()
+    await settle()
+    await type(el, '第二条')
+    sendButton(el).click()
+    await settle()
+
+    // End t-1 -> refreshMessages for t-1 starts AND flushQueue starts t-2
+    end('t-1', 'finished')
+    await settle()
+    expect(sentContents(transport)).toEqual(['第一条', '第二条'])
+    expect(el.shadowRoot.textContent).toContain('第二条')
+
+    // Now t-1's late refresh resolves (even with 4 messages!) -> must NOT clobber t-2's live messages
+    releaseRefresh({
+      messages: [
+        { id: 'u1-persisted', role: 'user', content: '第一条' },
+        { id: 'a1-persisted', role: 'assistant', taskId: 't-1', content: '第一条完成', attachments: [{ name: 'out.csv', relPath: 'output/out.csv' }] },
+        { id: 'u2-stale', role: 'user', content: '第二条' },
+        { id: 'a2-stale', role: 'assistant', taskId: 't-2', content: '' },
+      ],
+      run: { taskId: 't-1', status: 'finished', detail: '' }
+    })
+    await settle()
+
+    expect(el.shadowRoot.textContent).toContain('第二条')
+    expect(el.shadowRoot.querySelector('.dac-attachment-name')?.textContent).toContain('out.csv')
+    el.remove()
+  })
 })

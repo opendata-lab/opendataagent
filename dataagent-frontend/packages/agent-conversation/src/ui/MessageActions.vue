@@ -75,7 +75,7 @@ const props = defineProps({
   canRate: { type: Boolean, default: false },
 })
 
-defineEmits(['feedback'])
+const emit = defineEmits(['feedback', 'copied', 'copy-error'])
 
 const copied = ref(false)
 let resetTimer = null
@@ -100,9 +100,9 @@ const copy = async () => {
     copied.value = true
     if (resetTimer) clearTimeout(resetTimer)
     resetTimer = setTimeout(() => { copied.value = false }, 1500)
-  } catch {
-    // A denied clipboard is the browser's decision, not a conversation error;
-    // the text stays selectable either way.
+    emit('copied', { messageId: String(props.message?.id || ''), role: String(props.message?.role || '') })
+  } catch (error) {
+    emit('copy-error', error)
   }
 }
 </script>

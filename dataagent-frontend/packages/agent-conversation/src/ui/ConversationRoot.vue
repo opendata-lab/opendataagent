@@ -11,9 +11,12 @@
       :activity-label="activityLabel"
       @decide="onDecide"
       @answer="onAnswer"
-      @retry="(message) => conversation.retry(message, { settings, clearDraft: false }, send)"
+      @retry="(message) => conversation.retry(message, { settings, clearDraft: false, source: 'retry' }, send)"
       @feedback="({ message, value }) => conversation.submitFeedback(message, value)"
       @preview="(file) => { previewFile = file }"
+      @download="downloadFile"
+      @copied="(detail) => emit({ name: 'message-copied', detail })"
+      @copy-error="() => emit({ name: 'error', detail: { code: 'COPY_FAILED', message: '复制失败，请手动复制' } })"
     >
       <template #empty><slot name="empty">暂无消息</slot></template>
     </MessageList>
@@ -35,7 +38,7 @@
         class="dac-suggestion"
         part="suggestion"
         :disabled="disabled || !hasConfiguredModel"
-        @click="send(text)"
+        @click="send(text, { source: 'suggestion' })"
       >{{ text }}</button>
     </div>
 
@@ -49,6 +52,7 @@
       :config="composerConfig"
       :endpoint-ready="endpointApi.ready.value"
       :ensure-endpoint="endpointApi.ensure"
+      :generation="endpointApi.generation.value"
       @update:modelValue="onDraft"
       @send="onComposerSend"
       @cancel="conversation.cancel"
@@ -84,6 +88,7 @@ import QueuePanel from './QueuePanel.vue'
 import { useEndpoint } from '../core/useEndpoint.js'
 import { useConversation } from '../core/useConversation.js'
 import { TERMINAL_RUN_STATUSES } from '../core/runStatus.js'
+import { downloadBlob } from '../utils/fileDownload.js'
 
 const props = defineProps({
   endpoint: { type: String, default: '' },
@@ -139,9 +144,10 @@ const endpointApi = useEndpoint({
   onReset: (reason) => {
     previewFile.value = null
     // Files staged for a message belong to the conversation they were staged
-    // in. The shell used to clear them on every switch; that responsibility
-    // moved here with the composer.
-    composerRef.value?.clearAttachments?.()
+    // in. Keep them on lazy creation ('resolve'), because the upload itself
+    // may have triggered the creation.
+    if (reason !== 'resolve') composerRef.value?.clearAttachments?.()
+    if (reason === 'switch') composerRef.value?.syncPermissionMode?.()
     // Queued messages belong to the conversation they were written in.
     clearQueue()
     conversation.reset()
@@ -206,6 +212,21 @@ provide('agentConversationTransport', endpointApi.transport)
 const canRate = computed(() => typeof endpointApi.transport.value?.submitFeedback === 'function')
 const canPreviewFiles = computed(() => typeof endpointApi.transport.value?.readFile === 'function')
 
+const downloadFile = async (file) => {
+  const activeTransport = endpointApi.transport.value
+  const relPath = String(file?.relPath || '')
+  if (!relPath || typeof activeTransport?.readFile !== 'function') return
+  const filename = String(file?.name || relPath.split('/').pop() || 'download')
+  try {
+    const blob = await activeTransport.readFile(relPath)
+    downloadBlob(blob, filename)
+  } catch (error) {
+    if (!disposed) {
+      emit({ name: 'error', detail: { code: 'FILE_DOWNLOAD_FAILED', message: `下载失败: ${error?.message || error}` } })
+    }
+  }
+}
+
 const onDraft = (value) => {
   conversation.draft.value = value
   emit({ name: 'draft-change', detail: { value } })
@@ -223,7 +244,20 @@ async function send(content, options = {}) {
   const attachments = options.attachments ?? composerRef.value?.getAttachments?.() ?? []
   const activeSettings = options.settings ?? settings
   if (!messageContent.trim() && !attachments.length) return false
+  const source = String(options.source || 'api')
+  const emitStart = options._emitStart !== false
+  const emitEndOnBusy = options._emitEndOnBusy !== false
   preparing.value = true
+  let startedEmitted = false
+  let acceptedTaskId = ''
+  let outcome = false
+  const sendDetail = () => ({
+    content: messageContent.trim(),
+    settings: { ...(activeSettings || {}) },
+    attachments: [...attachments],
+    source,
+    endpoint: endpointApi.resolved.value,
+  })
   try {
     if (typeof props.beforeSend === 'function') {
       const allowed = await props.beforeSend({ content: messageContent, settings: activeSettings, attachments })
@@ -233,18 +267,35 @@ async function send(content, options = {}) {
       await nextTick()
     }
     if (disposed) return false
+    if (emitStart) {
+      startedEmitted = true
+      emit({ name: 'send-start', detail: sendDetail() })
+    }
     if (!endpointApi.ready.value) {
       const address = await endpointApi.ensure({ reason: 'send', content: messageContent, settings: activeSettings })
       if (!address || disposed) return false
     }
-    const sent = await conversation.send(messageContent, { ...options, settings: activeSettings, attachments })
-    if (sent && options.attachments === undefined) composerRef.value?.clearAttachments?.()
+    const sent = await conversation.send(messageContent, {
+      ...options,
+      settings: activeSettings,
+      attachments,
+      onAccepted: (started) => {
+        acceptedTaskId = String(started?.taskId || '')
+        emit({ name: 'send-accepted', detail: { ...sendDetail(), taskId: acceptedTaskId } })
+      },
+    })
+    outcome = sent
+    if (sent === true && options.attachments === undefined) composerRef.value?.clearAttachments?.()
     return sent
   } catch (error) {
     if (!disposed) emit({ name: 'error', detail: { code: 'SEND_PREPARATION_FAILED', message: error?.message || '无法提交消息' } })
     return false
   } finally {
     preparing.value = false
+    const shouldEmitEnd = !disposed && (startedEmitted || !emitStart) && (outcome !== 'busy' || emitEndOnBusy)
+    if (shouldEmitEnd) {
+      emit({ name: 'send-end', detail: { ...sendDetail(), accepted: outcome === true, taskId: acceptedTaskId } })
+    }
   }
 }
 
@@ -262,38 +313,50 @@ let queueSeq = 0
 // while it processes a result), so a queued send retries for ~20s first.
 const BUSY_RETRY_DELAYS_MS = [1000, 2000, 4000, 6000, 8000]
 
+function emitQueueChange() {
+  if (disposed) return
+  emit({ name: 'queue-change', detail: { count: queue.value.length, paused: queuePaused.value } })
+}
+
 function clearQueue() {
+  const hadItems = queue.value.length > 0 || queuePaused.value
   queue.value = []
   queuePaused.value = false
   sendNowPending = false
+  if (hadItems) emitQueueChange()
 }
 
 function onComposerSend() {
-  if (!conversation.isActive.value) return send()
+  if (!conversation.isActive.value) return send(undefined, { source: 'composer' })
   const content = String(conversation.draft.value)
   const attachments = [...(composerRef.value?.getAttachments?.() ?? [])]
   if (!content.trim() && !attachments.length) return false
-  queue.value = [...queue.value, { id: `queued-${++queueSeq}`, content, attachments, settings: { ...settings } }]
+  queue.value = [...queue.value, { id: `queued-${++queueSeq}`, content, attachments, settings: { ...settings }, source: 'composer' }]
+  emitQueueChange()
   onDraft('')
   composerRef.value?.clearAttachments?.()
   return true
 }
 
 function removeQueued(id) {
-  queue.value = queue.value.filter((item) => item.id !== id)
+  const next = queue.value.filter((item) => item.id !== id)
+  if (next.length === queue.value.length) return
+  queue.value = next
   if (!queue.value.length) queuePaused.value = false
+  emitQueueChange()
 }
 
 function editQueued(id) {
   const item = queue.value.find((entry) => entry.id === id)
   if (!item) return
-  // Never overwrite something the user is typing.
-  if (conversation.draft.value.trim()) {
+  // Never overwrite something the user is typing or has staged.
+  if (conversation.draft.value.trim() || (composerRef.value?.getAttachments?.()?.length || 0) > 0) {
     emit({ name: 'error', detail: { code: 'QUEUE_EDIT_BLOCKED', message: '请先发送或清空输入框，再编辑排队的消息' } })
     return
   }
   removeQueued(id)
   onDraft(item.content)
+  if (item.attachments?.length) composerRef.value?.setAttachments?.(item.attachments)
   composerRef.value?.focus?.()
 }
 
@@ -302,6 +365,7 @@ function sendQueuedNow(id) {
   if (!item) return
   queue.value = [item, ...queue.value.filter((entry) => entry !== item)]
   queuePaused.value = false
+  emitQueueChange()
   if (conversation.isActive.value) {
     sendNowPending = true
     conversation.cancel()
@@ -316,25 +380,50 @@ async function flushQueue() {
   if (flushing || !queue.value.length || conversation.isActive.value) return
   flushing = true
   sendNowPending = false
+  let startedBusyItem = null
   try {
     const item = queue.value[0]
     for (let attempt = 0; attempt <= BUSY_RETRY_DELAYS_MS.length; attempt += 1) {
-      if (disposed || queue.value[0] !== item) return
+      if (disposed || queue.value[0] !== item) {
+        if (!disposed && startedBusyItem) {
+          emit({
+            name: 'send-end',
+            detail: {
+              content: String(startedBusyItem.content || '').trim(),
+              settings: { ...(startedBusyItem.settings || {}) },
+              attachments: [...(startedBusyItem.attachments || [])],
+              source: String(startedBusyItem.source || 'composer'),
+              endpoint: endpointApi.resolved.value,
+              accepted: false,
+              taskId: '',
+            },
+          })
+        }
+        return
+      }
       const last = attempt === BUSY_RETRY_DELAYS_MS.length
       const result = await send(item.content, {
         attachments: item.attachments,
         settings: item.settings,
         clearDraft: false,
         quietBusy: !last,
+        source: item.source || 'composer',
+        _emitStart: attempt === 0,
+        _emitEndOnBusy: last,
       })
       if (result === true) {
+        startedBusyItem = null
         queue.value = queue.value.filter((entry) => entry !== item)
+        emitQueueChange()
         return
       }
       if (result !== 'busy') {
+        startedBusyItem = null
         queuePaused.value = true
+        emitQueueChange()
         return
       }
+      startedBusyItem = item
       await wait(BUSY_RETRY_DELAYS_MS[attempt])
     }
   } finally {
@@ -346,9 +435,11 @@ watch(() => conversation.run.value?.status, (status) => {
   if (!TERMINAL_RUN_STATUSES.has(status) || !queue.value.length) return
   if (status === 'finished' || sendNowPending) {
     queuePaused.value = false
+    emitQueueChange()
     flushQueue()
   } else {
     queuePaused.value = true
+    emitQueueChange()
   }
 })
 
@@ -368,7 +459,7 @@ onBeforeUnmount(() => { disposed = true; conversation.stopStream() })
 
 defineExpose({
   reload: () => endpointApi.reload(),
-  sendMessage: (content, options) => send(content, options),
+  sendMessage: (content, options) => send(content, { source: 'api', ...(options || {}) }),
   cancel: () => conversation.cancel(),
   focus: () => composerRef.value?.focus(),
   focusMessage: (messageId) => messageListRef.value?.focusMessage(messageId),

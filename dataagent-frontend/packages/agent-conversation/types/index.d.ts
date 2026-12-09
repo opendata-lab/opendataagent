@@ -182,16 +182,20 @@ export type StreamItem =
   | { type: 'event'; seqId: number; event: unknown }
   | { type: 'terminal'; run: RunRef }
 
+export type SendSource = 'composer' | 'suggestion' | 'retry' | 'api' | (string & {})
+
 export interface SendOptions {
   /** Opaque to the SDK; forwarded to the transport and echoed back on completion. */
   metadata?: Record<string, unknown>
   /** Clear the composer after a successful send. Defaults to true. */
   clearDraft?: boolean
+  /** Host-supplied origin label echoed on `dataagent-send-*` events. Defaults to `'api'`. */
+  source?: SendSource
 }
 
 export type EndpointResolveContext =
   | { reason: 'send'; content: string; settings?: ComposerSettings }
-  | { reason: 'upload'; files: File[] }
+  | { reason: 'upload'; files: File[]; settings?: ComposerSettings }
 
 export interface ConversationTransport {
   loadConversation(): Promise<ConversationSnapshot>
@@ -345,10 +349,24 @@ export type AgentConversationSlot =
   | "composer-actions"
   | "composer-toolbar";
 
+export interface SendObservationDetail {
+  content: string
+  settings: ComposerSettings
+  attachments: ConversationAttachment[]
+  source: SendSource
+  endpoint: string
+}
+
 export interface AgentConversationEventMap {
   'dataagent-ready': CustomEvent<Record<string, never>>
   'dataagent-draft-change': CustomEvent<{ value: string }>
   'dataagent-composer-resize': CustomEvent<{ height: number }>
+  'dataagent-send-start': CustomEvent<SendObservationDetail>
+  'dataagent-send-accepted': CustomEvent<SendObservationDetail & { taskId: string }>
+  'dataagent-send-end': CustomEvent<SendObservationDetail & { accepted: boolean; taskId: string }>
+  'dataagent-queue-change': CustomEvent<{ count: number; paused: boolean }>
+  'dataagent-message-copied': CustomEvent<{ messageId: string; role: string }>
+  'dataagent-message-feedback': CustomEvent<{ messageId: string; feedback: string }>
   'dataagent-run-change': CustomEvent<{ taskId: string; status: RunStatus; detail: string }>
   'dataagent-complete': CustomEvent<{
     taskId: string
@@ -366,6 +384,10 @@ export interface AgentConversationEventMap {
 
 export type ErrorCode =
   | 'SEND_PREPARATION_FAILED'
+  | 'PERMISSION_MODE_FAILED'
+  | 'QUEUE_EDIT_BLOCKED'
+  | 'COPY_FAILED'
+  | 'FILE_DOWNLOAD_FAILED'
   | 'transport_unreachable'
   | 'conversation_unavailable'
   | 'stream_interrupted'

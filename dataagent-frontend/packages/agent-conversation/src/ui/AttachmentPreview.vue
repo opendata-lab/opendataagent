@@ -33,6 +33,7 @@
 <script setup>
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { previewKindFor } from '../core/previewKind.js'
+import { downloadBlob } from '../utils/fileDownload.js'
 
 const props = defineProps({
   file: { type: Object, required: true },
@@ -45,6 +46,8 @@ const loading = ref(false)
 const error = ref('')
 const objectUrl = ref('')
 const text = ref(null)
+let loadSeq = 0
+let unmounted = false
 
 const path = computed(() => String(props.file?.relPath || props.file?.name || ''))
 const kind = computed(() => previewKindFor(path.value))
@@ -58,6 +61,7 @@ const release = () => {
 }
 
 const load = async () => {
+  const seq = ++loadSeq
   release()
   error.value = ''
   if (!kind.value) {
@@ -66,32 +70,37 @@ const load = async () => {
   }
 
   loading.value = true
+  const reader = props.readFile
+  const targetPath = path.value
+  const targetKind = kind.value
   try {
-    const blob = await props.readFile(path.value)
-    if (kind.value === 'image') {
+    const blob = await reader(targetPath)
+    if (unmounted || seq !== loadSeq) return
+    if (targetKind === 'image') {
       objectUrl.value = URL.createObjectURL(blob)
     } else {
-      text.value = await blob.text()
+      const content = await blob.text()
+      if (unmounted || seq !== loadSeq) return
+      text.value = content
     }
   } catch (cause) {
+    if (unmounted || seq !== loadSeq) return
     error.value = cause?.message || '预览加载失败'
   } finally {
-    loading.value = false
+    if (!unmounted && seq === loadSeq) loading.value = false
   }
 }
 
 /** Save the file, fetching it through the transport so auth headers apply. */
 const download = async () => {
+  const reader = props.readFile
+  const targetPath = path.value
+  const filename = String(props.file?.name || targetPath.split('/').pop() || 'download')
   try {
-    const blob = await props.readFile(path.value)
-    const url = URL.createObjectURL(blob)
-    const anchor = document.createElement('a')
-    anchor.href = url
-    anchor.download = String(props.file?.name || path.value.split('/').pop() || 'download')
-    anchor.click()
-    URL.revokeObjectURL(url)
+    const blob = await reader(targetPath)
+    downloadBlob(blob, filename)
   } catch (cause) {
-    error.value = cause?.message || '下载失败'
+    if (!unmounted) error.value = cause?.message || '下载失败'
   }
 }
 
@@ -99,7 +108,11 @@ watch(path, load, { immediate: true })
 
 // An object URL holds its blob alive until revoked; closing enough previews
 // without this is a straightforward way to leak a session's worth of images.
-onBeforeUnmount(release)
+onBeforeUnmount(() => {
+  unmounted = true
+  loadSeq += 1
+  release()
+})
 </script>
 
 <style>
