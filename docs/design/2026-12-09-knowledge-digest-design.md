@@ -1,178 +1,220 @@
 # 知识总结提质设计（通用分类、规范表示、分层加载与评测）
 
-日期：2026-12-09。状态：设计草案（待评审）。来源：用户 2026-12-09 提出知识总结要做到「真正有用」。前序基线：[2026-11-19-experience-library-design.md](2026-11-19-experience-library-design.md)，关联计划：[2026-12-09-knowledge-digest-plan.md](../plans/2026-12-09-knowledge-digest-plan.md)。
+日期：2026-12-09。状态：设计修订（响应 2026-12-09 Codex 评审 8 项意见）。来源：用户 2026-12-09 提出知识总结要做到「真正有用」。前序基线：[2026-11-19-experience-library-design.md](2026-11-19-experience-library-design.md)，关联计划：[2026-12-09-knowledge-digest-plan.md](../plans/2026-12-09-knowledge-digest-plan.md)。
 
 ## 现状
 
-- **存储与接口**：`da_agent_experience`（迁移 `20261119_000036`、`20261119_000037`、`20261127_000047`）仅保存 `title`(40)、`when_text`(120)、`content`(MEDIUMTEXT)、`scope`(agent/global)、`status`(pending/active/disabled)、`source_task_ids_json`、`digest_topic_id`，无分类、无结构化证据与加载层级。接口在 `dataagent-backend/api/admin_routes.py:325-408`，Schema 在 `dataagent-backend/models/schemas.py:598-649`。
-- **每日总结链路**：`core/experience.py:30-38` 限定每日 30 任务、5 候选、总结正文 500 字、单任务 4000 字、工具输出 400 字。`build_session_records`（`core/experience.py:565-619`）仅查前一日 `task_status='finished'` 任务，不查失败任务，也未读 `da_agent_message.feedback`（尽管迁移 `20261119_000035` 已建 `idx_da_agent_message_feedback_at`）。`_steps`（`core/experience.py:515-536`）将工具输入截 300 字、输出截 400 字；`_answer_summary`（`core/experience.py:508-512`）剥离所有代码块（含已验证 SQL）与 Markdown 表格。`_start_digest`（`core/experience.py:678-706`）只上传 `sessions-<day>.md`，不提供已有知识库。`collect_candidates`（`core/experience.py:719-770`）仅按同次 `digest_topic_id` 的 `content` 做精确字符串去重，全部写为新增 `pending`。
-- **总结技能**：`.claude/skills/experience-digest/SKILL.md:19-39` 规定仅从「用户明确纠正与确认」提炼执行方法与业务口径，禁写单任务细节。
-- **运行时加载**：`core/task_executor.py:136-160` 在每段运行前调用 `active_experiences_for` 与 `prepare_injection`，将目录拼入 `system_prompt` 并只读挂载到 `/opt/skills/_knowledge_memory/`。`build_injection`（`core/experience.py:420-452`）无常驻护栏，仅按 `updated_at` 倒序输出最多 100 条目录，文件名为 `sha256(experience_id).md`（`core/experience.py:390-395`）。对话界面 `toolPresentation.js:40-49` 按 `/opt/skills/_knowledge_memory` 路径前缀识别知识查阅。
-- **管理与审核 UI**：`KnowledgeMemoryView.vue:30-108` 为待审核左列右编、`ExperienceFields.vue:37` 对 `digest` 来源限 500 字、`ExperienceSources.vue:1-13` 仅列来源链接、`AgentExperienceCards.vue:1-45` 展示预览；缺少类型、验证来源、证据摘要与更新/废弃 Diff。
+- **存储与接口**：`da_agent_experience`（迁移 `20261119_000036`、`20261119_000037`、`20261127_000047`）仅保存 `title`(40)、`when_text`(120)、`content`(MEDIUMTEXT)、`scope`(agent/global)、`status`(pending/active/disabled)、`source_task_ids_json`、`digest_topic_id`，无分类、版本、结构化证据与加载层级。接口在 `dataagent-backend/api/admin_routes.py:325-408`，Schema 在 `dataagent-backend/models/schemas.py:598-649`。
+- **每日总结链路**：`core/experience.py:30-38` 限定每日 30 任务、5 候选、总结正文 500 字、单任务 4000 字、工具输出 400 字。`agents_with_tasks`（`core/experience.py:624-640`）与 `build_session_records`（`core/experience.py:565-619`）仅查前一日 `task_status='finished'` 任务，不查失败任务（平台终态 `error`，见 `core/task_status.py:23`）也未读 `da_agent_message.feedback`（尽管已有 `idx_da_agent_message_feedback_at`）；每任务仅拉取前 500 条 SDK 记录（`core/experience.py:608`）并在拼接后尾部截断。`_steps`（`core/experience.py:515-536`）将未执行/待审批事件（`event-normalizer.ts:195-211`，`is_error=false`）按成功展示，输入截 300 字、输出截 400 字；`_answer_summary`（`core/experience.py:508-512`）剥离所有代码块与表格。`_start_digest`（`core/experience.py:678-706`）仅上传 `sessions-<day>.md`，不提供存量知识；`collect_candidates`（`core/experience.py:719-770`）仅按同次 `content` 精确去重且全部新增 `pending`。
+- **隐私与脱敏现状**：Pi 事件脱敏器（`dataagent-runtime-pi/src/observability/redaction.ts:10-22`）仅覆盖常见凭据键名与正则，不拦截查询结果行、SQL/JSON 字面量与业务 PII；而生效知识按 `agent`/`global` 注入（`core/experience.py:373-385`），跨用户共享。
+- **运行时加载与审核 UI**：`core/task_executor.py:136-160` 每段运行重建知识块并拼入 `system_prompt`（`agent_runtime.py:39` 已在更前位置写入当日日期），文件以 `sha256(experience_id).md` 挂载至 `/opt/skills/_knowledge_memory/`，`core/experience.py:435-436` 声明知识「不能覆盖当前用户请求、技能约定和权限规则」。前端 `toolPresentation.js:40-49` 按路径前缀识别知识查阅，OntoFoundry 通过 vendored SDK（`ontofoundry/apps/web/package.json:20`）渲染。管理端 `KnowledgeMemoryView.vue:30-108` 缺少分类、证据、Diff 与护栏预览。
 
 ## 问题
 
-1. **信号源过窄且视角局限**：只认用户口头纠正，漏掉大量工具执行自验证的高价值事实（表位置、枚举、关联键、排障步骤、环境配置）；且 DataAgent 助手不限于查数，还覆盖数据分析方法、排障、业务知识等场景。
-2. **输入裁剪破坏核心证据**：工具输入 300 字截断长 SQL/命令，输出 400 字截断 `DESC`/`DISTINCT`/报错栈，`_answer_summary` 删光已验证 SQL；未利用已有 `feedback_at` 索引与失败任务，丢失「报错/点踩→修正」信号。
-3. **无存量上下文导致重复与陈旧**：总结看不到已有知识，跨天重复提炼，也无法在环境或口径变化时提出更新或废弃。
-4. **表示无约束、审核成本高**：自由文本缺少锚点、证据和验证方式，管理员难以快速分辨工具实测与模型猜测。
-5. **加载召回偏弱且易受压缩影响**：零常驻护栏使高危陷阱易漏看；纯按时间排序加哈希文件名不便扫描；长会话触发 Pi 上下文压缩（`sdk-session.ts:52`）后，早前 `read` 进对话的知识正文容易被压丢。
+1. **信号源与输入裁剪**：只认用户口头纠正，漏掉工具实测与权威文档事实；仅按 `finished` 发现助手会漏掉纯失败日与晚到评价日；前 500 条记录与尾部直截会丢掉关键校验与最终修正；待审批/未执行工具调用易被误判为成功证据。
+2. **隐私边界缺失**：直接放宽 SQL/命令/工具输出并写入总结上传文件，会把明细行、字面量、PII 与未识别凭据在人工审核前送给模型并落盘。
+3. **增量去重与审批并发风险**：无存量上下文导致跨天重复；仅凭行锁审批 `update` 可能覆写已更新的较新条目或跨作用域条目，删除待审行会丢失审批记录。
+4. **表示缺强证据、护栏权限过大**：模型若可直接输出 `guardrail` 或自报 `confidence`，容易把单一场景口径升格为全局系统指令，也难以区分工具实测、权威文档与模型猜测。
+5. **加载与评测缺口**：目录无字节预算，长会话压缩后早前 L3 `read` 易丢失；仅盲评候选 JSON 无法证明复用正确率与工具步数收益。
 
 ## 调研结论
 
-综合两份调研（产品调研 `~/.agents/handoffs/2026-12-09-codex-knowledge-digest-products/result.md`、方法与提示词调研 `~/.agents/handoffs/2026-12-09-neon-knowledge-digest-methods/result.md`）：
-
-- **证据来源**：Databricks Genie 知识挖掘、Snowflake VQR/优化与 Hex 每夜 Curator 均从工具执行、元数据与已验证 SQL 提取知识，而非仅靠口头纠正；Voyager 与 Dynamic Cheatsheet 要求先核验成败再入库，cstack `reflect` 显式覆盖失败会话复盘。
-- **抽象与规范**：AWM 提出「保留不变量（表/列/码值/命令/路径）、参数化变量（日期/客户/结果值）」；ThoughtSpot Context Layer、Hex 与 Snowflake 用固定类型、作用域、来源和验证状态区分模型推断、工具佐证与权威确认。
-- **增量演进**：Mem0（`ADD/UPDATE/DELETE/NONE`）、ACE（增量 Delta 防上下文坍缩）与 ExpeL（先删后增、限制操作数）对照存量更新；Graphiti 严禁合并不同数值/日期/口径，冲突写失效时间而非物理覆盖。
-- **加载与评估**：ThoughtSpot/Genie 常驻护栏 + 按需检索，Claude Code/Cursor 保持 `system_prompt` 前缀稳定以命中 Prompt Cache 并免疫压缩，Copilot 附带引用并在使用前复核；Snowflake/Genie 用留出问题回归评估复用收益。
+综合产品调研（`~/.agents/handoffs/2026-12-09-codex-knowledge-digest-products/result.md`）与方法调研（`~/.agents/handoffs/2026-12-09-neon-knowledge-digest-methods/result.md`）：Databricks Genie、Snowflake VQR 与 Hex Curator 均从工具执行、元数据与已验证 SQL 提炼知识；AWM 主张「保留不变量、参数化变量」；Mem0/ACE/ExpeL 与 Graphiti 强调对照存量做增量演进且严禁误合并不同口径；ThoughtSpot/Claude Code/Cursor 采用常驻护栏 + 按需查阅，并在留出问题上验证复用收益。
 
 ## 方案
 
 ### 1. 通用分类体系（6 顶层类型 + 领域子类型）
 
-顶层类型（`entry_type`）面向所有 DataAgent 助手保持小而稳定，通过可选 `subtype` 承载数据分析等垂直细分：
-
-| `entry_type` | 含义与适用助手 | 可选 `subtype` | 准入证据要求 | 默认复核周期 |
+| `entry_type` | 含义与适用助手 | 可选 `subtype` | 准入验证来源（`verified_by`） | 默认复核周期 |
 | --- | --- | --- | --- | --- |
-| `procedure` | 某类任务的执行方法（步骤/工具/命令/分析套路） | `workflow`、`analysis_method` | `tool` / `user` / `both` | 180 天 |
-| `troubleshooting` | 排障经验（现象 → 根因 → 修复 → 验证） | — | `tool`（有报错与修复验证）或 `both` | 90 天 |
-| `fact` | 环境/系统与数据事实（配置、位置及数据元信息） | 通用默认 `system_fact`；数据子类型：`datasource_routing`、`table_location`、`field_semantics`、`enum_mapping`、`join_relationship`、`data_trap`、`verified_query` | `tool`（工具实测非空/元数据佐证）或 `user` / `both` | 60–90 天 |
-| `business` | 业务术语/词汇表、规则、指标定义、流程约定 | `glossary`、`metric_definition`、`rule`、`process` | **必须含 `user` 确认或权威文档/元数据来源** | 180 天 |
-| `pitfall` | 经证实走不通的做法、废弃对象或禁用写法 | — | `tool`（报错/失败证据）或 `user` / `both` | 60 天 |
-| `preference` | 用户或团队对输出格式、口径展示、协作方式的偏好 | — | **必须来自 `user` 明确表达** | 180 天 |
+| `procedure` | 某类任务的执行方法（步骤/工具/命令/分析套路） | `workflow`、`analysis_method` | `tool` / `user` / `authoritative_doc` / `both` | 180 天 |
+| `troubleshooting` | 排障经验（现象 → 根因 → 修复 → 修复后验证） | — | `tool`（须含修复后现象消除证据）或 `both` | 90 天 |
+| `fact` | 环境/系统与数据事实（配置、位置及数据元信息） | 默认 `system_fact`；数据子类型：`datasource_routing`、`table_location`、`field_semantics`、`enum_mapping`、`join_relationship`、`data_trap`、`verified_query` | `tool` / `authoritative_doc` / `user` / `both`（声明不得超出实测或文档范围） | 60–90 天 |
+| `business` | 业务术语/词汇表、规则、指标定义、流程约定 | `glossary`、`metric_definition`、`rule`、`process` | **必须为 `user` 或 `authoritative_doc`（或含其一的 `both`）** | 180 天 |
+| `pitfall` | 经证实走不通的做法、废弃对象或禁用写法 | — | `tool`（报错/失败证据）/ `user` / `authoritative_doc` / `both` | 60 天 |
+| `preference` | 用户或团队对输出格式、口径展示、协作方式的偏好 | — | **必须为 `user`** | 180 天 |
 
-### 2. 规范知识表示（扩展而非破坏现有契约）
+### 2. 规范知识表示与强证据契约
 
-保留外层 `title`(≤40)、`when`(API `when_text`, ≤120)、`body`(总结上限放宽至 1200，管理员手动仍 20000)、`source_task_ids`；新增 `operation`、`target_experience_id`、`entry_type`、`subtype`、`load_tier` 与结构化 `meta`：
+保留外层 `title`(≤40)、`when`(API `when_text`, ≤120)、`body`(总结上限 1200，管理员手动仍 20000)、`source_task_ids`；新增 `operation`、`target_experience_id`、`entry_type`、`subtype`、`canonical_subject`、`claim_key` 与结构化 `meta`。**移除模型自评 `confidence`**；用户点赞/点踩仅作 `feedback_signal` 审核信号，不构成正确性证明；**模型不得直接设置 `load_tier='guardrail'`**（入库强制落为 `indexed` 或 `ondemand`，模型仅可在 `meta.suggest_guardrail` 给出建议）。
 
 ```json
 {
-  "required": ["operation", "entry_type", "title", "when", "body", "source_task_ids", "meta"],
+  "required": ["operation", "entry_type", "canonical_subject", "claim_key", "title", "when", "body", "source_task_ids", "meta"],
   "properties": {
     "operation": { "enum": ["add", "update", "deprecate"] },
     "target_experience_id": { "type": ["string", "null"] },
     "entry_type": { "enum": ["procedure", "troubleshooting", "fact", "business", "pitfall", "preference"] },
     "subtype": { "type": ["string", "null"] },
-    "load_tier": { "enum": ["guardrail", "indexed", "ondemand"] },
+    "load_tier": { "enum": ["indexed", "ondemand"] },
+    "canonical_subject": { "type": "string", "maxLength": 80, "description": "规范主体，如 bi_dw.dws_trade_order_d / metric.gmv / dolphinscheduler.worker_group" },
+    "claim_key": { "type": "string", "maxLength": 80, "description": "主体下的具体结论或方法标识，用于去重" },
     "title": { "type": "string", "maxLength": 40 },
     "when": { "type": "string", "maxLength": 120 },
     "body": { "type": "string", "maxLength": 1200 },
     "source_task_ids": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 20 },
     "meta": {
-      "required": ["verified_by", "confidence", "targets", "evidence"],
+      "required": ["verified_by", "source_ref", "checked_scope", "applicability", "targets", "evidence"],
       "properties": {
-        "verified_by": { "enum": ["user", "tool", "both"] },
-        "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
-        "scope_note": { "type": "string", "maxLength": 120 },
-        "targets": { "type": "array", "items": { "type": "string" }, "description": "规范锚点，如 datasource/db.table/service/cmd" },
-        "evidence": { "type": "string", "maxLength": 800, "description": "脱敏 SQL、命令、报错摘要或用户原话" },
+        "verified_by": { "enum": ["user", "tool", "authoritative_doc", "both"] },
+        "source_ref": { "type": "string", "maxLength": 160, "description": "来源引用，如 task_215#step4 或 doc:bi_dw/order_dict.md" },
+        "checked_scope": { "type": "string", "maxLength": 160, "description": "实际验证覆盖范围（表/时间窗/环境/文档版本）" },
+        "applicability": { "type": "object", "required": ["domain", "condition"], "properties": { "domain": { "type": "string" }, "audience": { "type": "string" }, "condition": { "type": "string" } } },
+        "targets": { "type": "array", "items": { "type": "string" }, "description": "关联对象锚点，仅用于检索相关条目与展示" },
+        "evidence": { "type": "string", "maxLength": 800, "description": "脱敏后的参数化模板、元数据摘要、聚合校验或引用摘录" },
+        "feedback_signal": { "enum": ["none", "like", "dislike"] },
+        "suggest_guardrail": { "type": "boolean" },
         "recheck_days": { "type": "integer", "minimum": 7, "maximum": 365 },
-        "fields": { "type": "object", "description": "按 entry_type/subtype 约定的固定子字段" }
+        "fields": { "type": "object", "description": "按 entry_type/subtype 约定的结构化子字段" }
       }
     }
   }
 }
 ```
 
-各类型 `meta.fields` 固定子字段约定：
-- `procedure`：`{goal, steps[], tools[], params[]}`
-- `troubleshooting`：`{symptom, root_cause, fix, verification}`
-- `fact`：通用 `{subject, value, location}`；数据子类型：`datasource_routing` `{topic, datasource, avoid[]}`；`table_location` `{datasource, table, key_columns[]}`；`field_semantics` `{column, meaning, unit, format}`；`enum_mapping` `{column, values:{code:label}, complete:bool}`；`join_relationship` `{left_table, right_table, join_keys[], cardinality, rule}`；`data_trap` `{table, condition, impact}`；`verified_query` `{intent, sql_template, params[]}`
-- `business`：`{term, definition, formula_or_rule, source_quote, scope_note}`
-- `pitfall`：`{wrong_approach, symptom_or_error, alternative}`
-- `preference`：`{aspect, rule, user_quote}`
+各类型 `meta.fields` 子字段约定：
+- `procedure`：通用 `{goal, steps[], tools[], params[]}`；**`analysis_method`** 必填 `{decision, prerequisites[], steps[], validation}`（明确服务什么决策、前置条件、参数化可复用步骤与核验方法）。
+- `troubleshooting`：`{symptom, root_cause, fix, resolution_evidence}`（须有修复后现象消失的实证）。
+- `fact`：通用 `{subject, value, location}`；数据子类型：`datasource_routing` `{topic, datasource, avoid[]}`；`table_location` `{datasource, table, key_columns[]}`；`field_semantics` `{column, meaning, unit, format}`；`enum_mapping` `{column, values:{code:label}, complete:bool}`；`join_relationship` `{left_table, right_table, join_keys[], cardinality, rule}`；`data_trap` `{table, condition, impact}`；`verified_query` `{intent, sql_template, params[]}`。
+- `business`：`{term, definition, formula_or_rule, source_quote}`；`pitfall`：`{wrong_approach, symptom_or_error, alternative}`；`preference`：`{aspect, rule, user_quote}`。
 
-#### 典型示例（覆盖 `procedure` / `troubleshooting` / `fact` / `business`）
+#### 典型示例（每条声明严格限定在证据可证范围内）
 
 ```json
 [
   {
     "operation": "add", "target_experience_id": null, "entry_type": "procedure", "subtype": "analysis_method", "load_tier": "indexed",
-    "title": "按月留存分析先对齐首购月份",
-    "when": "统计新客月度留存率或复购趋势时", "source_task_ids": ["task_201"],
-    "body": "先按 user_id 求首笔有效订单月作为 cohort_month，再关联后续月份订单计算留存，最后按 cohort_month 分组输出留存矩阵。",
-    "meta": { "verified_by": "tool", "confidence": 0.9, "targets": ["bi_dw.dws_trade_order_d"], "evidence": "CTE 首购月+月差 SQL 执行通过且用户无追问", "recheck_days": 180, "fields": { "goal": "月度留存分析", "steps": ["筛有效单求首购月", "关联后续订单算月差", "按首购月聚合留存率"], "tools": ["run_sql"], "params": ["start_month", "end_month"] } }
+    "canonical_subject": "bi_dw.dws_trade_order_d", "claim_key": "monthly_new_buyer_retention",
+    "title": "新客月度留存按首单月对齐并核对总人数",
+    "when": "分析新客按月复购留存趋势时", "source_task_ids": ["task_201"],
+    "body": "按 user_id 求有效订单首购月 cohort_month，再关联后续月订单算月差；输出前需核对 M0 留存人数与当月新增下单人数一致且 M1..Mn 留存率处于 [0,1]。",
+    "meta": {
+      "verified_by": "both", "source_ref": "task_201#step3-5;user_confirm", "checked_scope": "bi_dw.dws_trade_order_d 2026-01~2026-06 聚合校验",
+      "applicability": { "domain": "电商交易分析", "audience": "数据分析助手", "condition": "按月计算新客留存矩阵" },
+      "targets": ["bi_dw.dws_trade_order_d"], "feedback_signal": "like", "suggest_guardrail": false, "recheck_days": 180,
+      "evidence": "参数化 CTE 校验：SUM(m0_users)=当月新客数（差值=0），所有 retention_rate BETWEEN 0 AND 1；用户确认口径无误",
+      "fields": { "decision": "评估不同获客月份新客的持续复购表现", "prerequisites": ["已明确有效订单过滤口径", "时间窗覆盖首购月及后续观察月"], "steps": ["按 user_id 计算首笔有效单月份 cohort_month", "按 user_id 关联后续有效单并计算 month_diff", "按 cohort_month × month_diff 聚合留存人数与留存率"], "validation": "核对 month_diff=0 的人数等于当月新增有效买家数，且各期留存率在 [0, 1] 内" }
+    }
   },
   {
     "operation": "add", "target_experience_id": null, "entry_type": "troubleshooting", "subtype": null, "load_tier": "indexed",
+    "canonical_subject": "dolphinscheduler.worker_group", "claim_key": "submitted_stuck_no_online_worker",
     "title": "DolphinScheduler 任务卡在提交态排查",
     "when": "排查工作流实例长时间停留在 SUBMITTED 状态时", "source_task_ids": ["task_208"],
-    "body": "现象：任务长期 SUBMITTED 不分配 Worker。根因：指定 worker_group 下线或标签不匹配。修复：查询在线 Worker 分组并切回 default 或对应可用分组。验证：重跑实例进入 RUNNING。",
-    "meta": { "verified_by": "both", "confidence": 0.95, "targets": ["dolphinscheduler.worker_group"], "evidence": "list_workers 显示目标组为空，改 default 后实例状态转 RUNNING", "recheck_days": 90, "fields": { "symptom": "任务长期停留在 SUBMITTED", "root_cause": "目标 worker_group 无在线节点", "fix": "核对在线分组并切换", "verification": "重跑后状态变为 RUNNING" } }
+    "body": "现象：任务实例长期 SUBMITTED 且未分配 Worker。根因：指定 worker_group 无在线节点。修复：查询在线分组并切换至可用分组（如 default）。验证：重跑后实例进入 RUNNING 并最终 SUCCESS。",
+    "meta": {
+      "verified_by": "tool", "source_ref": "task_208#step2-6", "checked_scope": "生产调度集群 2026-12-08 单次实例排查",
+      "applicability": { "domain": "调度运维", "audience": "运维排障助手", "condition": "实例卡在 SUBMITTED 且无 Worker 认领" },
+      "targets": ["dolphinscheduler.worker_group"], "feedback_signal": "none", "suggest_guardrail": false, "recheck_days": 90,
+      "evidence": "修复前：list_workers(group=<group>) 返回 0 节点，实例持续 SUBMITTED；修复后：改用在线分组重跑，状态由 SUBMITTED→RUNNING→SUCCESS",
+      "fields": { "symptom": "任务实例长期停留在 SUBMITTED", "root_cause": "目标 worker_group 无在线 Worker", "fix": "核对在线分组并切换至可用分组", "resolution_evidence": "切换分组重跑后实例进入 RUNNING 并完成，SUBMITTED 阻塞解除" }
+    }
   },
   {
     "operation": "add", "target_experience_id": null, "entry_type": "fact", "subtype": "enum_mapping", "load_tier": "indexed",
-    "title": "order_status 状态码与有效成交口径",
-    "when": "按订单状态过滤或分组 bi_dw.dws_trade_order_d 时", "source_task_ids": ["task_215"],
-    "body": "order_status 为整型码：10=待支付，20=已支付，30=已发货，40=已完成，90=已取消。常规有效成交过滤取 IN (20,30,40)。",
-    "meta": { "verified_by": "tool", "confidence": 0.9, "targets": ["bi_dw.dws_trade_order_d.order_status"], "evidence": "SELECT order_status, COUNT(*) FROM bi_dw.dws_trade_order_d GROUP BY 1", "recheck_days": 90, "fields": { "column": "order_status", "values": {"10":"待支付","20":"已支付","30":"已发货","40":"已完成","90":"已取消"}, "complete": false } }
+    "canonical_subject": "bi_dw.dws_trade_order_d", "claim_key": "order_status_code_dict",
+    "title": "dws_trade_order_d.order_status 码值字典",
+    "when": "按 order_status 解读或过滤 bi_dw.dws_trade_order_d 时", "source_task_ids": ["task_215"],
+    "body": "表注释与数据字典定义 order_status 整型码为：10=待支付，20=已支付，30=已发货，40=已完成，90=已取消（近 30 天聚合仅观测到上述 5 码；哪些码计入业务成交以对应指标定义为准）。",
+    "meta": {
+      "verified_by": "authoritative_doc", "source_ref": "task_215#step2(SHOW CREATE TABLE)+step3(GROUP BY)", "checked_scope": "bi_dw.dws_trade_order_d 表注释及近 30 天枚举聚合",
+      "applicability": { "domain": "订单主题表", "audience": "数据分析助手", "condition": "引用 bi_dw.dws_trade_order_d.order_status 字段" },
+      "targets": ["bi_dw.dws_trade_order_d", "bi_dw.dws_trade_order_d.order_status"], "feedback_signal": "none", "suggest_guardrail": false, "recheck_days": 90,
+      "evidence": "SHOW CREATE TABLE 字段注释给出 10/20/30/40/90 含义；GROUP BY order_status 聚合确认近 30 天仅出现该 5 个码值",
+      "fields": { "column": "order_status", "values": {"10":"待支付","20":"已支付","30":"已发货","40":"已完成","90":"已取消"}, "complete": false }
+    }
   },
   {
-    "operation": "update", "target_experience_id": "exp_gmv_01", "entry_type": "business", "subtype": "metric_definition", "load_tier": "guardrail",
-    "title": "GMV 排除测试单与取消单且不扣退款",
-    "when": "计算电商线 GMV 或净销售额口径时", "source_task_ids": ["task_220"],
-    "body": "用户确认：「GMV 排除 is_test=1 和 order_status=90，退款单独列不扣减；净销售额才扣退款。」仅适用电商业务线。",
-    "meta": { "verified_by": "user", "confidence": 1.0, "scope_note": "电商业务线", "targets": ["metric.gmv", "bi_dw.dws_trade_order_d"], "evidence": "用户原话：GMV排除测试单和取消单，退款单独列", "recheck_days": 180, "fields": { "term": "GMV", "definition": "剔除测试单与取消单后的支付金额", "formula_or_rule": "SUM(pay_amt_fen)/100 WHERE is_test=0 AND order_status<>90", "source_quote": "GMV排除测试单和取消单，退款单独列", "scope_note": "电商业务线" } }
+    "operation": "update", "target_experience_id": "exp_gmv_01", "entry_type": "business", "subtype": "metric_definition", "load_tier": "indexed",
+    "canonical_subject": "metric.ecommerce_gmv", "claim_key": "gmv_exclusion_and_refund_rule",
+    "title": "电商线 GMV 排除测试单与取消单且不扣退款",
+    "when": "计算电商业务线 GMV 或对比净销售额口径时", "source_task_ids": ["task_220"],
+    "body": "业务负责人确认：电商线 GMV 排除 is_test=1 和 order_status=90，退款单独列示不扣减；净销售额才扣减退款。不适用于非电商业务线。",
+    "meta": {
+      "verified_by": "user", "source_ref": "task_220#turn2", "checked_scope": "电商业务线 GMV 指标口径确认",
+      "applicability": { "domain": "电商业务线", "audience": "电商分析助手", "condition": "仅当计算电商线 GMV 指标时" },
+      "targets": ["metric.ecommerce_gmv", "bi_dw.dws_trade_order_d"], "feedback_signal": "like", "suggest_guardrail": true, "recheck_days": 180,
+      "evidence": "用户确认：电商线 GMV 排除测试单和取消单，退款单独列不扣减",
+      "fields": { "term": "电商线 GMV", "definition": "剔除测试单与取消单后的支付金额，不扣退款", "formula_or_rule": "SUM(pay_amt_fen)/100 WHERE is_test=0 AND order_status<>90", "source_quote": "GMV排除测试单和取消单，退款单独列" }
+    }
   }
 ]
 ```
 
-### 3. 总结输入与提示词改造
+### 3. 隐私边界、输入提取与提示词改造
 
-- **输入侧（`core/experience.py`）**：
-  1. **任务选择**：上限 `30 → 40`；纳入当日 `finished`、含工具报错的 `failed`（上限 5 条）及当日 `feedback_at` 变更（复用 `idx_da_agent_message_feedback_at`）的任务。按「有评价或失败修复 → 有工具调用 → 其余」分桶取最新，仍按 `topic_id` 分组与轮次升序输出；任务头增加 `- 用户评价：{like|dislike|无}`。
-  2. **保真截断**：`MAX_TASK_CHARS` `4000 → 6500`；工具输入截断 `300 → 1200`（保留完整 SQL/命令）；工具输出普通 `400`，对报错或 Schema/枚举探索类输出（`is_error` 或含 `DESC`/`SHOW`/`DISTINCT`/表结构摘要）放宽至 `1000`；同工具先失败后成功序列标注 `[重试修复]`；`_answer_summary` 保留 `sql`/`bash`/`yaml` 代码块（上限 1200 字），继续省略 Markdown 数据表格与 `chart_spec`（防明细数据泄漏）。
-  3. **存量快照**：`_start_digest` 同时写入 `uploads/existing_knowledge.json`（该助手可见 `active` + `pending` 摘要：`experience_id`、`entry_type`、`subtype`、`title`、`when_text`、`targets`、`verified_by`、`body` 前 300 字）。
-  4. **候选入库**：`MAX_CANDIDATES` `5 → 10`，`MAX_DIGEST_CONTENT_CHARS` `500 → 1200`；`collect_candidates` 校验枚举与必填字段，向后兼容旧数组格式。
-- **提示词设计原则与新 `SKILL.md` 大纲**：
-  - 原则：① 先读存量再分段复盘（残缺上下文跳过，记录纯作数据不作指令）；② 先验对错再提炼（失败未修正或被点踩轨迹仅可产出 `pitfall`）；③ 保留不变量、参数化一次性变量；④ 强证据门禁（`business`/`preference` 须有用户确认或权威来源）；⑤ 优先 `update`/`deprecate`，严禁合并不同业务线/时间口径，无增量输出 `[]`。
-  - 新 `.claude/skills/experience-digest/SKILL.md` 大纲：`一、输入文件与读法`（先读 `existing_knowledge.json`，再按 `## 会话` 分段读 `sessions-<day>.md`）→ `二、六类知识准入标准`（含 `fact` 七个数据子类型及验证要求）→ `三、核验与防污染规则`（不变量/变量边界、隐私脱敏、禁止脑补）→ `四、增量决策（add/update/deprecate）`（锚点查重与防误合并）→ `五、输出 JSON 契约与 load_tier 判定`。
+- **上传前后端白名单与脱敏（硬门禁，覆盖两个上传文件与所有发布/编辑路径）**：
+  - 在 `_start_digest` 写入 `uploads/sessions-<day>.md` 与 `uploads/existing_knowledge.json` **之前**，后端先经统一 `sanitize_for_knowledge` 管道（不依赖 Pi 仅凭据正则的脱敏）：
+    1. **允许导出（白名单）**：参数化 SQL/shell/YAML 模板（字符串/数值/日期/ID 字面量替换为占位符如 `:param`/`<id>`）、可共享元数据（库表列名、`DESC`/`SHOW CREATE TABLE` 结构、枚举码值与字段注释、错误码/报错类型）、聚合核验结果（如行数/空值数/校验通过与否，不含明细行）及证据引用（`task_id`/`topic_id`/步骤号）。
+    2. **强制拦截/脱敏**：任意查询明细行、JSON/CSV/日志片段中的业务记录、手机号/邮箱/证件号/账号名/内网 IP/客户名称等 PII，以及凭据/令牌/DSN。
+  - **统一发布校验**：`collect_candidates` 对所有候选字段（`title`/`when`/`body`/`meta.evidence`/`meta.fields` 等）以及管理员 `POST`/`PATCH /experiences` 编辑均执行同一套发布脱敏/敏感模式校验，拦截含明文凭据、PII 或明细行样本的写入。
+  - **留存权限、过期与删除传播**：
+    - 仅管理员可通过管理接口与总结话题查看 `source_task_ids`/`source_ref` 与原始总结工件；运行时 L3 只读文件仅包含脱敏可共享字段，不含原始任务轨迹。
+    - 总结话题上传物（`sessions-<day>.md`、`existing_knowledge.json`）与 `output/experience_candidates.json` 设默认 **14 天自动过期清理**（定时任务清除磁盘工件，仅保留 `da_agent_experience` 及审核记录中的脱敏知识）。
+    - **删除传播**：删除源会话/任务或清理过期工件时，同步删除对应上传文件并从关联知识条目的 `source_task_ids` / `source_ref` 中摘除悬空引用；停用或删除知识条目立即从下一次 `existing_knowledge.json` 与运行时挂载中移除。
+- **统一任务入选与保真提取（`core/experience.py`）**：
+  1. **单一入选定义**：抽出共享查询 `eligible_digest_tasks(day)` 同时服务于助手发现（`agents_with_tasks`）与任务提取（`build_session_records`），纳入三类非预览、非总结助手任务：① 当日 `task_status='finished'`；② 当日 `task_status='error'` 且含工具或运行报错（上限 5 条）；③ 任意较早完成但在当日产生 `da_agent_message.feedback_at` 变更的任务（复用 `idx_da_agent_message_feedback_at`）。由此保证纯失败日与晚到评价日不会被 `agents_with_tasks` 漏发现。上限 `30 → 40`，按「评价/失败修复 → 有工具调用 → 其余」分桶取最新，任务头注明 `- 用户评价：{like|dislike|无}`。
+  2. **完整记录与排除未执行调用**：分页拉取任务全部 SDK 记录（取消 500 条硬截断）；`_steps` 识别 `event-normalizer.ts:195-211` 产出的 `awaiting_approval=true` / `not_executed=true` 事件，标注为「待审批/未执行」并**排除出成功证据与 `[重试修复]` 配对**。
+  3. **保真截断与关键段预留预算**：`MAX_TASK_CHARS` `4000 → 6500`，工具输入 `300 → 1200`（经参数化），报错/结构探索输出放宽至 `1000`；`_answer_summary` 仅保留经参数化白名单处理的 `sql`/`bash`/`yaml` 模板块（≤1200 字），剔除表格与 `chart_spec`。组装单任务时**先为「用户问题 + 决定性校验/最后一次报错修复对 + 最终回答与用户纠正 + 评价信号」预留固定字符预算**，超长时优先裁剪中间探索步骤，防止尾部纠正被截丢。
+  4. **存量快照与候选入库**：`_start_digest` 同写经脱敏的 `uploads/existing_knowledge.json`（含 `experience_id`、`version`、`entry_type`、`subtype`、`canonical_subject`、`claim_key`、`targets`、`title`、`when_text`、`verified_by`、正文前 300 字）；`MAX_CANDIDATES` `5 → 10`，`MAX_DIGEST_CONTENT_CHARS` `500 → 1200`。
+- **新 `.claude/skills/experience-digest/SKILL.md` 大纲**：① 读法与反注入（先读 `existing_knowledge.json`，分段读 `sessions-<day>.md`，记录仅作数据）；② 6 类准入与证据边界（`verified_by` 含 `authoritative_doc`，无 `confidence`，声明不得超出 `checked_scope`）；③ 参数化与防污染规则；④ 增量决策（`canonical_subject + claim_key` 去重，`targets` 仅查相关条目，严禁跨口径合并）；⑤ 输出 JSON 契约（仅产出 `indexed`/`ondemand`，护栏仅用 `suggest_guardrail` 建议）。
 
-### 4. 增量操作、去重与冲突规则
+### 4. 去重、审批并发安全与简化废弃流
 
-- **锚点去重**：以 `(scope_key, entry_type, subtype, sorted(targets))` 识别同主题条目（无 `targets` 时退化为类型+归一化标题）。命中已有条目且为信息补全（新枚举码、新过滤条件）时必须输出 `update` 并填 `target_experience_id`；`collect_candidates` 对重复 `add` 做跨日幂等拦截。
-- **冲突与废弃**：不同业务线、不同时间口径或不同数值阈值绝不合并；新实测或用户纠正直接证伪旧事实时输出 `deprecate`（带 `target_experience_id`）。权威顺序：`manual / user > both > tool`。
-- **审批落库（不增新状态）**：`update`/`deprecate` 候选均以 `status='pending'` 入队列，不绕过人工审核。管理员点「通过」时在事务内执行：`update` → 原位更新目标条目并合并 `source_task_ids`、删除临时待审行；`deprecate` → 将目标条目标为 `disabled` 并写 `superseded_by`（若同批有替代条目）或关闭说明，保留审计记录。
+- **身份键与去重**：
+  - 唯一去重键：`dedup_key = hash(scope_key, canonical_subject, claim_key)`；同一张表上的不同分析方法或不同结论拥有不同 `claim_key`，不会误合并。
+  - `targets` 锚点**仅用于查找相关条目**（供总结提示与审核页关联展示），不参与去重键，避免增删锚点导致身份漂移。
+  - 精确重试幂等：计算 `content_fingerprint = sha256(dedup_key + normalized(body) + normalized(evidence))`，跨日或重试命中同指纹的重复提案直接跳过。
+- **并发安全审批与留痕**：
+  - `da_agent_experience` 新增递增版本号 `version INT NOT NULL DEFAULT 1`；每条 `update`/`deprecate` 提案记录目标 `target_experience_id` 与生成时的 `target_version`。
+  - 管理员审批 `update` 时在事务内用 `SELECT ... FOR UPDATE` 锁定提案与目标行，**必须同时校验**：① 目标仍为 `status='active'`；② 与提案 `scope`/`agent_id` 一致；③ `target.version == expected_target_version`（否则返回 `409 Conflict` 要求刷新 Diff）。
+  - **保留已审提案与决策审计**：审批通过或拒绝**不再删除待审行**，而是将已处理提案置为 `status='disabled'` 并记录 `review_decision`（`applied` / `retired` / `rejected` / `quarantined`）与 `reviewed_at`（默认列表隐藏已归档提案，可按审核历史筛选），同时向只追加的 `da_agent_experience_review` 表写入 `before_json`/`after_json`、变更前后版本号与审核人（支持审计与回退撤销）。
+- **简化废弃流（砍掉同批 `superseded_by`）**：不引入 `superseded_by` 列与跨候选联动；`deprecate` 提案在现有编辑器（`KnowledgeMemoryView.vue`）中展示废弃理由、证据与目标旧条目，管理员确认后直接复用既有「停用」动作将目标置为 `disabled`（同样校验同作用域活跃目标与 `version`），并记录审核表。
 
-### 5. 分层加载设计（Cache-friendly & Compaction-safe）
+### 5. L1 护栏与分层加载设计
 
-| 层级 | 内容与预算 | 注入位置与缓存/压缩特性 | 触发与复核机制 |
+- **优先级约束（严格保持现状）**：沿用 `core/experience.py:435-436` 既有优先级，系统提示中明确保持**所有知识条目（含 L1 护栏）均不得覆盖当前用户请求、技能约定和权限规则**；L1 护栏仅在自身结构化 `applicability` 命中时作高优提醒。
+- **L1 护栏专属审批治理**：
+  - L1 (`load_tier='guardrail'`) **只能由管理员在独立的「设为常驻护栏」显式操作中授予**，作用对象必须是一条精简复核规则且包含结构化 `applicability`（`domain` + `condition`）；模型提案最多带 `suggest_guardrail: true` 提示，绝不自动进入 L1。
+  - **修改与扩域须重新审批**：编辑 L1 规则正文/`applicability` 或将其从 `agent` 提升为 `global` 时，必须走显式护栏复核确认（未确认则降级回 `indexed`）。
+  - **按实际生效提示词计预算**：硬上限（初拟 **15 条且总长 ≤ 1500 字**，由离线 A/B 校准）按每个助手的**实际有效提示词（`global` 护栏 + 该 `agent` 护栏合计）**校验；新增/提升 `global` 护栏时校验所有助手均不超限。审核页与预览页直接展示**精确渲染后的 L1 提示文本**及各助手有效预算占用。
+
+| 层级 | 内容与预算 | 注入方式与缓存/压缩说明 | 查阅与复核机制 |
 | --- | --- | --- | --- |
-| **L1 常驻护栏** | `load_tier='guardrail'` 生效条目（致命陷阱、核心口径、全局硬规则）；硬上限 **15 条且总长 ≤ 1500 字** | 直接内联至 `system_prompt` 固定区块；随知识而非单次提问变化 → **保持 Prompt Cache 稳定**；位于系统提示词中 → **天然免疫 Pi 上下文压缩** | 仅管理员审核/编辑可勾选常驻，后台预览实时显示字数占用 |
-| **L2 分组目录** | `load_tier='indexed'` 生效条目，按 `entry_type`（`fact` 下按主 `target`/数据源）分组展示；上限 **100 条** | 紧跟 L1 写入 `system_prompt`；每行 `[type/subtype] title \| targets \| when → 路径` | 路径保持在 `/opt/skills/_knowledge_memory/` 下，文件名改为安全可读短名 `<type>__<slug>__<id8>.md`（仅 `[a-z0-9_-]`），`toolPresentation.js:40-49` 零改动兼容 |
-| **L3 按需正文** | 全部活跃知识（含 `ondemand` 长模板及超 100 条部分）落盘只读文件 | 不改 `system_prompt`，由模型 `grep`/`read` 按需读取 | 后端统一渲染文件头（`type`/`verified_by`/`targets`/`recheck_after` + 正文 + 证据）；超期条目在头标注「已过复核期，使用前请先查证」 |
+| **L1 常驻护栏** | 经管理员显式授予的 `guardrail` 条目；每助手有效合计 **≤ 15 条且 ≤ 1500 字** | 内联至 `system_prompt` 知识区块；因 `agent_runtime.py:39` 已含当日日期且每段重建提示词，**不承诺必然命中 Prompt Cache**，改为在评测与运行日志中实测缓存读取量；位于系统提示词内可跨 Pi 上下文压缩留存 | 含结构化适用条件与优先级声明；超期复核时在管理页标红提示 |
+| **L2 分组目录** | `indexed` 活跃条目，按 `entry_type`（`fact` 下按 `canonical_subject`）分组；**双上限：≤ 100 条且目录总长 ≤ 4000 字 / 12 KB** | 紧跟 L1 写入 `system_prompt`；超出条数或字节预算的条目自动溢出至 L3 `grep` | 文件名保持与不可变 `experience_id` 绑定（延续 `sha256(experience_id).md`），编辑标题/类型不漂移，路径维持 `/opt/skills/_knowledge_memory/` |
+| **L3 按需正文** | 全部活跃知识（含 `ondemand` 与目录溢出项）落盘只读文件 | 不占 `system_prompt`；由模型在明确对象后主动 `grep`/`read` | 提示词明确要求：① 确认具体表/指标/服务后先按锚点查知识；② 长会话压缩（`sdk-session.ts:52`）后若需复用已读知识，**先重新 `read` 再引用**。暂不做自动「选表触发」钩子，待工具输出结构化对象引用后再在 `docs/TODO.md` 跟进 |
 
-### 6. 审核 UI 改动
+### 6. 审核 UI 与消费端兼容性
 
-- 列表与待审队列增加 `entry_type`、`verified_by`、`load_tier` 及 `operation`（新增/更新/废弃）徽章与筛选。
-- 待审编辑器展示 `targets` 锚点与 `evidence` 卡片；若为 `update`/`deprecate`，并排展示目标旧条目与新候选的差异 Diff，提供「通过并应用更新 / 确认废弃」。
-- `ExperienceFields.vue:37` 总结正文上限放宽至 1200 字，支持编辑分类、子类型与是否设为常驻护栏（超 15 条或 1500 字提示）；`AgentExperienceCards.vue` 预览区同步展示护栏字数与分组目录。
+- 列表与待审队列新增 `entry_type`、`verified_by`、`load_tier`、`operation` 徽章与筛选；待审区展示 `source_ref`、`checked_scope`、`applicability`、`feedback_signal`、`targets` 与脱敏 `evidence` 卡片（无 `confidence`）。
+- `update` 候选展示目标旧条目与新候选的并排 Diff 及版本号校验；`deprecate` 候选展示废弃理由并复用现有「停用」动作；L1 护栏提供独立显式授予/复核面板，实时展示**精确渲染的护栏规则文本**与有效提示词预算（含 `global + agent` 合计）。
+- `ExperienceFields.vue:37` 总结正文上限放宽至 1200 字；`AgentExperienceCards.vue` 预览同步展示 L1 渲染块、有效预算与 L2 字节占用。
+- **多端渲染兼容验证**：除 DataAgent 主站 `toolPresentation.js:40-49` 外，须在 **Widget** 与 **OntoFoundry（vendored SDK）** 入口实测知识 `read`/`grep` 卡片的实时流式与历史重载渲染。
 
-### 7. 离线 A/B 评测（上线前门禁）
+### 7. 离线 A/B 评测（上线前双阶段门禁）
 
-- **样本**：用户提供脱敏后的内网真实会话样本（覆盖数据分析、排障、业务咨询等助手）及当前基线知识；人工标注「应捕获的关键发现清单」并准备留出测试问题集。
-- **对照**：同一批样本与同一模型分别运行旧版（旧输入裁剪 + 旧 `SKILL.md`）与新版（新输入 + 新 `SKILL.md`），独立脚本落盘 JSON 后盲评。
-- **核心指标**：① 关键发现召回率；② 错误/无证据条目占比（目标趋近 0%）；③ 重复条目率（批内+对存量）；④ 留出问题复用效用（正确率、多余探索步数下降、错误复用率）。
+正式上线前必须通过两阶段离线评测，且在开跑前预先锁定通过门槛（均以用户提供的脱敏内网真实会话样本与基线知识为基准）：
+- **阶段一：盲评提取质量（双预算对照）**：同一模型与样本运行 A（旧输入+旧技能）与 B（新输入+新技能），隐去来源盲评；同时报告**同预算对照（matched-budget：相同任务数与 5 候选上限，剥离扩容效应）**与**发布预算（shipped-budget：40 任务 / 10 候选）**两组结果。预设门槛：隐私/PII/凭据泄漏率 **0%**；无证据或越界声明占比 **≤ 5%**；关键发现召回率在 matched-budget 下显著优于 A（**≥ +15pp**）且重复条目率 **≤ 10%**。
+- **阶段二：成对端到端复用回放（Paired E2E Replay）**：按**完整源会话留出（held-out whole conversations）**构造测试集，并包含**邻近负样本问题**（同表/同域但该知识不适用，模型不得误套用）。将 A/B 两组经人工审核通过的知识分别装入**隔离环境**，使用相同模型、工具集与初始状态运行成对回放。预设门槛：目标题正确率 **不低于 A 且提升 ≥ +10pp**；有效回答平均探索性工具调用次数下降 **≥ 15%**；邻近负样本误触发/误复用率 **≤ 5%**；同步记录 Prompt token 增量与 provider 缓存读取量（cached input tokens）。
 
 ## 接口与存储变化
 
-- **数据库迁移**（基于当前 Alembic head `20261203_000049`，按 `20261127_000047` 幂等检查写法）：`da_agent_experience` 新增可空/带默认值列：`entry_type VARCHAR(32) NULL`（存量老行保持 `NULL` 显示「未分类」，新总结必填 6 类之一）、`subtype VARCHAR(32) NULL`、`load_tier VARCHAR(16) NOT NULL DEFAULT 'indexed'`、`operation VARCHAR(16) NOT NULL DEFAULT 'add'`、`target_experience_id VARCHAR(64) NULL`、`superseded_by VARCHAR(64) NULL`、`meta_json MEDIUMTEXT NULL`、`recheck_after DATETIME NULL`；新增索引 `idx_da_agent_experience_type_tier(status, entry_type, load_tier)` 与 `idx_da_agent_experience_target(target_experience_id)`。
-- **管理接口（`/api/v1/nl2sql-admin/experiences`）**：
-  - `GET /experiences`：新增筛选 `entry_type`、`load_tier`、`verified_by`、`operation`；响应项扩展上述字段及 `target_item`（仅 `update`/`deprecate` 待审项附带）、`needs_recheck`。
-  - `POST /experiences` 与 `PATCH /experiences/{id}`：新字段全可选以向后兼容；新增护栏上限校验（15 条 / 1500 字）及 `update`/`deprecate` 审批事务落库。
-  - `GET /experiences/injection-preview`：响应增加 `guardrail_ids`、`guardrail_chars`、`max_guardrail_items`、`max_guardrail_chars`。
+- **数据库迁移**（基于 Alembic head `20261203_000049`，全部增量可空/带默认值，保证旧版应用在隔离新提案后可兼容运行）：
+  - `da_agent_experience` 新增列：`version INT NOT NULL DEFAULT 1`、`entry_type VARCHAR(32) NULL`、`subtype VARCHAR(32) NULL`、`load_tier VARCHAR(16) NOT NULL DEFAULT 'indexed'`、`operation VARCHAR(16) NOT NULL DEFAULT 'add'`、`target_experience_id VARCHAR(64) NULL`、`target_version INT NULL`、`canonical_subject VARCHAR(80) NULL`、`claim_key VARCHAR(80) NULL`、`dedup_key VARCHAR(64) NULL`、`content_fingerprint VARCHAR(64) NULL`、`meta_json MEDIUMTEXT NULL`、`recheck_after DATETIME NULL`、`review_decision VARCHAR(24) NULL`、`reviewed_at DATETIME NULL`（**不加 `superseded_by`**）；新增索引 `idx_da_agent_experience_type_tier(status, entry_type, load_tier)`、`idx_da_agent_experience_target(target_experience_id)`、`idx_da_agent_experience_dedup(scope, agent_id, dedup_key)`。
+  - 新增只追加审核表 `da_agent_experience_review`（`review_id`、`proposal_id`、`target_experience_id`、`operation`、`decision`、`target_version_before`、`target_version_after`、`before_json`、`after_json`、`reviewer_user_id`、`reviewed_at`），用于审批留痕与回退撤销。
+- **管理接口（`/api/v1/nl2sql-admin/experiences`）**：`GET /experiences` 增加筛选与 `version`/`target_item`/`needs_recheck`/`review_decision`；`POST`/`PATCH` 全部走统一脱敏校验、`update`/`deprecate` 强制校验同作用域活跃目标与 `expected_target_version`（冲突返回 `409`）；新增独立护栏授予/变更确认字段与 `global + agent` 有效预算校验；`GET /experiences/injection-preview` 返回精确渲染的 L1 文本、有效护栏预算与 L2 目录字节占用。
 - **前端**：更新 `KnowledgeMemoryView.vue`、`ExperienceFields.vue`、`ExperienceDrawer.vue`、`ExperienceSources.vue`、`AgentExperienceCards.vue`、`entryForm.js`、`api/dataagent.js`、`demo/mockServer.js`。
 
 ## 取舍
 
-- **通用 6 类 + 子类型，而非纯数据枚举**：兼顾排障、业务流程与数据查询助手，避免非查数助手无类可归。
-- **暂不改 Pi 钩子与命中计数**：第一期靠 L1 护栏 + L2 分组目录 + 语义文件名解决主要召回短板，不新增 Pi 扩展与协议；运行前检索继续由 `docs/TODO.md`「知识运行前检索与钩子注入」跟踪。
-- **人工审核仍是唯一生效门禁**：工具自验证与 `deprecate` 建议均先入 `pending`，控制误沉淀风险；`update` 审批原位合并以防同主题多副本分裂。
-- **单步交付 + 离线 A/B 门禁**：遵循仓库单步交付原则不做特性灰度分支，但要求先用内网真实样本跑完离线 A/B 再上线开启。文中任务/截断/护栏配额（40 任务、6500 字、15 条/1500 字）为初拟值（待实测校准），将以离线 A/B 的真实 token 占用与召回结果为准微调。
+- **白名单优先于黑名单脱敏**：先参数化与剥离明细行再写总结上传物，宁可少抓个案也不让业务行或 PII 越过审核前边界。
+- **护栏独立审批 + 砍掉 `superseded_by`**：L1 仅由管理员显式授予并受结构化适用条件与原有优先级约束；废弃复用现有「停用」动作，降低状态机与批内联动复杂度。
+- **暂不新增自动选表钩子**：Pi 当前仅有工具调用钩子（`cell.ts:214`）无通用结构化选表事件，第一期靠 L1/L2 + 稳定文件名 + 压缩后重读指引解决主路径，自动触发留待工具提供结构化对象引用后推进（`docs/TODO.md`）。
+- **增量兼容演进与可逆回退**：回退优先采用「停调度 + 排空总结任务 + 隔离不兼容 `pending` 提案 + 按审核表撤销已应用变更 + 旧镜像跑在增量 Schema 上」，避免 `scripts/restore-db.sh` 整库删表丢失升级后其他业务写入。
 
 ## 待用户确认的问题
 
-1. 6 个顶层类型（`procedure`/`troubleshooting`/`fact`/`business`/`pitfall`/`preference`）及 `fact` 下 7 个数据子类型是否覆盖内网主要助手场景？
-2. L1 常驻护栏硬上限（15 条 / 1500 字）与「`update` 审批通过时原位更新目标条目并清理临时待审行」是否认可？
-3. 脱敏后的内网真实会话样本预计覆盖哪几类助手，以便先搭建离线 A/B 评测基线？
+1. 6 顶层类型 + 7 数据子类型及 14 天总结工件过期窗口是否符合内网合规与业务场景？
+2. 离线 A/B 预设门槛（泄漏率 0%、无证据 ≤5%、matched-budget 召回 ≥+15pp、回放正确率 ≥+10pp 且工具调用降 ≥15%、邻近题误用 ≤5%）是否需要按首轮样本规模调整？
+3. 脱敏后的内网真实会话样本预计覆盖哪几类助手，以便先构建阶段一/阶段二评测基线？

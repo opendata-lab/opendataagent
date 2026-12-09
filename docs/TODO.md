@@ -65,11 +65,11 @@
 - **身份**：定时消息以所属会话的所有者（`da_agent_topic.user_id`）身份执行，和手动发消息走同一条路径。2026-11-10 起 OpenDataWorks MCP 只按服务账号 Token 授权，用户标识只记审计，不再有"人 EXPLAIN"检查（[服务令牌模式设计](https://github.com/opendata-lab/opendataworks/blob/main/docs/design/2026-11-09-mcp-service-token-mode-design.md)）。
 - **要做**：决定是否正式提供定时任务。若提供，需要单独的定时任务菜单（列表、创建/编辑 cron、启停、执行记录），并按中大型变更先写设计和计划；若不提供，删除后端接口、定时循环、两张表和前端封装。
 
-### 知识总结提质：通用分类、规范表示、分层加载与离线评测
+### 知识总结提质：通用分类、规范表示、分层加载与评测
 
-- **现状**（2026-12-09）：已完成设计与实施计划草案（未改代码）。现有每日总结仅接受用户口头纠正、截断工具输入/输出并剥离回答中的 SQL 代码块、未向总结智能体提供存量知识且运行时无常驻护栏（核实 `core/experience.py`、`.claude/skills/experience-digest/SKILL.md`、`KnowledgeMemoryView.vue`）。
-- **要做**：先用用户提供的脱敏内网真实会话样本跑通旧 vs 新提示词的离线 A/B 评测，再单步交付 6 类通用分类（含 7 个数据子类型）、规范 JSON 表示、保真输入与存量快照、`add/update/deprecate` 增量审核（覆盖下方「知识去重 / 总结时提示相似知识」）、L1 护栏 + L2 分组目录 + 语义文件名加载及审核 UI 改造。
-- **来源**：用户 2026-12-09 提出。[设计](design/2026-12-09-knowledge-digest-design.md) · [计划](plans/2026-12-09-knowledge-digest-plan.md)
+- **现状**（2026-12-09）：已完成设计与实施计划修订（响应 Codex 8 项评审意见，未改代码）。现有每日总结仅按 `finished` 发现助手、截断工具输入/输出并剥离 SQL 代码块、缺少上传前隐私白名单脱敏、未向总结智能体提供存量知识，且运行时无常驻护栏与目录字节预算（核实 `core/experience.py`、`core/task_status.py`、`core/agent_runtime.py`、`.claude/skills/experience-digest/SKILL.md`、`KnowledgeMemoryView.vue`）。
+- **要做**：先用脱敏内网真实会话跑通双阶段离线 A/B 评测（同预算/发布预算盲评提取 + 隔离成对端到端回放含邻近负样本），再单步交付上传前隐私白名单与 14 天工件清理、统一任务入选与保真提取、6 类通用分类（含 7 个数据子类型与强证据契约）、基于 `(scope, canonical_subject, claim_key)` 的去重与版本校验留痕审批、管理员专属 L1 护栏 + L2 字节预算目录 + 稳定文件名、多端（主站/Widget/OntoFoundry）兼容验收及增量 Schema 无损回退。
+- **来源**：用户 2026-12-09 提出；2026-12-09 Codex 评审修订。[设计](design/2026-12-09-knowledge-digest-design.md) · [计划](plans/2026-12-09-knowledge-digest-plan.md)
 
 ### 知识运行前检索与钩子注入（知识修订的后续）
 
