@@ -13,7 +13,7 @@
 ### 一个会话路由到所有助手（新功能，待评审）
 
 - **现状**（2026-12-08 核实）：会话创建时绑定一个助手，发送时 `agent_id` 与话题绑定不同会被拒绝（`dataagent-backend/core/task_submission_service.py:84-87`）；对外 MCP 按助手各有一个地址 `/api/v1/remote-agents/{agent_id}/mcp`。跨两个业务域的问题要换会话并转述中间结果，外部客户端要逐个配置助手。
-- **要做**：默认「自动」由主助手通过 `delegate_agent` 调用用户可用的专业助手（同一任务内串行切换 Pi 段，卡片在同一会话出现，权限模式不超过父级，共用一个运行预算），支持一轮有效的 `@助手`；新增全局 MCP 入口 `/api/v1/remote-agents/mcp`（`list_agents`、`ask(question, agent_id?)` 等）。大型变更，去掉逐助手「MCP 访问」开关，MCP 与网页使用同一份可见目录（用户 2026-12-08 决定）。实施前先评审其余待决项（旧会话转换、撤权追溯、委派上限）。依赖 Widget 统一（PR #116）。
+- **要做**：默认「自动」由主助手通过 `delegate_agent` 调用用户可用的专业助手（同一任务内串行切换 Pi 段，卡片在同一会话出现，权限模式不超过父级，共用一个运行预算），支持一轮有效的 `@助手`；新增全局 MCP 入口 `/api/v1/remote-agents/mcp`（`list_agents`、`ask(question, agent_id?)` 等）。大型变更，去掉逐助手「MCP 访问」开关，MCP 与网页使用同一份可见目录（用户 2026-12-08 决定）。旧会话不转换、撤权不追溯（新动作按当前权限）、每轮最多委派 3 次（全局配置、串行）亦已决定。依赖 Widget 统一（PR #116）。
 - **来源**：用户 2026-12-08 提出（参考 Muse 的 personal agent 方式），Codex 调研并起草设计与计划。[设计](design/2026-12-08-agent-routing-design.md) · [计划](plans/2026-12-08-agent-routing-plan.md)
 
 ### 独立登录 Widget 的统一账号与续聊
