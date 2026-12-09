@@ -912,6 +912,12 @@ def run_suite(screenshots_dir: Path | None = None):
               const conv = outer.querySelector('dataagent-widget-conversation');
               const inner = conv.shadowRoot;
 
+              // Finished answers fold their process; the conclusion keeps one chart.
+              const foldedToggles = inner.querySelectorAll('.dac-process-toggle').length;
+              const foldedChartCount = inner.querySelectorAll('.chart-spec-view').length;
+              inner.querySelectorAll('.dac-process-toggle').forEach(b => b.click());
+              await new Promise(r => setTimeout(r, 300));
+
               const msgCount = inner.querySelectorAll('.dac-message').length;
               const chartCount = inner.querySelectorAll('.chart-spec-view').length;
               const extLink = inner.querySelector('.dac-bubble a[href="https://example.com"]');
@@ -968,9 +974,11 @@ def run_suite(screenshots_dir: Path | None = None):
                 HTMLAnchorElement.prototype.click = origClick;
               }
 
-              return { msgCount, chartCount, extUntouched, histCardDisabled, sandboxAttr, srcdocHasHeading, downloadClicks };
+              return { foldedToggles, foldedChartCount, msgCount, chartCount, extUntouched, histCardDisabled, sandboxAttr, srcdocHasHeading, downloadClicks };
             }""")
             assert rich_res["msgCount"] == 502, f"Expected 502 paged messages, got {rich_res}"
+            assert rich_res["foldedToggles"] >= 1, rich_res
+            assert rich_res["foldedChartCount"] >= 1, rich_res
             assert rich_res["chartCount"] >= 2
             assert rich_res["extUntouched"] is True
             assert rich_res["histCardDisabled"] is True

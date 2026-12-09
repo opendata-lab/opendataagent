@@ -645,7 +645,9 @@ describe('WidgetChat unified conversation', () => {
     expect(extLink).toBeTruthy()
     expect(extLink.hasAttribute('data-dac-file-path')).toBe(false)
 
-    // 3. Thinking block workspace link download
+    // 3. Thinking block workspace link download (open the folded process first)
+    convShadow(wrapper).querySelector('.dac-process-toggle').click()
+    await settle(false)
     convShadow(wrapper).querySelector('.dac-thinking-summary').click()
     await settle(false)
     const thinkLink = convShadow(wrapper).querySelector('.dac-thinking-content a[data-dac-file-path]')

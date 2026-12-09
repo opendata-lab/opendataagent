@@ -35,6 +35,11 @@ const mountWithMessages = async (messages, run = null) => {
 }
 
 const rendered = (el) => el.shadowRoot.querySelector('.dac-messages').innerHTML
+// A finished answer folds its process; open it so the comparison covers it.
+const expandProcess = async (el) => {
+  el.shadowRoot.querySelectorAll('.dac-process-toggle').forEach((button) => button.click())
+  await settle()
+}
 
 /**
  * One assistant turn, as the stored event records a direct DataAgent transport
@@ -91,12 +96,14 @@ describe('history projection', () => {
     const fromRecords = await mountWithMessages([
       { id: 'a-1', role: 'assistant', content: '已识别 4 张表。', records: RECORDS }
     ])
+    await expandProcess(fromRecords)
     const recordsHtml = rendered(fromRecords)
     fromRecords.remove()
 
     const fromBlocks = await mountWithMessages([
       { id: 'a-1', role: 'assistant', content: '已识别 4 张表。', blocks: BLOCKS }
     ])
+    await expandProcess(fromBlocks)
     const blocksHtml = rendered(fromBlocks)
     fromBlocks.remove()
 
