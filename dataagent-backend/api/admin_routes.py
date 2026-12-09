@@ -332,6 +332,13 @@ def admin_list_experiences(
     status: str = Query(default="", pattern="^(|pending|active|disabled)$"),
     scope: str = Query(default="", pattern="^(|agent|global)$"),
     agent_id: str | None = Query(default=None),
+    domain: str = Query(default="", max_length=64),
+    canonical_subject: str = Query(default="", max_length=80),
+    entry_type: str = Query(default="", pattern="^(|procedure|troubleshooting|fact|business|pitfall|preference)$"),
+    verified_by: str = Query(default="", pattern="^(|user|tool|authoritative_doc|both)$"),
+    operation: str = Query(default="", pattern="^(|add|update|deprecate)$"),
+    review_decision: str = Query(default="", pattern="^(|applied|retired|rejected|quarantined)$"),
+    include_archived_proposals: bool = Query(default=False),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
 ):
@@ -341,6 +348,13 @@ def admin_list_experiences(
         status=status,
         scope=scope,
         agent_id=agent_id or "",
+        domain=domain,
+        canonical_subject=canonical_subject,
+        entry_type=entry_type,
+        verified_by=verified_by,
+        operation=operation,
+        review_decision=review_decision,
+        include_archived_proposals=include_archived_proposals,
         page=page,
         page_size=page_size,
     )
@@ -395,12 +409,26 @@ def admin_update_experience(
     payload: ExperienceUpdateRequest,
     user_id: int = Depends(current_user_id),
 ):
+    clearable = {
+        "agent_id",
+        "domain",
+        "canonical_subject",
+        "ontology_object_id",
+        "claim_key",
+        "entry_type",
+        "subtype",
+        "meta",
+    }
+    raw = payload.model_dump(exclude_unset=True)
+    changes = {k: v for k, v in raw.items() if v is not None or k in clearable}
     try:
         updated = experience.update_experience(
             experience_id,
             user_id=user_id,
-            **payload.model_dump(exclude_unset=True, exclude_none=True),
+            **changes,
         )
+    except experience.ExperienceConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if updated is None:

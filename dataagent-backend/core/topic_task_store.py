@@ -955,9 +955,12 @@ class TopicTaskStore(SessionCheckpointStore):
         self._ensure_ready()
         if not self.get_topic(topic_id, context=context):
             return
+        deleted_task_ids: list[str] = []
         conn = self._connect(database=self._schema_name())
         try:
             with conn.cursor() as cur:
+                cur.execute("SELECT task_id FROM da_agent_task WHERE topic_id = %s", (topic_id,))
+                deleted_task_ids = [str(row["task_id"]) for row in cur.fetchall() or [] if row.get("task_id")]
                 # Messages, tasks, queues and checkpoints cascade through their
                 # foreign keys; the event log has none, so it goes explicitly.
                 # Widget behaviour events are kept on purpose for analysis.
@@ -970,6 +973,12 @@ class TopicTaskStore(SessionCheckpointStore):
             delete_topic_workspace(topic_id)
         except Exception as exc:
             logger.warning("Failed to delete topic workspace topic_id=%s error=%s", topic_id, exc)
+        try:
+            from core.experience import propagate_source_deletion
+
+            propagate_source_deletion(task_ids=deleted_task_ids, topic_id=topic_id)
+        except Exception as exc:
+            logger.warning("Failed to propagate source deletion to experience library topic_id=%s error=%s", topic_id, exc)
 
     def list_topic_messages(self, topic_id: str) -> list[dict[str, Any]]:
         self._ensure_ready()

@@ -13,7 +13,13 @@ import redis.asyncio as redis
 
 from config import get_settings
 from core.accounts import AgentAccessDeniedError, get_account_store, require_agent_access
-from core.experience import DIGEST_AGENT_ID, candidates_changed, collect_candidates, run_daily_digest
+from core.experience import (
+    DIGEST_AGENT_ID,
+    candidates_changed,
+    cleanup_expired_digest_artifacts,
+    collect_candidates,
+    run_daily_digest,
+)
 from core.logging_config import task_id_var, topic_id_var
 from core.task_control import PARKED_TASK_STATUSES, CancelReason
 from core.task_submission_service import compute_next_run_at, submit_message_task
@@ -539,6 +545,10 @@ class TaskCoordinator:
                     claimed = await self._redis.set(f"da:experience:digest:{day.isoformat()}", self.instance_id, ex=86400, nx=True)
                     if claimed:
                         await run_daily_digest(day)
+                        try:
+                            await asyncio.to_thread(cleanup_expired_digest_artifacts)
+                        except Exception:
+                            logger.exception("Experience digest artifact cleanup failed")
             except asyncio.CancelledError:
                 raise
             except Exception:

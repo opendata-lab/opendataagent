@@ -1,26 +1,1127 @@
-"""Experience library against real MySQL; opt in with DATAAGENT_TEST_MYSQL=1."""
+"""Experience library tests:
+- Unconditional unit/contract/migration tests (SQLite in-memory harness, no MySQL required).
+- Real MySQL integration tests gated by DATAAGENT_TEST_MYSQL=1.
+"""
 
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import os
+import re
+import sqlite3
 import sys
-from datetime import datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import sqlalchemy as sa
+from alembic.config import Config as AlembicConfig
+from alembic.operations import Operations
+from alembic.runtime.migration import MigrationContext
+from alembic.script import ScriptDirectory
+from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from core import experience  # noqa: E402
-from core.time_utils import get_business_tz  # noqa: E402
+from core.time_utils import business_day_bounds, get_business_tz, utc_now  # noqa: E402
 from core.topic_task_store import TopicTaskStore  # noqa: E402
 
-pytestmark = pytest.mark.skipif(os.environ.get("DATAAGENT_TEST_MYSQL") != "1", reason="local MySQL integration opt-in")
+_mysql = pytest.mark.skipif(
+    os.environ.get("DATAAGENT_TEST_MYSQL") != "1",
+    reason="local MySQL integration opt-in",
+)
 
+BACKEND_ROOT = Path(__file__).resolve().parent.parent
+MIGRATION_000050 = (
+    BACKEND_ROOT / "alembic" / "versions" / "20261209_000050_knowledge_digest_schema.py"
+)
 AGENT = "agent_exp_test"
 
+
+def _sample_candidate(**overrides):
+    base = {
+        "operation": "add",
+        "target_experience_id": None,
+        "target_version": None,
+        "domain": "交易",
+        "canonical_subject": "订单",
+        "ontology_object_id": "should_be_ignored_phase1",
+        "claim_key": "monthly_new_buyer_retention",
+        "entry_type": "procedure",
+        "subtype": "analysis_method",
+        "title": "新客月度留存按首单月对齐",
+        "when": "分析新客按月复购留存趋势时",
+        "body": "按 user_id 求有效订单首购月 cohort_month，再关联后续月订单算月差并核对 M0 总人数。",
+        "source_task_ids": ["task_201"],
+        "meta": {
+            "verified_by": "both",
+            "source_ref": "task_201#step3-5",
+            "checked_scope": "bi_dw.dws_trade_order_d 近半年聚合校验",
+            "applicability": {"audience": "数据分析助手", "condition": "按月计算新客留存矩阵"},
+            "targets": ["bi_dw.dws_trade_order_d"],
+            "evidence": "参数化 CTE 校验：SUM(m0_users)=当月新客数（差值=0），留存率在 [0,1]",
+            "feedback_signal": "like",
+            "recheck_days": 180,
+            "confidence": 0.99,
+            "load_tier": "L1",
+            "fields": {
+                "decision": "评估不同获客月份新客复购表现",
+                "prerequisites": ["已明确有效订单过滤口径"],
+                "steps": ["求首单月 cohort_month", "按月差聚合留存率"],
+                "validation": "核对 M0 人数等于新增买家数",
+            },
+        },
+    }
+    for k, v in overrides.items():
+        if k == "meta" and isinstance(v, dict):
+            base["meta"] = {**base["meta"], **v}
+        else:
+            base[k] = v
+    return base
+
+
+# ---- In-memory SQLite harness for DB-backed experience unit tests --------
+
+_DT_COLUMNS = frozenset({
+    "created_at",
+    "updated_at",
+    "recheck_after",
+    "reviewed_at",
+    "finished_at",
+    "feedback_at",
+})
+
+
+def _parse_sqlite_dt(val):
+    if val is None or isinstance(val, datetime):
+        return val
+    text = str(val).strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+    except ValueError:
+        return val
+
+
+def _format_sqlite_param(val):
+    if isinstance(val, datetime):
+        dt = val.astimezone(UTC) if val.tzinfo else val.replace(tzinfo=UTC)
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+    return val
+
+
+class _SqliteCompatCursor:
+    def __init__(self, cur: sqlite3.Cursor):
+        self._cur = cur
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self._cur.close()
+        return False
+
+    @property
+    def rowcount(self) -> int:
+        return self._cur.rowcount
+
+    def execute(self, sql: str, params=()):
+        translated = re.sub(r"\s+FOR\s+UPDATE\b", "", sql, flags=re.I)
+        translated = translated.replace("%%", "%").replace("%s", "?")
+        seq = tuple(_format_sqlite_param(p) for p in (params or ()))
+        self._cur.execute(translated, seq)
+
+    def _convert_row(self, row: sqlite3.Row | None) -> dict | None:
+        if row is None:
+            return None
+        d = dict(row)
+        for col in _DT_COLUMNS:
+            if col in d and d[col] is not None:
+                d[col] = _parse_sqlite_dt(d[col])
+        return d
+
+    def fetchone(self):
+        return self._convert_row(self._cur.fetchone())
+
+    def fetchall(self):
+        return [self._convert_row(r) for r in self._cur.fetchall()]
+
+
+class _SqliteCompatConn:
+    def __init__(self, raw: sqlite3.Connection):
+        self._raw = raw
+
+    def cursor(self):
+        return _SqliteCompatCursor(self._raw.cursor())
+
+    def commit(self):
+        self._raw.commit()
+
+    def rollback(self):
+        self._raw.rollback()
+
+    def close(self):
+        # Keep in-memory DB alive across calls in the same test.
+        pass
+
+
+@pytest.fixture
+def mem_db(monkeypatch):
+    raw = sqlite3.connect(":memory:", check_same_thread=False)
+    raw.row_factory = sqlite3.Row
+    raw.create_function("LOCATE", 2, lambda sub, s: (str(s or "").find(str(sub or "")) + 1) if sub else 1)
+    raw.create_function("JSON_UNQUOTE", 1, lambda v: v)
+    raw.create_function("LEFT", 2, lambda s, n: str(s or "")[: int(n or 0)])
+    raw.executescript(
+        """
+        CREATE TABLE da_user (
+            id INTEGER PRIMARY KEY,
+            username TEXT,
+            display_name TEXT
+        );
+        CREATE TABLE da_agent_topic (
+            topic_id TEXT PRIMARY KEY,
+            agent_id TEXT,
+            user_id INTEGER,
+            title TEXT,
+            source TEXT DEFAULT 'web',
+            is_agent_preview INTEGER DEFAULT 0,
+            digest_target_agent_id TEXT,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE da_agent_task (
+            task_id TEXT PRIMARY KEY,
+            topic_id TEXT,
+            agent_id TEXT,
+            task_status TEXT,
+            error_json TEXT,
+            finished_at TEXT,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE da_agent_message (
+            message_id TEXT PRIMARY KEY,
+            topic_id TEXT,
+            task_id TEXT,
+            sender_type TEXT,
+            seq_id INTEGER,
+            content TEXT,
+            feedback TEXT DEFAULT '',
+            feedback_at TEXT,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE da_agent_sdk_record (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT,
+            topic_id TEXT,
+            turn_index INTEGER DEFAULT 1,
+            record_type TEXT DEFAULT 'agent_event',
+            event_type TEXT,
+            data TEXT,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE da_agent_experience (
+            experience_id TEXT PRIMARY KEY,
+            version INTEGER NOT NULL DEFAULT 1,
+            title TEXT NOT NULL,
+            when_text TEXT NOT NULL,
+            scope TEXT NOT NULL DEFAULT 'agent',
+            agent_id TEXT,
+            content TEXT NOT NULL,
+            domain TEXT,
+            canonical_subject TEXT,
+            ontology_object_id TEXT,
+            claim_key TEXT,
+            entry_type TEXT,
+            subtype TEXT,
+            operation TEXT NOT NULL DEFAULT 'add',
+            target_experience_id TEXT,
+            target_version INTEGER,
+            dedup_key TEXT,
+            content_fingerprint TEXT,
+            meta_json TEXT,
+            recheck_after TEXT,
+            review_decision TEXT,
+            reviewed_at TEXT,
+            source_task_ids_json TEXT,
+            digest_topic_id TEXT,
+            status TEXT NOT NULL DEFAULT 'pending',
+            user_id INTEGER,
+            updated_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE da_agent_experience_review (
+            review_id TEXT PRIMARY KEY,
+            proposal_id TEXT,
+            target_experience_id TEXT,
+            operation TEXT NOT NULL,
+            decision TEXT NOT NULL,
+            target_version_before INTEGER,
+            target_version_after INTEGER,
+            before_json TEXT,
+            after_json TEXT,
+            reviewer_user_id INTEGER,
+            reviewed_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
+        """
+    )
+    raw.commit()
+    monkeypatch.setattr(experience, "_connect", lambda: _SqliteCompatConn(raw))
+    yield raw
+    raw.close()
+
+
+# ---- Migration 000050 unit tests (no MySQL 3326 touched) ----------------
+
+def _load_migration_000050():
+    spec = importlib.util.spec_from_file_location("mig_20261209_000050", MIGRATION_000050)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_migration_000050_revision_chain_schema_and_idempotency():
+    mig = _load_migration_000050()
+    assert mig.revision == "20261209_000050"
+    assert mig.down_revision == "20261203_000049"
+
+    # Verify Alembic script graph links 20261203_000049 -> 20261209_000050.
+    cfg = AlembicConfig()
+    cfg.set_main_option("script_location", str(BACKEND_ROOT / "alembic"))
+    script = ScriptDirectory.from_config(cfg)
+    rev = script.get_revision("20261209_000050")
+    assert rev is not None and rev.down_revision == "20261203_000049"
+
+    with pytest.raises(RuntimeError, match="restore-db.sh"):
+        mig.downgrade()
+
+    # Run upgrade() twice against an in-memory SQLite DB mimicking pre-000050 schema.
+    engine = sa.create_engine("sqlite:///:memory:")
+    with engine.begin() as conn:
+        conn.execute(
+            sa.text(
+                """
+                CREATE TABLE da_agent_experience (
+                    experience_id VARCHAR(64) PRIMARY KEY,
+                    title VARCHAR(40) NOT NULL,
+                    when_text VARCHAR(120) NOT NULL,
+                    scope VARCHAR(16) NOT NULL,
+                    agent_id VARCHAR(64),
+                    content TEXT NOT NULL,
+                    source_task_ids_json TEXT,
+                    digest_topic_id VARCHAR(64),
+                    status VARCHAR(16) NOT NULL,
+                    user_id BIGINT,
+                    updated_by VARCHAR(255) NOT NULL,
+                    created_at DATETIME NOT NULL,
+                    updated_at DATETIME NOT NULL
+                )
+                """
+            )
+        )
+        ctx = MigrationContext.configure(conn)
+        with Operations.context(ctx):
+            mig.upgrade()
+            # Re-run upgrade() to verify full idempotency.
+            mig.upgrade()
+
+        insp = sa.inspect(conn)
+        cols = {c["name"] for c in insp.get_columns("da_agent_experience")}
+        expected_cols = {
+            "version",
+            "domain",
+            "canonical_subject",
+            "ontology_object_id",
+            "claim_key",
+            "entry_type",
+            "subtype",
+            "operation",
+            "target_experience_id",
+            "target_version",
+            "dedup_key",
+            "content_fingerprint",
+            "meta_json",
+            "recheck_after",
+            "review_decision",
+            "reviewed_at",
+        }
+        assert expected_cols <= cols
+        assert "load_tier" not in cols
+        assert "superseded_by" not in cols
+
+        exp_indexes = {idx["name"] for idx in insp.get_indexes("da_agent_experience")}
+        assert {
+            "idx_da_agent_experience_domain_subject",
+            "idx_da_agent_experience_ontology",
+            "idx_da_agent_experience_target",
+            "idx_da_agent_experience_dedup",
+        } <= exp_indexes
+
+        assert insp.has_table("da_agent_experience_review")
+        rev_cols = {c["name"] for c in insp.get_columns("da_agent_experience_review")}
+        assert {
+            "review_id",
+            "proposal_id",
+            "target_experience_id",
+            "operation",
+            "decision",
+            "target_version_before",
+            "target_version_after",
+            "before_json",
+            "after_json",
+            "reviewer_user_id",
+            "reviewed_at",
+        } <= rev_cols
+        rev_indexes = {idx["name"] for idx in insp.get_indexes("da_agent_experience_review")}
+        assert {
+            "idx_da_agent_experience_review_target",
+            "idx_da_agent_experience_review_proposal",
+        } <= rev_indexes
+
+
+# ---- Plan §1 unit/contract tests -----------------------------------------
+
+def test_publish_sanitization_blocks_credentials_pii_and_detail_rows(mem_db, monkeypatch, tmp_path):
+    from core import topic_files
+
+    bad_samples = [
+        ("phone", "联系客户 13812345678 确认口径"),
+        ("email", "联系 owner@company.com 获取权限"),
+        ("dsn", "使用 mysql://root:pass123@10.0.0.5:3306/prod 查询"),
+        ("api_key", "配置 sk-proj-abcdefghijklmnopqrstuvwxyz123456"),
+        ("internal_ip", "直连 192.168.10.25 节点"),
+        ("id_card", "身份证 110101199001011234 跳过"),
+        ("md_table", "| user | amt |\n| --- | --- |\n| u1 | 100 |\n| u2 | 200 |"),
+        ("json_rows", '样本 [{"user_id": 1, "amt": 10}, {"user_id": 2, "amt": 20}]'),
+        ("csv_rows", "user_id,name,amt\n1,张三,100\n2,李四,200"),
+    ]
+    # Admin create blocked for all sensitive patterns.
+    for label, text in bad_samples:
+        with pytest.raises(ValueError, match="sensitive content blocked"):
+            experience.create_experience(
+                title=f"bad-{label}",
+                when_text="查询时",
+                body=text,
+                scope="global",
+                agent_id=None,
+                updated_by="admin",
+            )
+
+    # Admin edit blocked when introducing sensitive data into existing clean entry.
+    clean = experience.create_experience(
+        title="干净条目",
+        when_text="查 GMV 时",
+        body="GMV 排除测试单与取消单。",
+        scope="global",
+        agent_id=None,
+        updated_by="admin",
+    )
+    with pytest.raises(ValueError, match="sensitive content blocked"):
+        experience.update_experience(clean["experience_id"], body="改成连 10.20.30.40 查明细")
+
+    # Digest candidate collection also blocks sensitive content in body or meta.evidence.
+    out = tmp_path / "candidates.json"
+    out.write_text(
+        json.dumps(
+            [
+                _sample_candidate(body="发现手机号 13987654321 属于测试账号"),
+                _sample_candidate(
+                    claim_key="bad_evidence",
+                    meta={"evidence": "密码 password=secret123 验证通过"},
+                ),
+                _sample_candidate(claim_key="good_clean"),
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(topic_files, "safe_workspace_file", lambda tid, rel: out)
+    monkeypatch.setattr(
+        experience,
+        "get_topic_task_store",
+        lambda: SimpleNamespace(
+            get_topic=lambda tid: {
+                "topic_id": tid,
+                "agent_id": experience.DIGEST_AGENT_ID,
+                "digest_target_agent_id": AGENT,
+            }
+        ),
+    )
+    stored = experience.collect_candidates("topic_d1", "task_d1")
+    assert stored == 1
+    pending = experience.list_experiences(status="pending", agent_id=AGENT)["items"]
+    assert [p["claim_key"] for p in pending] == ["good_clean"]
+    # confidence and load_tier must never be persisted; ontology_object_id forced None.
+    assert "confidence" not in (pending[0]["meta"] or {})
+    assert "load_tier" not in (pending[0]["meta"] or {})
+    assert pending[0]["ontology_object_id"] is None
+
+
+def test_dedup_key_recomputes_on_subject_edit_and_fingerprint_suppresses_retries(mem_db, monkeypatch, tmp_path):
+    from core import topic_files
+
+    k1 = experience.compute_dedup_key("agent", AGENT, "订单", "retention_method")
+    k2 = experience.compute_dedup_key("agent", AGENT, "订单", "order_status_dict")
+    k3 = experience.compute_dedup_key("agent", AGENT, "GMV", "retention_method")
+    assert k1 and k2 and k3
+    assert k1 != k2  # Same subject, different claim_key do NOT collide.
+    assert k1 != k3  # Different subject does NOT collide.
+
+    entry = experience.create_experience(
+        title="订单留存",
+        when_text="查留存时",
+        body="按首购月对齐。",
+        scope="agent",
+        agent_id=AGENT,
+        domain="交易",
+        canonical_subject="订单",
+        claim_key="retention_method",
+    )
+    assert entry["dedup_key"] == k1
+
+    # Editing domain only does NOT change dedup_key.
+    dom_edited = experience.update_experience(entry["experience_id"], domain="电商交易")
+    assert dom_edited["dedup_key"] == k1
+
+    # Editing canonical_subject recomputes dedup_key.
+    subj_edited = experience.update_experience(entry["experience_id"], canonical_subject="GMV")
+    assert subj_edited["dedup_key"] == k3
+
+    # Content fingerprint suppresses duplicate retries across different digest topics.
+    out = tmp_path / "candidates.json"
+    cand = _sample_candidate(claim_key="idempotent_claim")
+    out.write_text(json.dumps([cand], ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(topic_files, "safe_workspace_file", lambda tid, rel: out)
+    monkeypatch.setattr(
+        experience,
+        "get_topic_task_store",
+        lambda: SimpleNamespace(
+            get_topic=lambda tid: {
+                "topic_id": tid,
+                "agent_id": experience.DIGEST_AGENT_ID,
+                "digest_target_agent_id": AGENT,
+            }
+        ),
+    )
+    assert experience.collect_candidates("topic_day1", "task_day1") == 1
+    assert experience.collect_candidates("topic_day2", "task_day2") == 0
+
+
+def test_review_transactions_version_conflicts_scope_guards_and_audit_preservation(mem_db):
+    # Create an active target entry (v1).
+    target = experience.create_experience(
+        title="旧 GMV 口径",
+        when_text="计算 GMV 时",
+        body="旧版 GMV 说明。",
+        scope="agent",
+        agent_id=AGENT,
+        domain="交易",
+        canonical_subject="GMV",
+        claim_key="gmv_rule",
+        entry_type="business",
+        subtype="metric_definition",
+        meta={"verified_by": "user", "targets": ["bi_dw.dws_trade_order_d"]},
+        source_task_ids=["task_old"],
+    )
+    assert target["version"] == 1
+
+    # Create a pending update proposal targeting v1.
+    upd = experience.create_experience(
+        title="新版 GMV 口径",
+        when_text="计算电商线 GMV 时",
+        body="排除测试单和取消单，不扣退款。",
+        scope="agent",
+        agent_id=AGENT,
+        status="pending",
+        digest_topic_id="topic_d_upd",
+        domain="交易",
+        canonical_subject="GMV",
+        claim_key="gmv_rule",
+        entry_type="business",
+        subtype="metric_definition",
+        operation="update",
+        target_experience_id=target["experience_id"],
+        target_version=1,
+        source_task_ids=["task_new"],
+        meta={"verified_by": "user", "evidence": "用户确认不扣退款"},
+    )
+
+    # Stale expected_target_version raises ExperienceConflictError (409).
+    with pytest.raises(experience.ExperienceConflictError, match="version conflict"):
+        experience.update_experience(
+            upd["experience_id"],
+            status="active",
+            expected_target_version=99,
+            user_id=7,
+        )
+
+    # Cross-scope update attempt rejected and rolled back.
+    with pytest.raises(experience.ExperienceConflictError, match="scope/agent mismatch"):
+        experience.update_experience(
+            upd["experience_id"],
+            status="active",
+            scope="global",
+            agent_id=None,
+            expected_target_version=1,
+            user_id=7,
+        )
+
+    # Concurrent edit bumps target to v2 -> approving proposal captured at v1 fails with 409.
+    experience.update_experience(target["experience_id"], title="人工修订 GMV", user_id=7)
+    refreshed_target = experience.get_experience(target["experience_id"])
+    assert refreshed_target["version"] == 2
+    with pytest.raises(experience.ExperienceConflictError, match="version conflict"):
+        experience.update_experience(upd["experience_id"], status="active", user_id=7)
+
+    # Approving with the refreshed expected_target_version=2 succeeds!
+    applied_proposal = experience.update_experience(
+        upd["experience_id"],
+        status="active",
+        expected_target_version=2,
+        user_id=7,
+        updated_by="admin",
+    )
+    # Proposal is preserved (NOT deleted), archived with review_decision='applied'.
+    assert applied_proposal["status"] == "disabled"
+    assert applied_proposal["review_decision"] == "applied"
+    assert applied_proposal["reviewed_at"]
+    assert applied_proposal["target_item"]["version"] == 3
+
+    updated_target = experience.get_experience(target["experience_id"])
+    assert updated_target["version"] == 3
+    assert updated_target["title"] == "新版 GMV 口径"
+    assert updated_target["source_task_ids"] == ["task_old", "task_new"]
+
+    # Archived proposal is hidden from default list, visible via review_decision filter.
+    default_ids = {i["experience_id"] for i in experience.list_experiences(agent_id=AGENT)["items"]}
+    assert target["experience_id"] in default_ids
+    assert upd["experience_id"] not in default_ids
+    archived_ids = {
+        i["experience_id"]
+        for i in experience.list_experiences(agent_id=AGENT, review_decision="applied")["items"]
+    }
+    assert upd["experience_id"] in archived_ids
+
+    # Review audit table recorded before/after snapshots and versions.
+    reviews = experience.list_experience_reviews(target_experience_id=target["experience_id"])
+    assert len(reviews) == 1
+    assert reviews[0]["operation"] == "update"
+    assert reviews[0]["decision"] == "applied"
+    assert reviews[0]["target_version_before"] == 2
+    assert reviews[0]["target_version_after"] == 3
+    assert reviews[0]["before"]["title"] == "人工修订 GMV"
+    assert reviews[0]["after"]["title"] == "新版 GMV 口径"
+    assert reviews[0]["reviewer_user_id"] == 7
+
+    # Pending deprecate proposal: retiring disables target and archives proposal.
+    dep = experience.create_experience(
+        title="废弃旧 GMV 口径",
+        when_text="旧口径已废止",
+        body="新表已替换旧口径。",
+        scope="agent",
+        agent_id=AGENT,
+        status="pending",
+        digest_topic_id="topic_d_dep",
+        domain="交易",
+        canonical_subject="GMV",
+        claim_key="gmv_rule",
+        operation="deprecate",
+        target_experience_id=target["experience_id"],
+        target_version=3,
+    )
+    retired_prop = experience.update_experience(
+        dep["experience_id"],
+        status="disabled",
+        review_decision="retired",
+        expected_target_version=3,
+        user_id=7,
+    )
+    assert retired_prop["status"] == "disabled"
+    assert retired_prop["review_decision"] == "retired"
+    assert experience.get_experience(target["experience_id"])["status"] == "disabled"
+
+    # Targeting an already-disabled entry is rejected.
+    dep2 = experience.create_experience(
+        title="重复废弃",
+        when_text="已停用",
+        body="目标已停用。",
+        scope="agent",
+        agent_id=AGENT,
+        status="pending",
+        digest_topic_id="topic_d_dep2",
+        operation="deprecate",
+        target_experience_id=target["experience_id"],
+        target_version=4,
+    )
+    with pytest.raises(experience.ExperienceConflictError, match="not active"):
+        experience.update_experience(dep2["experience_id"], review_decision="retired", expected_target_version=4)
+
+    # Rejecting a pending proposal preserves it with review_decision='rejected' and logs audit.
+    rejected = experience.update_experience(dep2["experience_id"], status="disabled", user_id=7)
+    assert rejected["status"] == "disabled"
+    assert rejected["review_decision"] == "rejected"
+    assert experience.get_experience(dep2["experience_id"]) is not None
+    dep_reviews = experience.list_experience_reviews(proposal_id=dep2["experience_id"])
+    assert len(dep_reviews) == 1 and dep_reviews[0]["decision"] == "rejected"
+
+
+def test_artifact_expiration_cleanup_and_source_deletion_propagation(mem_db, monkeypatch, tmp_path):
+    from core import topic_workspace
+
+    monkeypatch.setattr(
+        topic_workspace,
+        "resolve_topic_workspace",
+        lambda tid: tmp_path / tid / "workspace",
+    )
+    now = utc_now()
+    old_ts = (now - timedelta(days=20)).strftime("%Y-%m-%d %H:%M:%S")
+    fresh_ts = (now - timedelta(days=3)).strftime("%Y-%m-%d %H:%M:%S")
+
+    mem_db.execute(
+        "INSERT INTO da_agent_topic (topic_id, agent_id, title, created_at) VALUES (?, ?, ?, ?)",
+        ("digest_old", experience.DIGEST_AGENT_ID, "old", old_ts),
+    )
+    mem_db.execute(
+        "INSERT INTO da_agent_topic (topic_id, agent_id, title, created_at) VALUES (?, ?, ?, ?)",
+        ("digest_fresh", experience.DIGEST_AGENT_ID, "fresh", fresh_ts),
+    )
+    mem_db.commit()
+
+    # Populate disk artifacts for both old and fresh digest topics.
+    for tid, content in (
+        ("digest_old", "task_keep_1"),
+        ("digest_fresh", "task_deleted_99 inside topic_deleted_99"),
+    ):
+        ws = tmp_path / tid / "workspace"
+        (ws / "uploads").mkdir(parents=True, exist_ok=True)
+        (ws / "output").mkdir(parents=True, exist_ok=True)
+        (ws / "uploads" / "sessions-2026-11-15.md").write_text(content, encoding="utf-8")
+        (ws / "uploads" / experience.EXISTING_KNOWLEDGE_FILE).write_text("[]", encoding="utf-8")
+        (ws / experience.CANDIDATES_FILE).write_text("[]", encoding="utf-8")
+
+    # 14-day expiration cleans old digest topic artifacts, leaves fresh topic untouched.
+    cleanup = experience.cleanup_expired_digest_artifacts(retention_days=14, now=now)
+    assert cleanup["topics_cleaned"] == 1
+    assert cleanup["files_removed"] == 3
+    assert not (tmp_path / "digest_old" / "workspace" / "uploads" / "sessions-2026-11-15.md").exists()
+    assert not (tmp_path / "digest_old" / "workspace" / "uploads" / experience.EXISTING_KNOWLEDGE_FILE).exists()
+    assert not (tmp_path / "digest_old" / "workspace" / experience.CANDIDATES_FILE).exists()
+    assert (tmp_path / "digest_fresh" / "workspace" / "uploads" / "sessions-2026-11-15.md").exists()
+
+    # Source deletion scrubs source_task_ids & meta.source_ref and removes stale session uploads.
+    entry = experience.create_experience(
+        title="关联来源条目",
+        when_text="查指标时",
+        body="规则正文。",
+        scope="agent",
+        agent_id=AGENT,
+        digest_topic_id="digest_fresh",
+        source_task_ids=["task_deleted_99", "task_keep_1"],
+        meta={"verified_by": "user", "source_ref": "task_deleted_99#turn2; task_keep_1#turn1"},
+    )
+    prop = experience.propagate_source_deletion(task_ids=["task_deleted_99"], topic_id="topic_deleted_99")
+    assert prop["entries_updated"] == 1
+    assert prop["upload_files_removed"] == 1
+    refreshed = experience.get_experience(entry["experience_id"])
+    assert refreshed["source_task_ids"] == ["task_keep_1"]
+    assert "task_deleted_99" not in refreshed["meta"]["source_ref"]
+    assert "task_keep_1#turn1" in refreshed["meta"]["source_ref"]
+    assert not (tmp_path / "digest_fresh" / "workspace" / "uploads" / "sessions-2026-11-15.md").exists()
+
+
+def test_admin_routes_filters_409_conflict_and_backward_compatibility(mem_db):
+    from main import app
+    from tests.account_test_helpers import bearer_headers, install_fake_accounts
+
+    _store, admin, _alice = install_fake_accounts()
+    client = TestClient(app, headers=bearer_headers(admin.id))
+
+    # Legacy minimal create payload still works unchanged.
+    created = client.post(
+        "/api/v1/nl2sql-admin/experiences",
+        json={
+            "scope": "agent",
+            "agent_id": AGENT,
+            "title": "兼容旧前端创建",
+            "when_text": "查订单时",
+            "body": "排除测试单。",
+        },
+    )
+    assert created.status_code == 200
+    item = created.json()
+    assert item["version"] == 1
+    assert item["operation"] == "add"
+
+    # Sensitive content returns 400.
+    bad = client.post(
+        "/api/v1/nl2sql-admin/experiences",
+        json={
+            "scope": "global",
+            "title": "含敏感信息",
+            "when_text": "查订单时",
+            "body": "账号密码 password=supersecret",
+        },
+    )
+    assert bad.status_code == 400
+
+    # Edit domain/subject + optimistic version conflict -> 409.
+    ok_patch = client.patch(
+        f"/api/v1/nl2sql-admin/experiences/{item['experience_id']}",
+        json={
+            "domain": "交易",
+            "canonical_subject": "订单",
+            "claim_key": "exclude_test",
+            "entry_type": "business",
+            "meta": {"verified_by": "user", "targets": ["bi_dw.dws_trade_order_d"]},
+        },
+    )
+    assert ok_patch.status_code == 200
+    assert ok_patch.json()["version"] == 2
+    assert ok_patch.json()["domain"] == "交易"
+
+    conflict = client.patch(
+        f"/api/v1/nl2sql-admin/experiences/{item['experience_id']}",
+        json={"title": "旧版本覆盖", "expected_version": 1},
+    )
+    assert conflict.status_code == 409
+
+    # New query filters work on GET /experiences.
+    filtered = client.get(
+        "/api/v1/nl2sql-admin/experiences",
+        params={"domain": "交易", "canonical_subject": "订单", "entry_type": "business", "verified_by": "user"},
+    )
+    assert filtered.status_code == 200
+    assert filtered.json()["total"] == 1
+
+    # Injection preview returns semantic catalog metrics.
+    preview = client.get("/api/v1/nl2sql-admin/experiences/injection-preview", params={"agent_id": AGENT})
+    assert preview.status_code == 200
+    body = preview.json()
+    assert "catalog_text" in body and "catalog_bytes" in body and "max_catalog_bytes" in body
+
+
+# ---- Plan §2 unit/contract tests -----------------------------------------
+
+def test_pure_error_day_and_pure_late_feedback_day_discovery_and_extraction(mem_db, monkeypatch):
+    day = date(2026, 12, 8)
+    day_start, _ = business_day_bounds(day)
+    earlier = (day_start - timedelta(days=3)).astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")
+    in_day = (day_start + timedelta(hours=2)).astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")
+
+    # Agent 1: pure error day (only an error task with tool error, zero finished tasks).
+    mem_db.execute(
+        "INSERT INTO da_agent_topic (topic_id, agent_id, title, is_agent_preview) VALUES (?, ?, ?, 0)",
+        ("t_err", "agent_pure_error", "err"),
+    )
+    mem_db.execute(
+        "INSERT INTO da_agent_task (task_id, topic_id, agent_id, task_status, error_json, finished_at) VALUES (?, ?, ?, 'error', ?, ?)",
+        ("task_err_1", "t_err", "agent_pure_error", '{"code":"sql_err"}', in_day),
+    )
+    mem_db.execute(
+        "INSERT INTO da_agent_message (message_id, topic_id, task_id, sender_type, seq_id, content) VALUES ('m1', 't_err', 'task_err_1', 'user', 1, '排查提交态')",
+    )
+    mem_db.execute(
+        "INSERT INTO da_agent_message (message_id, topic_id, task_id, sender_type, seq_id, content) VALUES ('m2', 't_err', 'task_err_1', 'assistant', 2, '查询失败')",
+    )
+
+    # Agent 2: pure late-feedback day (finished 3 days earlier, rated dislike on `day`).
+    mem_db.execute(
+        "INSERT INTO da_agent_topic (topic_id, agent_id, title, is_agent_preview) VALUES (?, ?, ?, 0)",
+        ("t_fb", "agent_late_fb", "fb"),
+    )
+    mem_db.execute(
+        "INSERT INTO da_agent_task (task_id, topic_id, agent_id, task_status, finished_at) VALUES (?, ?, ?, 'finished', ?)",
+        ("task_fb_1", "t_fb", "agent_late_fb", earlier),
+    )
+    mem_db.execute(
+        "INSERT INTO da_agent_message (message_id, topic_id, task_id, sender_type, seq_id, content) VALUES ('m3', 't_fb', 'task_fb_1', 'user', 1, '查 GMV')",
+    )
+    mem_db.execute(
+        "INSERT INTO da_agent_message (message_id, topic_id, task_id, sender_type, seq_id, content, feedback, feedback_at) VALUES ('m4', 't_fb', 'task_fb_1', 'assistant', 2, '结果 100', 'dislike', ?)",
+        (in_day,),
+    )
+    mem_db.commit()
+
+    monkeypatch.setattr(
+        experience,
+        "get_topic_task_store",
+        lambda: SimpleNamespace(list_sdk_records=lambda **kw: []),
+    )
+
+    discovered = experience.agents_with_tasks(day)
+    assert "agent_pure_error" in discovered
+    assert "agent_late_fb" in discovered
+
+    err_md, err_cnt = experience.build_session_records("agent_pure_error", day)
+    assert err_cnt == 1
+    assert "- 结果：失败" in err_md
+    assert "- 用户评价：无" in err_md
+
+    fb_md, fb_cnt = experience.build_session_records("agent_late_fb", day)
+    assert fb_cnt == 1
+    assert "- 结果：完成" in fb_md
+    assert "- 用户评价：dislike" in fb_md
+
+
+def test_awaiting_approval_excluded_pagination_over_500_and_tail_budget_preservation():
+    # 1. awaiting_approval / not_executed excluded from success evidence & [重试修复] pairing.
+    records = [
+        {"seq_id": 1, "event_type": "tool.started", "data": {"tool_call_id": "c1", "tool_name": "bash", "input": {"command": "run_sql --sql 'select 1'"}}},
+        {"seq_id": 2, "event_type": "tool.completed", "data": {"tool_call_id": "c1", "tool_name": "bash", "is_error": True, "output": "ERROR: unknown column"}},
+        {"seq_id": 3, "event_type": "tool.started", "data": {"tool_call_id": "c2", "tool_name": "bash", "input": {"command": "delete_table"}}},
+        {"seq_id": 4, "event_type": "tool.completed", "data": {"tool_call_id": "c2", "tool_name": "bash", "is_error": False, "awaiting_approval": True, "output": None}},
+        {"seq_id": 5, "event_type": "tool.started", "data": {"tool_call_id": "c3", "tool_name": "bash", "input": {"command": "skipped_cmd"}}},
+        {"seq_id": 6, "event_type": "tool.completed", "data": {"tool_call_id": "c3", "tool_name": "bash", "is_error": False, "not_executed": True, "output": None}},
+        {"seq_id": 7, "event_type": "tool.started", "data": {"tool_call_id": "c4", "tool_name": "bash", "input": {"command": "SHOW CREATE TABLE orders"}}},
+        {"seq_id": 8, "event_type": "tool.completed", "data": {"tool_call_id": "c4", "tool_name": "bash", "is_error": False, "output": "CREATE TABLE orders (order_status INT COMMENT '10=待支付')"}},
+    ]
+    steps = experience._structured_steps(records)
+    assert steps[0]["kind"] == "error"
+    assert steps[1]["kind"] == "not_executed" and "待审批/未执行" in steps[1]["text"] and "[重试修复]" not in steps[1]["text"]
+    assert steps[2]["kind"] == "not_executed" and "待审批/未执行" in steps[2]["text"] and "[重试修复]" not in steps[2]["text"]
+    # Real execution after prior error IS paired as [重试修复] even across intervening not_executed events.
+    assert steps[3]["kind"] == "retry_fix" and "[重试修复]" in steps[3]["text"]
+
+    # 2. Pagination pulls >500 SDK records without truncation.
+    total_records = [
+        {"seq_id": i, "event_type": "content.completed", "data": {}}
+        for i in range(1, 651)
+    ]
+
+    class _PagedStore:
+        def __init__(self):
+            self.calls = 0
+
+        def list_sdk_records(self, *, task_id, after_id=0, limit=500):
+            self.calls += 1
+            return [r for r in total_records if r["seq_id"] > after_id][:limit]
+
+    pstore = _PagedStore()
+    fetched = experience._fetch_all_sdk_records(pstore, "task_big")
+    assert len(fetched) == 650
+    assert pstore.calls == 2
+
+    # 3. Long task (>6500 chars): middle exploration steps dropped, final fix + answer + feedback preserved!
+    many_steps = []
+    for i in range(1, 35):
+        many_steps.append({
+            "seq_id": i * 2 - 1,
+            "event_type": "tool.started",
+            "data": {"tool_call_id": f"e{i}", "tool_name": "bash", "input": {"command": f"explore_step_{i} " + ("x" * 200)}},
+        })
+        many_steps.append({
+            "seq_id": i * 2,
+            "event_type": "tool.completed",
+            "data": {"tool_call_id": f"e{i}", "tool_name": "bash", "is_error": False, "output": f"mid_out_{i} " + ("y" * 200)},
+        })
+    # Add decisive error -> retry_fix at the very end.
+    many_steps.extend([
+        {"seq_id": 901, "event_type": "tool.started", "data": {"tool_call_id": "err_last", "tool_name": "bash", "input": {"command": "bad_join_query"}}},
+        {"seq_id": 902, "event_type": "tool.completed", "data": {"tool_call_id": "err_last", "tool_name": "bash", "is_error": True, "output": "ERROR: duplicate join key"}},
+        {"seq_id": 903, "event_type": "tool.started", "data": {"tool_call_id": "fix_last", "tool_name": "bash", "input": {"command": "fixed_pre_agg_query"}}},
+        {"seq_id": 904, "event_type": "tool.completed", "data": {"tool_call_id": "fix_last", "tool_name": "bash", "is_error": False, "output": '{"rows": [{"diff": 0}], "columns": ["diff"]}'}},
+    ])
+    task = {
+        "task_id": "task_long",
+        "topic_id": "topic_long",
+        "task_status": "finished",
+        "feedback": "like",
+        "question": "统计电商线 GMV",
+        "answer": "已按用户纠正后的口径重新计算：电商线 GMV 排除测试单和取消单，不扣退款。\n```sql\nSELECT SUM(pay_amt_fen)/100 FROM bi_dw.dws_trade_order_d WHERE dt = '2026-12-01' AND user_id = 12345678\n```\n| user | amt |\n| --- | --- |\n| 张三 | 999 |\n```chart_spec\n{\"type\":\"bar\"}\n```",
+    }
+    section = experience._format_task_section(1, task, many_steps)
+    assert len(section) <= experience.MAX_TASK_CHARS
+    assert "已省略" in section
+    assert "bad_join_query" in section
+    assert "fixed_pre_agg_query" in section and "[重试修复]" in section
+    assert "已按用户纠正后的口径重新计算" in section
+    assert "- 用户评价：like" in section
+    # Parameterized SQL template preserved; table & chart_spec stripped; literals parameterized!
+    assert "```sql" in section
+    assert ":date" in section and ":id" in section
+    assert "2026-12-01" not in section and "12345678" not in section
+    assert "张三" not in section and "chart_spec" not in section
+
+
+def test_pre_upload_sanitization_and_existing_knowledge_snapshot(mem_db, monkeypatch):
+    from core import agent_profile_service, task_submission_service, topic_files
+
+    # Seed one active entry to verify existing_knowledge.json upload.
+    experience.create_experience(
+        title="订单状态字典",
+        when_text="按 order_status 过滤时",
+        body="10=待支付，20=已支付，90=已取消。",
+        scope="agent",
+        agent_id=AGENT,
+        domain="交易",
+        canonical_subject="订单",
+        claim_key="order_status_dict",
+        entry_type="fact",
+        subtype="enum_mapping",
+        meta={"verified_by": "authoritative_doc", "targets": ["bi_dw.dws_trade_order_d"]},
+    )
+
+    day = date(2026, 12, 8)
+    day_start, _ = business_day_bounds(day)
+    in_day = (day_start + timedelta(hours=1)).astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")
+    mem_db.execute(
+        "INSERT INTO da_agent_topic (topic_id, agent_id, title, is_agent_preview) VALUES ('t_s', ?, 's', 0)",
+        (AGENT,),
+    )
+    mem_db.execute(
+        "INSERT INTO da_agent_task (task_id, topic_id, agent_id, task_status, finished_at) VALUES ('k_s', 't_s', ?, 'finished', ?)",
+        (AGENT, in_day),
+    )
+    mem_db.execute(
+        "INSERT INTO da_agent_message (message_id, topic_id, task_id, sender_type, seq_id, content) VALUES ('ms1', 't_s', 'k_s', 'user', 1, '查客户 13812345678 和 alice@corp.com 的订单')",
+    )
+    mem_db.execute(
+        "INSERT INTO da_agent_message (message_id, topic_id, task_id, sender_type, seq_id, content) VALUES ('ms2', 't_s', 'k_s', 'assistant', 2, '连接 mysql://root:pwd@10.0.0.1/db 查询完毕')",
+    )
+    mem_db.commit()
+
+    sdk_records = [
+        {"seq_id": 1, "event_type": "tool.started", "data": {"tool_call_id": "c1", "tool_name": "run_sql", "input": {"sql": "SELECT phone, amt FROM orders WHERE phone = '13812345678' AND order_id = 987654321"}}},
+        {"seq_id": 2, "event_type": "tool.completed", "data": {"tool_call_id": "c1", "tool_name": "run_sql", "is_error": False, "output": {"columns": ["phone", "amt"], "rows": [{"phone": "13812345678", "amt": 500}, {"phone": "13900001111", "amt": 800}]}}},
+    ]
+
+    uploads = {}
+
+    async def fake_submit(**kwargs):
+        return {}
+
+    fake_store = SimpleNamespace(
+        list_sdk_records=lambda **kw: sdk_records if kw.get("after_id", 0) == 0 else [],
+        create_topic=lambda **kw: {"topic_id": "topic_digest_upload"},
+    )
+    monkeypatch.setattr(experience, "get_topic_task_store", lambda: fake_store)
+    monkeypatch.setattr(task_submission_service, "submit_message_task", fake_submit)
+    monkeypatch.setattr(
+        topic_files,
+        "save_upload",
+        lambda tid, name, data: uploads.__setitem__(name, data.decode("utf-8")) or {},
+    )
+    monkeypatch.setattr(
+        agent_profile_service,
+        "get_agent_profile",
+        lambda aid: {"agent_id": aid, "name": "交易助手"},
+    )
+
+    tid = asyncio.run(experience._start_digest(fake_store, {"agent_id": experience.DIGEST_AGENT_ID}, AGENT, day))
+    assert tid == "topic_digest_upload"
+    assert f"sessions-{day.isoformat()}.md" in uploads
+    assert experience.EXISTING_KNOWLEDGE_FILE in uploads
+
+    sessions_md = uploads[f"sessions-{day.isoformat()}.md"]
+    assert "13812345678" not in sessions_md
+    assert "13900001111" not in sessions_md
+    assert "alice@corp.com" not in sessions_md
+    assert "mysql://root:pwd@10.0.0.1/db" not in sessions_md
+    assert "987654321" not in sessions_md
+    assert "已脱敏查询结果" in sessions_md
+
+    existing_json = json.loads(uploads[experience.EXISTING_KNOWLEDGE_FILE])
+    assert len(existing_json) == 1
+    assert existing_json[0]["domain"] == "交易"
+    assert existing_json[0]["canonical_subject"] == "订单"
+    assert existing_json[0]["targets"] == ["bi_dw.dws_trade_order_d"]
+    assert existing_json[0]["version"] == 1
+
+
+def test_collect_candidates_enforces_taxonomy_admission_and_domain_subject_targets_separation(
+    mem_db, monkeypatch, tmp_path
+):
+    from core import topic_files
+
+    out = tmp_path / "candidates.json"
+    out.write_text(
+        json.dumps(
+            [
+                # Invalid: business with verified_by='tool' alone -> rejected.
+                _sample_candidate(
+                    claim_key="bad_biz_tool",
+                    entry_type="business",
+                    subtype="metric_definition",
+                    meta={"verified_by": "tool"},
+                ),
+                # Invalid: preference with verified_by='tool' -> rejected.
+                _sample_candidate(
+                    claim_key="bad_pref_tool",
+                    entry_type="preference",
+                    subtype=None,
+                    meta={"verified_by": "tool"},
+                ),
+                # Invalid: troubleshooting missing resolution_evidence -> rejected.
+                _sample_candidate(
+                    claim_key="bad_ts",
+                    entry_type="troubleshooting",
+                    subtype=None,
+                    meta={"verified_by": "tool", "fields": {"symptom": "卡住", "root_cause": "无节点", "fix": "切分组"}},
+                ),
+                # Invalid: analysis_method missing validation -> rejected.
+                _sample_candidate(
+                    claim_key="bad_am",
+                    entry_type="procedure",
+                    subtype="analysis_method",
+                    meta={"fields": {"decision": "d", "prerequisites": ["p"], "steps": ["s"]}},
+                ),
+                # Valid: fact/enum_mapping verified_by authoritative_doc with targets separated from canonical_subject.
+                _sample_candidate(
+                    domain="交易",
+                    canonical_subject="订单",
+                    claim_key="order_status_code_dict",
+                    entry_type="fact",
+                    subtype="enum_mapping",
+                    title="订单状态码值字典",
+                    when="按 order_status 解读或过滤时",
+                    body="10=待支付，20=已支付，90=已取消。",
+                    meta={
+                        "verified_by": "authoritative_doc",
+                        "source_ref": "task_215#step2",
+                        "checked_scope": "bi_dw.dws_trade_order_d 表注释",
+                        "applicability": {"condition": "引用 order_status 字段"},
+                        "targets": ["bi_dw.dws_trade_order_d", "bi_dw.dws_trade_order_d.order_status"],
+                        "evidence": "SHOW CREATE TABLE 字段注释确认 10/20/90 含义",
+                        "fields": {"column": "order_status", "values": {"10": "待支付"}, "complete": False},
+                    },
+                ),
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(topic_files, "safe_workspace_file", lambda tid, rel: out)
+    monkeypatch.setattr(
+        experience,
+        "get_topic_task_store",
+        lambda: SimpleNamespace(
+            get_topic=lambda tid: {
+                "topic_id": tid,
+                "agent_id": experience.DIGEST_AGENT_ID,
+                "digest_target_agent_id": AGENT,
+            }
+        ),
+    )
+
+    stored = experience.collect_candidates("topic_tax", "task_tax")
+    assert stored == 1
+    [item] = experience.list_experiences(status="pending", agent_id=AGENT)["items"]
+    assert item["status"] == "pending"  # Never auto-promoted.
+    assert item["domain"] == "交易"
+    assert item["canonical_subject"] == "订单"
+    assert item["ontology_object_id"] is None
+    assert item["targets"] == ["bi_dw.dws_trade_order_d", "bi_dw.dws_trade_order_d.order_status"]
+    assert item["verified_by"] == "authoritative_doc"
+
+
+# ---- Real MySQL integration tests (opt-in via DATAAGENT_TEST_MYSQL=1) ----
 
 def _drop_test_digests(store) -> None:
     conn = experience._connect()
@@ -121,8 +1222,8 @@ def _task(
     return topic_id, task["task_id"]
 
 
+@_mysql
 def test_review_flow_body_search_and_catalog_visibility(store):
-    # Creating pending without digest_topic_id is rejected.
     with pytest.raises(ValueError, match="digest_topic_id"):
         experience.create_experience(
             title="TEST-no-digest",
@@ -147,7 +1248,6 @@ def test_review_flow_body_search_and_catalog_visibility(store):
     assert candidate["source"] == "digest"
     assert candidate["status"] == "pending"
 
-    # Pending entries are editable repeatedly while remaining pending.
     edited_pending = experience.update_experience(
         candidate["experience_id"],
         title="TEST-title-v2",
@@ -155,14 +1255,10 @@ def test_review_flow_body_search_and_catalog_visibility(store):
         updated_by="admin",
     )
     assert edited_pending["title"] == "TEST-title-v2" and edited_pending["status"] == "pending"
-
-    # Pending entry is excluded from active catalog.
     assert experience.build_injection(experience.active_experiences_for(AGENT))["prompt"] == ""
 
-    # Admin approves pending entry -> active.
     experience.update_experience(candidate["experience_id"], updated_by="admin", status="active")
 
-    # Admin-created entry is active immediately with source='manual' and supports long body (20000 chars).
     long_body = "TEST-平台规范-" + ("口" * 19980)
     platform = experience.create_experience(
         title="TEST-global",
@@ -177,7 +1273,6 @@ def test_review_flow_body_search_and_catalog_visibility(store):
     assert platform["source"] == "manual"
     assert len(platform["body"]) == len(long_body)
 
-    # Other agent's entry and disabled entry are excluded from catalog.
     experience.create_experience(
         title="TEST-other",
         when_text="任意时",
@@ -211,12 +1306,10 @@ def test_review_flow_body_search_and_catalog_visibility(store):
     assert "TEST-global" in section and "TEST-title-v2" in section
     assert "TEST-other" not in section and "TEST-disabled" not in section and "TEST-pending-2" not in section
 
-    # Keyword search matches body content too.
     by_body = experience.list_experiences(status="active", agent_id=AGENT, keyword="正文独有词XYZ99")
     assert [item["experience_id"] for item in by_body["items"]] == [candidate["experience_id"]]
     assert experience.list_experiences(scope="global", keyword="no-match")["total"] == 0
 
-    # Active <-> disabled allowed; field-only edit keeps status; returning to pending rejected.
     experience.update_experience(candidate["experience_id"], updated_by="admin", status="disabled")
     experience.update_experience(candidate["experience_id"], updated_by="admin", status="active", title="TEST-edited")
     kept_active = experience.update_experience(candidate["experience_id"], updated_by="admin", title="TEST-edited-2")
@@ -230,16 +1323,11 @@ def test_review_flow_body_search_and_catalog_visibility(store):
     assert not experience.delete_experience(candidate["experience_id"])
 
 
-def test_session_records_group_interleaved_topics_drop_errors_ratings_and_cap_newest_30(store):
-    from datetime import timedelta
-    from core.time_utils import business_day_bounds
-
+@_mysql
+def test_session_records_group_interleaved_topics_include_errors_ratings_and_cap_40(store):
     today = datetime.now(get_business_tz()).date()
     day_start, _ = business_day_bounds(today)
 
-    # Interleaved turns across two topics:
-    # topic_a: turn 1 at +10m, turn 2 at +30m
-    # topic_b: turn 1 at +20m, turn 2 at +40m
     topic_a, _ = _task(
         store,
         question="A第一轮：查退款率",
@@ -273,14 +1361,19 @@ def test_session_records_group_interleaved_topics_drop_errors_ratings_and_cap_ne
         finished_at=day_start + timedelta(minutes=40),
     )
 
-    # Error task, preview topic, and digest agent's own topic are all excluded.
-    _task(store, question="失败任务不应入选", answer="err", status="error", finished_at=day_start + timedelta(minutes=50))
+    _task(
+        store,
+        question="报错任务应入选",
+        answer="err",
+        status="error",
+        steps=[("run.failed", {"error_code": "tool_err", "message": "boom"})],
+        finished_at=day_start + timedelta(minutes=50),
+    )
     _task(store, question="调试预览", answer="x", preview=True, finished_at=day_start + timedelta(minutes=51))
     _task(store, question="经验总结自己的会话", answer="x", agent=experience.DIGEST_AGENT_ID, finished_at=day_start + timedelta(minutes=52))
 
     records, count = experience.build_session_records(AGENT, today)
-    assert count == 4
-    # Grouped by topic, topics in order of earliest selected turn, turns in question order.
+    assert count == 5
     heading_a = f"## 会话 {topic_a}"
     heading_b = f"## 会话 {topic_b}"
     assert heading_a in records and heading_b in records
@@ -292,16 +1385,14 @@ def test_session_records_group_interleaved_topics_drop_errors_ratings_and_cap_ne
         < records.index("B第一轮：普通问题")
         < records.index("B第二轮：按自然月统计")
     )
-    # No rating text; steps preserved; tables/code blocks stripped; excluded tasks absent.
-    assert "评价：" not in records and "点踩" not in records and "点赞" not in records
+    assert "- 用户评价：dislike" in records and "- 用户评价：like" in records
     assert "bash（失败）" in records and "unknown column" in records and "run_sql.py" in records
-    assert "| 甲 |" not in records and "select 1" not in records and "结论：偏高" in records
-    assert "失败任务不应入选" not in records
+    assert "| 甲 |" not in records and "结论：偏高" in records
+    assert "报错任务应入选" in records
     assert "调试预览" not in records and "经验总结自己的会话" not in records
     assert AGENT in experience.agents_with_tasks(today)
 
-    # Cap at the newest 30 finished tasks: add 28 more later tasks (total 32 finished) -> oldest 2 dropped.
-    for i in range(28):
+    for i in range(40):
         _task(
             store,
             question=f"后续任务-{i:02d}",
@@ -309,17 +1400,11 @@ def test_session_records_group_interleaved_topics_drop_errors_ratings_and_cap_ne
             finished_at=day_start + timedelta(hours=2, minutes=i),
         )
     capped_records, capped_count = experience.build_session_records(AGENT, today)
-    assert capped_count == 30
-    assert "A第一轮：查退款率" not in capped_records  # oldest (+10m) dropped
-    assert "B第一轮：普通问题" not in capped_records  # 2nd oldest (+20m) dropped
-    assert "A第二轮：销售额应排除退款" in capped_records  # 3rd oldest (+30m) kept
-    assert "后续任务-27" in capped_records  # newest kept
-
-    # An agent with only error tasks on `today` is not returned by agents_with_tasks.
-    _task(store, question="仅失败", answer="err", status="error", agent="agent_only_err", finished_at=day_start + timedelta(hours=3))
-    assert "agent_only_err" not in experience.agents_with_tasks(today)
+    assert capped_count == experience.MAX_TASKS_PER_DIGEST
+    assert "后续任务-39" in capped_records
 
 
+@_mysql
 def test_daily_digest_starts_once_per_agent_and_collects_candidates(store, monkeypatch, tmp_path):
     from core import agent_profile_service, task_submission_service, topic_files
 
@@ -358,17 +1443,21 @@ def test_daily_digest_starts_once_per_agent_and_collects_candidates(store, monke
     topics = asyncio.run(experience.run_daily_digest(today))
     store.made.extend(topics)
     assert len(topics) == 1 and submitted[0]["agent_id"] == experience.DIGEST_AGENT_ID
-    assert "上月销售额" in uploads[0][2].decode()
-    assert asyncio.run(experience.run_daily_digest(today)) == []  # same day, same agent: skipped
+    assert any("上月销售额" in data.decode() for _, _, data in uploads)
+    assert any(name == experience.EXISTING_KNOWLEDGE_FILE for _, name, _ in uploads)
+    assert asyncio.run(experience.run_daily_digest(today)) == []
 
     output = tmp_path / "experience_candidates.json"
     output.write_text(
         json.dumps(
             [
-                {"title": "TEST-title", "when": "测试条件", "body": "TEST-候选一", "source_task_ids": ["a"]},
-                {"title": "TEST-title", "when": "测试条件", "body": "", "source_task_ids": []},
-                {"title": "TEST-title", "when": "测试条件", "body": "TEST-" + "长" * 600},
-                *[{"title": "TEST-title", "when": "测试条件", "body": f"TEST-候选{i}"} for i in range(2, 8)],
+                _sample_candidate(claim_key="c1", title="TEST-title", when="测试条件", body="TEST-候选一"),
+                _sample_candidate(claim_key="c_empty", title="TEST-title", when="测试条件", body=""),
+                _sample_candidate(claim_key="c_long", title="TEST-title", when="测试条件", body="TEST-" + "长" * 1300),
+                *[
+                    _sample_candidate(claim_key=f"c_{i}", title="TEST-title", when="测试条件", body=f"TEST-候选{i}")
+                    for i in range(2, 13)
+                ],
             ],
             ensure_ascii=False,
         ),
@@ -378,11 +1467,13 @@ def test_daily_digest_starts_once_per_agent_and_collects_candidates(store, monke
 
     stored = experience.collect_candidates(topics[0], "task_digest_fake")
     candidates = experience.list_experiences(status="pending", agent_id=AGENT)["items"]
-    assert stored == len(candidates) == 3  # five read, two invalid (empty and >500) skipped
+    # 10 read (MAX_CANDIDATES=10), 2 invalid (empty and >1200) skipped -> 8 stored.
+    assert stored == len(candidates) == 8
     assert {item["digest_topic_id"] for item in candidates} == {topics[0]}
     assert all(item["scope"] == "agent" and item["source"] == "digest" for item in candidates)
 
 
+@_mysql
 def test_digest_target_agent_ignores_spoofing_assistant_name(store, monkeypatch, tmp_path):
     from core import agent_profile_service, task_submission_service, topic_files
 
@@ -424,7 +1515,7 @@ def test_digest_target_agent_ignores_spoofing_assistant_name(store, monkeypatch,
 
     output = tmp_path / "experience_candidates.json"
     output.write_text(
-        json.dumps([{"title": "TEST-防伪造", "when": "查销售额", "body": "TEST-归属销售助手"}], ensure_ascii=False),
+        json.dumps([_sample_candidate(title="TEST-防伪造", when="查销售额", body="TEST-归属销售助手")], ensure_ascii=False),
         encoding="utf-8",
     )
     monkeypatch.setattr(topic_files, "safe_workspace_file", lambda topic_id, rel: output)
@@ -436,13 +1527,14 @@ def test_digest_target_agent_ignores_spoofing_assistant_name(store, monkeypatch,
     assert support_items == []
 
 
+@_mysql
 def test_follow_up_without_new_output_collects_nothing_and_sources_resolve(store, monkeypatch, tmp_path):
     from core import topic_files
 
     topic_id, task_id = _task(store, question="来源问题", answer="x")
     output = tmp_path / "experience_candidates.json"
     output.write_text(
-        json.dumps([{"title": "TEST-title", "when": "测试条件", "body": "TEST-来源候选", "source_task_ids": [task_id, "task_gone"]}]),
+        json.dumps([_sample_candidate(claim_key="src1", title="TEST-title", when="测试条件", body="TEST-来源候选", source_task_ids=[task_id, "task_gone"])]),
         encoding="utf-8",
     )
     monkeypatch.setattr(topic_files, "safe_workspace_file", lambda topic_id, rel: output)
@@ -452,7 +1544,10 @@ def test_follow_up_without_new_output_collects_nothing_and_sources_resolve(store
 
     assert experience.collect_candidates("topic_digest", "task_digest") == 1
     output.write_text(
-        json.dumps([{"title": "TEST-title", "when": "测试条件", "body": "TEST-来源候选"}, {"title": "TEST-title", "when": "测试条件", "body": "TEST-追问新增"}]),
+        json.dumps([
+            _sample_candidate(claim_key="src1", title="TEST-title", when="测试条件", body="TEST-来源候选", source_task_ids=[task_id]),
+            _sample_candidate(claim_key="src2", title="TEST-title", when="测试条件", body="TEST-追问新增", source_task_ids=[task_id]),
+        ]),
         encoding="utf-8",
     )
     assert experience.collect_candidates("topic_digest", "task_followup") == 1
