@@ -1,5 +1,12 @@
-import { toRunStatus } from '../../../packages/agent-conversation/src/core/runStatus.js'
-import { StreamInterrupted } from '../../../packages/agent-conversation/src/transport/errors.js'
+import { ACTIVE_RUN_STATUSES, toRunStatus } from '../../../packages/agent-conversation/src/core/runStatus.js'
+import { ConversationError, ErrorCode, StreamInterrupted } from '../../../packages/agent-conversation/src/transport/errors.js'
+
+const ACTIVE_MESSAGE_STATUSES = new Set([
+  'queued', 'waiting', 'running', 'waiting_input', 'waiting_permission',
+])
+const TERMINAL_MESSAGE_STATUSES = new Set([
+  'success', 'finished', 'done', 'failed', 'error', 'cancelled', 'suspended',
+])
 
 /** Map the real DataAgent message row into the SDK's public shape. */
 const toConversationMessage = (row) => ({
@@ -78,13 +85,52 @@ export function createNl2SqlTransport(api, topicId, context = {}) {
 
       const topic = await api.topicApi.getTopic(topicId)
       const currentTaskId = String(topic?.current_task_id || '')
+      let run = currentTaskId
+        ? toRunRef({ task_id: currentTaskId, task_status: topic?.current_task_status })
+        : null
 
-      return {
-        messages,
-        run: currentTaskId
-          ? toRunRef({ task_id: currentTaskId, task_status: topic?.current_task_status })
-          : null,
+      // Reconcile the topic header against the freshly loaded assistant rows:
+      // 1) A newest assistant row with an active status may override the topic
+      //    header only when the header has no task yet (`!currentTaskId`) or
+      //    the header's task row exists in the loaded messages and precedes the
+      //    latest assistant row. Because messages are fetched before the topic
+      //    header, a header task absent from `messages` is newer and must be
+      //    kept, and a header that is already terminal/cancelled for the same
+      //    task id must never be revived.
+      // 2) A topic header still claiming active is overridden when the message
+      //    row for that same task_id has already reached a terminal status.
+      const findLastIndex = (items, predicate) => {
+        for (let i = items.length - 1; i >= 0; i -= 1) {
+          if (predicate(items[i])) return i
+        }
+        return -1
       }
+      const latestAssistantIndex = findLastIndex(messages, (item) => item.role === 'assistant')
+      const latestAssistant = latestAssistantIndex >= 0 ? messages[latestAssistantIndex] : null
+      const latestStatus = String(latestAssistant?.status || '')
+      const headerTaskIndex = currentTaskId
+        ? findLastIndex(messages, (item) => item.role === 'assistant' && item.taskId === currentTaskId)
+        : -1
+      const headerPrecedesLatestAssistant = headerTaskIndex >= 0 && headerTaskIndex < latestAssistantIndex
+
+      if (latestAssistant?.taskId && ACTIVE_MESSAGE_STATUSES.has(latestStatus)) {
+        if (!currentTaskId || headerPrecedesLatestAssistant) {
+          run = toRunRef({ task_id: latestAssistant.taskId, task_status: latestStatus })
+        }
+      } else if (run && ACTIVE_RUN_STATUSES.has(run.status) && headerTaskIndex >= 0) {
+        const matched = messages[headerTaskIndex]
+        const matchedStatus = String(matched?.status || '')
+        if (TERMINAL_MESSAGE_STATUSES.has(matchedStatus)) {
+          run = toRunRef({
+            task_id: matched.taskId,
+            task_status: matchedStatus,
+            error: matched.error,
+            finished_at: matched.finishedAt,
+          })
+        }
+      }
+
+      return { messages, run }
     },
 
     async sendMessage({ content, metadata, attachments = [], settings = {} }) {
@@ -97,16 +143,22 @@ export function createNl2SqlTransport(api, topicId, context = {}) {
       // Provider/model/permission mode come from the SDK composer's one
       // authoritative settings object. Reading shell getters here would create
       // a second state that can disagree with the controls the user operated.
-      const submitted = await api.taskApi.deliverMessage({
-        topic_id: topicId,
-        content: text + attachmentNote,
-        provider_id: settings.provider_id || undefined,
-        model: settings.model || undefined,
-        agent_id: getAgentId() || undefined,
-        permission_mode: settings.permission_mode || undefined,
-        debug: false,
-      })
-      return toRunRef({ ...submitted, task_status: submitted?.task_status || 'waiting' }, metadata)
+      try {
+        const submitted = await api.taskApi.deliverMessage({
+          topic_id: topicId,
+          content: text + attachmentNote,
+          provider_id: settings.provider_id || undefined,
+          model: settings.model || undefined,
+          agent_id: getAgentId() || undefined,
+          permission_mode: settings.permission_mode || undefined,
+          debug: false,
+        })
+        return toRunRef({ ...submitted, task_status: submitted?.task_status || 'waiting' }, metadata)
+      } catch (error) {
+        const status = Number(error?.status || error?.response?.status || 0)
+        if (status && !error.status) error.status = status
+        throw error
+      }
     },
 
     async cancelRun({ taskId }) {
@@ -171,7 +223,18 @@ export function createNl2SqlTransport(api, topicId, context = {}) {
 
       await pump
       if (signal?.aborted) return
-      if (failure) throw new StreamInterrupted(`事件流中断: ${failure.message || failure}`)
+      if (failure) {
+        const status = Number(failure?.status || failure?.response?.status || 0)
+        if (status === 401 || status === 403) {
+          throw new ConversationError(
+            ErrorCode.CONVERSATION_UNAVAILABLE,
+            failure.message || '未授权，请重新登录',
+            '',
+            status,
+          )
+        }
+        throw new StreamInterrupted(`事件流中断: ${failure.message || failure}`)
+      }
 
       const task = await api.taskApi.getTask(taskId)
       const status = toRunStatus(task?.task_status)

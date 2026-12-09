@@ -230,6 +230,67 @@ describe('streaming', () => {
     expect(named(events, 'complete')).toHaveLength(0)
     api.stopStream()
   })
+
+  it('hydrates finished turn content, blocks, and status from raw snake_case snapshot rows after a newer run starts', async () => {
+    let releaseRefresh
+    let endSecondStream
+    let call = 0
+    const { api } = setup(makeTransport({
+      sendMessage: vi.fn(async () => runRef({ taskId: `t-${++call}`, status: 'running' })),
+      loadConversation: vi.fn(() => new Promise((resolve) => { releaseRefresh = resolve })),
+      streamEvents: async function* ({ taskId }) {
+        if (taskId === 't-1') {
+          yield { type: 'terminal', run: runRef({ taskId: 't-1', status: 'finished', finishedAt: '2026-12-08T10:00:00Z' }) }
+          return
+        }
+        yield { type: 'event', seqId: 1, event: { record_type: 'stream', data: { type: 'message_start' } } }
+        yield { type: 'event', seqId: 2, event: { record_type: 'stream', data: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } } }
+        yield { type: 'event', seqId: 3, event: { record_type: 'stream', data: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '新任务流式内容' } } } }
+        await new Promise((resolve) => { endSecondStream = resolve })
+      }
+    }))
+
+    await api.send('问题一')
+    await settle()
+    // t-1 ended and its refreshMessages is still in flight; start t-2 now
+    await api.send('问题二')
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    await settle()
+
+    const newerUserBefore = api.messages.value[2]
+    const newerAssistantBefore = api.messages.value[3]
+    expect(newerAssistantBefore.taskId).toBe('t-2')
+
+    releaseRefresh(snapshot([
+      { message_id: 'u1-db', sender_type: 'user', content: '问题一' },
+      {
+        message_id: 'a1-db',
+        sender_type: 'assistant',
+        task_id: 't-1',
+        status: 'error',
+        error: { message: '快照错误原因' },
+        blocks: [{ type: 'main_text', text: '快照最终文本' }],
+        attachments: [{ name: 'result.csv', rel_path: 'output/result.csv' }],
+      }
+    ]))
+    await settle()
+
+    const hydrated = api.messages.value[1]
+    expect(hydrated.id).toBe('a1-db')
+    expect(hydrated.content).toBe('快照最终文本')
+    expect(hydrated.status).toBe('error')
+    expect(hydrated._v2state.status).toBe('error')
+    expect(hydrated._v2state.errorText).toBe('快照错误原因')
+    expect(hydrated._v2state.blocks[0].content).toBe('快照最终文本')
+    expect(hydrated.attachments).toEqual([expect.objectContaining({ name: 'result.csv', relPath: 'output/result.csv' })])
+    expect(hydrated.finishedAt).toBe('2026-12-08T10:00:00Z')
+    // Newer run messages remain completely untouched
+    expect(api.messages.value[2]).toBe(newerUserBefore)
+    expect(api.messages.value[3]).toBe(newerAssistantBefore)
+    expect(api.messages.value[3]._v2state.blocks[0].content).toBe('新任务流式内容')
+    endSecondStream?.()
+    api.stopStream()
+  })
 })
 
 describe('conversation switching', () => {

@@ -25,7 +25,7 @@
     </button>
 
     <div v-if="expanded" class="dac-thinking-content" part="thinking-content">
-      <LimitedText :text="content" markdown :streaming="isStreaming" @rendered="$emit('rendered')" />
+      <LimitedText :text="content" markdown :streaming="isStreaming" :file-url="fileUrl" @rendered="$emit('rendered')" />
       <span v-if="isStreaming" class="dac-thinking-cursor" aria-hidden="true">|</span>
     </div>
   </section>
@@ -41,6 +41,7 @@ const props = defineProps({
   expanded: { type: Boolean, default: undefined },
   presentation: { type: Object, default: null },
   blockKey: { type: String, default: '' },
+  fileUrl: { type: Function, default: null },
 })
 
 const emit = defineEmits(['update:expanded', 'rendered'])

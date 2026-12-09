@@ -889,3 +889,75 @@ describe('plan card interactions', () => {
     vi.restoreAllMocks()
   })
 })
+
+describe('logical send observation events', () => {
+  it('emits send-start, send-accepted, and send-end once per logical send across composer, suggestion, api, and 409 queue retries', async () => {
+    let taskSeq = 0
+    const ends = new Map()
+    const busyErr = Object.assign(new Error('busy'), { status: 409 })
+    const transport = makeTransport({
+      sendMessage: vi.fn(async () => ({ taskId: `t-${++taskSeq}`, status: 'running', detail: '' })),
+      streamEvents: async function* ({ taskId }) {
+        const status = await new Promise((resolve) => ends.set(taskId, resolve))
+        yield { type: 'terminal', run: { taskId, status, detail: '' } }
+      },
+    })
+    const el = mount({
+      endpoint: '/conv/obs',
+      transportFactory: () => transport,
+      composerConfig: {
+        providers: [{ provider_id: 'p1', models: ['m1'], default_model: 'm1' }],
+        default_provider_id: 'p1',
+        default_model: 'm1',
+        suggestions: ['推荐问题'],
+      }
+    })
+    const starts = []
+    const accepted = []
+    const ended = []
+    el.addEventListener('dataagent-send-start', (e) => starts.push(e.detail))
+    el.addEventListener('dataagent-send-accepted', (e) => accepted.push(e.detail))
+    el.addEventListener('dataagent-send-end', (e) => ended.push(e.detail))
+    await settle()
+
+    // 1. Suggestion click
+    el.shadowRoot.querySelector('.dac-suggestion').click()
+    await settle()
+    expect(starts).toHaveLength(1)
+    expect(starts[0]).toMatchObject({ content: '推荐问题', source: 'suggestion', settings: { provider_id: 'p1', model: 'm1' } })
+    expect(accepted).toHaveLength(1)
+    expect(accepted[0]).toMatchObject({ taskId: 't-1', content: '推荐问题', source: 'suggestion' })
+    expect(ended).toHaveLength(1)
+    expect(ended[0]).toMatchObject({ accepted: true, taskId: 't-1', source: 'suggestion' })
+
+    // 2. Enqueue while running -> MUST NOT emit send-start yet
+    el.value = '排队消息'
+    await settle()
+    el.shadowRoot.querySelector('[part~="send-button"]').click()
+    await settle()
+    expect(starts).toHaveLength(1)
+
+    // 3. Finish t-1 with first queued attempt hitting 409 busy -> retries without duplicating send-start
+    const origSend = transport.sendMessage.getMockImplementation()
+    transport.sendMessage.mockImplementationOnce(async () => { throw busyErr })
+    transport.sendMessage.mockImplementation(origSend)
+    ends.get('t-1')('finished')
+    await settle()
+    expect(starts).toHaveLength(2)
+    expect(starts[1]).toMatchObject({ content: '排队消息', source: 'composer' })
+    expect(accepted).toHaveLength(1)
+    expect(ended).toHaveLength(1)
+
+    await new Promise((resolve) => setTimeout(resolve, 1100))
+    await settle()
+    expect(starts).toHaveLength(2)
+    expect(accepted).toHaveLength(2)
+    expect(accepted[1]).toMatchObject({ taskId: 't-2', content: '排队消息', source: 'composer' })
+    expect(ended).toHaveLength(2)
+    expect(ended[1]).toMatchObject({ accepted: true, taskId: 't-2', source: 'composer' })
+
+    ends.get('t-2')('finished')
+    await settle()
+    el.remove()
+  })
+})

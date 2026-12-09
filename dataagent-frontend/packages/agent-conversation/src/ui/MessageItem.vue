@@ -15,10 +15,13 @@
         :file-url="fileUrl"
         :can-preview-files="canPreviewFiles"
         @preview="(file) => $emit('preview', file)"
+        @download="(file) => $emit('download', file)"
       />
       <MessageActions
         :message="message"
         :can-rate="false"
+        @copied="(payload) => $emit('copied', payload)"
+        @copy-error="(error) => $emit('copy-error', error)"
       />
     </div>
 
@@ -43,6 +46,7 @@
             :render-version="renderVersion"
             :presentation="presentation"
             :block-key="key"
+            :file-url="fileUrl"
             @rendered="$emit('rendered')"
           />
           <ToolOutput
@@ -90,6 +94,7 @@
         :file-url="fileUrl"
         :can-preview-files="canPreviewFiles"
         @preview="(file) => $emit('preview', file)"
+        @download="(file) => $emit('download', file)"
       />
 
       <!-- A failed turn keeps whatever it managed to produce; the card is
@@ -111,6 +116,8 @@
         :message="message"
         :can-rate="canRate"
         @feedback="(payload) => $emit('feedback', payload)"
+        @copied="(payload) => $emit('copied', payload)"
+        @copy-error="(error) => $emit('copy-error', error)"
       />
     </div>
   </article>
@@ -143,7 +150,7 @@ const props = defineProps({
   activityLabel: { type: String, default: '正在处理…' },
 })
 
-defineEmits(['decide', 'answer', 'retry', 'feedback', 'preview', 'rendered'])
+defineEmits(['decide', 'answer', 'retry', 'feedback', 'preview', 'download', 'copied', 'copy-error', 'rendered'])
 
 // renderVersion invalidates raw historical blocks without deep traversal.
 const blockEntries = computed(() => {

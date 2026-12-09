@@ -175,6 +175,25 @@ describe('message actions', () => {
     expect(errors).toHaveLength(1)
     el.remove()
   })
+
+  it('emits dataagent-message-copied and dataagent-message-feedback observation events', async () => {
+    const submitFeedback = vi.fn(async ({ feedback }) => ({ feedback }))
+    const el = await mount(makeTransport({ submitFeedback }))
+    const copiedEvents = []
+    const feedbackEvents = []
+    el.addEventListener('dataagent-message-copied', (e) => copiedEvents.push(e.detail))
+    el.addEventListener('dataagent-message-feedback', (e) => feedbackEvents.push(e.detail))
+
+    el.shadowRoot.querySelector('.dac-message-assistant [data-action="copy"]').click()
+    await settle()
+    expect(copiedEvents).toEqual([{ messageId: 'a-1', role: 'assistant' }])
+
+    el.shadowRoot.querySelector('[data-action="like"]').click()
+    await settle()
+    expect(feedbackEvents).toEqual([{ messageId: 'a-1', feedback: 'like' }])
+
+    el.remove()
+  })
 })
 
 describe('deep linking', () => {

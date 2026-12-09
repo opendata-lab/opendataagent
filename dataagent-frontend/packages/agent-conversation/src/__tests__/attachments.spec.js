@@ -158,6 +158,119 @@ describe('attachments', () => {
     el.remove()
   })
 
+  it('blocks Enter from sending or queueing while an upload is still in progress', async () => {
+    let resolveUpload
+    const uploadFiles = vi.fn(() => new Promise((resolve) => { resolveUpload = resolve }))
+    let endStream
+    const transport = makeTransport({
+      uploadFiles,
+      streamEvents: async function* ({ taskId }) {
+        const status = await new Promise((resolve) => { endStream = resolve })
+        yield { type: 'terminal', run: { taskId, status, detail: '' } }
+      },
+    })
+    const el = await mount(transport)
+    const pressEnter = () => {
+      const textarea = el.shadowRoot.querySelector('.dac-input')
+      const event = new KeyboardEvent('keydown', { key: 'Enter', cancelable: true, bubbles: true })
+      textarea.dispatchEvent(event)
+      return event
+    }
+
+    // 1. Idle state: Enter during upload must NOT send or drop the pending upload
+    const input = el.shadowRoot.querySelector('input[type="file"]')
+    Object.defineProperty(input, 'files', { value: [file('第一份.csv')], configurable: true })
+    input.dispatchEvent(new Event('change'))
+    await settle()
+    el.value = '先分析第一份'
+    await settle()
+    expect(el.shadowRoot.querySelector('.dac-send').disabled).toBe(true)
+
+    const enterWhileIdleUpload = pressEnter()
+    await settle()
+    expect(enterWhileIdleUpload.defaultPrevented).toBe(true)
+    expect(transport.sendMessage).not.toHaveBeenCalled()
+    expect(el.shadowRoot.querySelector('.dac-chip.is-pending')).toBeTruthy()
+
+    // Upload completes -> Enter now sends with the attachment
+    resolveUpload([{ name: '第一份.csv', relPath: 'uploads/第一份.csv' }])
+    await settle()
+    pressEnter()
+    await settle()
+    expect(transport.sendMessage).toHaveBeenCalledTimes(1)
+    expect(transport.sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+      content: '先分析第一份',
+      attachments: [{ name: '第一份.csv', relPath: 'uploads/第一份.csv' }],
+    }))
+
+    // 2. Active run state: Enter during upload must NOT queue without the file or invalidate the upload
+    Object.defineProperty(input, 'files', { value: [file('追问附件.csv')], configurable: true })
+    input.dispatchEvent(new Event('change'))
+    await settle()
+    el.value = '运行中追问'
+    await settle()
+    expect(el.shadowRoot.querySelector('.dac-send').disabled).toBe(true)
+
+    pressEnter()
+    await settle()
+    expect(el.shadowRoot.querySelectorAll('[part~="queue-item"]')).toHaveLength(0)
+    expect(el.shadowRoot.querySelector('.dac-chip.is-pending')).toBeTruthy()
+
+    // Upload completes -> Enter queues the follow-up WITH the uploaded attachment
+    resolveUpload([{ name: '追问附件.csv', relPath: 'uploads/追问附件.csv' }])
+    await settle()
+    pressEnter()
+    await settle()
+    expect(el.shadowRoot.querySelectorAll('[part~="queue-item"]')).toHaveLength(1)
+    expect(el.shadowRoot.querySelector('.dac-queue-files')?.textContent).toContain('1 个附件')
+
+    endStream?.('finished')
+    el.remove()
+  })
+
+  it('blocks suggested prompts while an upload is in progress and includes the uploaded file once complete', async () => {
+    let resolveUpload
+    const uploadFiles = vi.fn(() => new Promise((resolve) => { resolveUpload = resolve }))
+    const transport = makeTransport({ uploadFiles })
+    const el = document.createElement(DEFAULT_TAG)
+    Object.assign(el, {
+      endpoint: '/conv/s',
+      transportFactory: () => transport,
+      composerConfig: { suggestions: ['分析本月订单'] }
+    })
+    document.body.appendChild(el)
+    await settle()
+
+    const suggestion = () => el.shadowRoot.querySelector('.dac-suggestion')
+    expect(suggestion().disabled).toBe(false)
+
+    // Start a slow upload
+    const input = el.shadowRoot.querySelector('input[type="file"]')
+    Object.defineProperty(input, 'files', { value: [file('订单.csv')], configurable: true })
+    input.dispatchEvent(new Event('change'))
+    await settle()
+
+    expect(suggestion().disabled).toBe(true)
+    suggestion().click()
+    await settle()
+    expect(transport.sendMessage).not.toHaveBeenCalled()
+    expect(el.shadowRoot.querySelector('.dac-chip.is-pending')).toBeTruthy()
+
+    // Once upload finishes, suggestion is enabled and sends with the uploaded attachment
+    resolveUpload([{ name: '订单.csv', relPath: 'uploads/订单.csv' }])
+    await settle()
+    expect(suggestion().disabled).toBe(false)
+
+    suggestion().click()
+    await settle()
+    expect(transport.sendMessage).toHaveBeenCalledTimes(1)
+    expect(transport.sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+      content: '分析本月订单',
+      attachments: [{ name: '订单.csv', relPath: 'uploads/订单.csv' }],
+    }))
+    el.remove()
+  })
+
   it('displays human-readable attachment size on messages', async () => {
     const transport = makeTransport({
       loadConversation: async () => ({
@@ -203,6 +316,103 @@ describe('attachments across conversations', () => {
     await settle()
 
     expect(chips(el)).toHaveLength(0)
+    el.remove()
+  })
+
+  it('discards an in-flight upload that finishes after switching conversations', async () => {
+    let resolveUpload
+    const uploadFilesA = vi.fn(() => new Promise((resolve) => { resolveUpload = resolve }))
+    const uploadFilesB = vi.fn(async () => [])
+    const el = document.createElement(DEFAULT_TAG)
+    Object.assign(el, {
+      endpoint: '/conv/a',
+      transportFactory: (ep) => makeTransport({ uploadFiles: ep === '/conv/a' ? uploadFilesA : uploadFilesB })
+    })
+    document.body.appendChild(el)
+    await settle()
+
+    const input = el.shadowRoot.querySelector('input[type="file"]')
+    Object.defineProperty(input, 'files', { value: [file('旧会话.csv')], configurable: true })
+    input.dispatchEvent(new Event('change'))
+    await settle()
+
+    // Switch to /conv/b while /conv/a upload is still pending
+    el.endpoint = '/conv/b'
+    await settle()
+
+    // Old upload resolves late -> must NOT appear in /conv/b
+    resolveUpload([{ name: '旧会话.csv', relPath: 'uploads/旧会话.csv' }])
+    await settle()
+
+    expect(chips(el)).toHaveLength(0)
+    el.remove()
+  })
+
+  it('forwards composer permission settings when an upload triggers lazy conversation creation', async () => {
+    const uploadFiles = vi.fn(async (files) => files.map((f) => ({ name: f.name, relPath: `uploads/${f.name}` })))
+    const resolver = vi.fn(async () => 'topic-upload-with-perm')
+    const el = document.createElement(DEFAULT_TAG)
+    Object.assign(el, {
+      endpointResolver: resolver,
+      transportFactory: () => makeTransport({ uploadFiles }),
+      composerConfig: {
+        uploadBeforeConversation: true,
+        permissionModes: [{ value: 'default', label: 'Default' }, { value: 'plan', label: 'Plan' }],
+        permissionMode: 'plan',
+      }
+    })
+    document.body.appendChild(el)
+    await settle()
+
+    const picked = file('plan.csv')
+    await pickFiles(el, [picked])
+
+    expect(resolver).toHaveBeenCalledWith({
+      reason: 'upload',
+      files: [picked],
+      settings: { permission_mode: 'plan' },
+    })
+    expect(chips(el)).toHaveLength(1)
+    el.remove()
+  })
+
+  it('ignores a stale permission mode save rejection after switching conversations', async () => {
+    let rejectPermA
+    const setPermA = vi.fn(() => new Promise((_resolve, reject) => { rejectPermA = reject }))
+    const setPermB = vi.fn(async () => {})
+    const errors = []
+    const el = document.createElement(DEFAULT_TAG)
+    el.addEventListener('dataagent-error', (e) => errors.push(e.detail))
+    Object.assign(el, {
+      endpoint: '/conv/a',
+      transportFactory: (ep) => makeTransport({ setPermissionMode: ep === '/conv/a' ? setPermA : setPermB }),
+      composerConfig: {
+        permissionModes: [{ value: 'default', label: 'Default' }, { value: 'plan', label: 'Plan' }, { value: 'acceptEdits', label: 'Accept edits' }],
+        permissionMode: 'default',
+      }
+    })
+    document.body.appendChild(el)
+    await settle()
+
+    const select = el.shadowRoot.querySelector('[data-control="permission-mode"]')
+    select.value = 'plan'
+    select.dispatchEvent(new Event('change'))
+    await settle()
+
+    // Switch to /conv/b with acceptEdits while /conv/a save is still in flight
+    el.composerConfig = {
+      permissionModes: [{ value: 'default', label: 'Default' }, { value: 'plan', label: 'Plan' }, { value: 'acceptEdits', label: 'Accept edits' }],
+      permissionMode: 'acceptEdits',
+    }
+    el.endpoint = '/conv/b'
+    await settle()
+
+    // Now /conv/a's save rejects -> must NOT revert /conv/b or emit an error
+    rejectPermA(new Error('old permission save failed'))
+    await settle()
+
+    expect(el.shadowRoot.querySelector('[data-control="permission-mode"]').value).toBe('acceptEdits')
+    expect(errors).toEqual([])
     el.remove()
   })
 })

@@ -21,16 +21,23 @@ export const useAuthStore = defineStore('auth', {
     localLoginEnabled: true,
     oauthLoginEnabled: false,
     currentUser: null,
+    sessionEpoch: 0,
     bootstrapped: false
   }),
 
   getters: {
     isAuthenticated: (state) => Boolean(state.currentUser),
     roles: (state) => (Array.isArray(state.currentUser?.roles) ? state.currentUser.roles : []),
-    isAdmin: (state) => state.currentUser?.is_admin === true
+    isAdmin: (state) => state.currentUser?.is_admin === true,
+    sessionToken: (state) => `${state.sessionEpoch}:${state.currentUser?.id ?? ''}:${state.currentUser ? 1 : 0}`
   },
 
   actions: {
+    clearSession() {
+      this.currentUser = null
+      this.sessionEpoch += 1
+    },
+
     async bootstrap() {
       if (this.bootstrapped) return
       try {
@@ -49,6 +56,7 @@ export const useAuthStore = defineStore('auth', {
       }
       try {
         this.currentUser = await authApi.me()
+        if (this.currentUser) this.sessionEpoch += 1
       } catch (_error) {
         this.currentUser = null
       }
@@ -57,10 +65,12 @@ export const useAuthStore = defineStore('auth', {
 
     async refreshMe() {
       try {
-        this.currentUser = await authApi.me()
+        const user = await authApi.me()
+        if (user && !this.currentUser) this.sessionEpoch += 1
+        this.currentUser = user
         return this.currentUser
       } catch (_error) {
-        this.currentUser = null
+        this.clearSession()
         return null
       }
     },
@@ -68,6 +78,7 @@ export const useAuthStore = defineStore('auth', {
     async loginLocal(username, password) {
       const user = await authApi.login(username, password)
       this.currentUser = user
+      this.sessionEpoch += 1
       return user
     },
 
@@ -75,7 +86,7 @@ export const useAuthStore = defineStore('auth', {
       try {
         await authApi.logout()
       } finally {
-        this.currentUser = null
+        this.clearSession()
       }
     },
 

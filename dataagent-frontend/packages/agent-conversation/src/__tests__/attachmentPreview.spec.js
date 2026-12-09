@@ -185,4 +185,25 @@ describe('attachment preview', () => {
     expect(el.shadowRoot.querySelector('.dac-preview-error').textContent).toContain('文件已过期')
     el.remove()
   })
+
+  it('discards a stale readFile response when switching conversations while preview is loading', async () => {
+    let resolveRead
+    const readFile = vi.fn(() => new Promise((resolve) => { resolveRead = resolve }))
+    const el = await mount(makeTransport({ readFile }))
+
+    previewButtons(el)[0].click()
+    await settle()
+    expect(el.shadowRoot.querySelector('.dac-preview-loading')).toBeTruthy()
+
+    // Switch conversation -> preview closes and unmounts
+    el.endpoint = '/conv/b'
+    await settle()
+    expect(el.shadowRoot.querySelector('.dac-preview')).toBeNull()
+
+    // Late readFile resolves after unmount -> must NOT allocate an unrevoked object URL
+    resolveRead(new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' }))
+    await settle()
+    expect(created).toHaveLength(0)
+    el.remove()
+  })
 })

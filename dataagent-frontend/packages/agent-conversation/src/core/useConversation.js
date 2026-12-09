@@ -277,7 +277,7 @@ export function useConversation({ transport, generation, emit, settings }) {
         flushEvents()
         closeTurn(taskId, item.run.status, item.run.detail, item.run.finishedAt)
         setRun({ ...item.run, metadata: item.run.metadata || runMetadata.get(item.run.taskId) })
-        await refreshMessages(at)
+        await refreshMessages(at, taskId)
         return
       }
     } catch (error) {
@@ -331,10 +331,42 @@ export function useConversation({ transport, generation, emit, settings }) {
    * fewer turns than were just streamed — overwriting unconditionally makes
    * the answer the user watched arrive flash and vanish.
    */
-  async function refreshMessages(at) {
+  async function refreshMessages(at, expectedTaskId = '') {
     try {
       const snapshot = await transport.value.loadConversation()
       if (stale(at)) return
+      if (expectedTaskId && run.value?.taskId !== expectedTaskId) {
+        // A newer run has already started (for example from the message queue).
+        // Never overwrite the live run's messages; replace only the finished
+        // assistant turn with the normalized snapshot row (accepting the same
+        // raw `sender_type` / `task_id` shapes normal snapshot loading accepts).
+        const snapshotItems = Array.isArray(snapshot?.messages) ? snapshot.messages : []
+        const rawFinished = [...snapshotItems].reverse().find((item) => {
+          const role = String(item?.role || item?.sender_type || 'user') === 'assistant' ? 'assistant' : 'user'
+          const taskId = String(item?.taskId || item?.task_id || '')
+          return role === 'assistant' && taskId === expectedTaskId
+        })
+        let localIndex = -1
+        for (let i = messages.value.length - 1; i >= 0; i -= 1) {
+          const item = messages.value[i]
+          if (item?.role === 'assistant' && item?.taskId === expectedTaskId) {
+            localIndex = i
+            break
+          }
+        }
+        if (rawFinished && localIndex >= 0) {
+          const localFinished = messages.value[localIndex]
+          const hydrated = normalizeConversationMessage(rawFinished)
+          hydrated.renderVersion = (localFinished.renderVersion || 0) + 1
+          if (!hydrated.finishedAt && localFinished.finishedAt) {
+            hydrated.finishedAt = localFinished.finishedAt
+          }
+          const nextMessages = [...messages.value]
+          nextMessages[localIndex] = hydrated
+          messages.value = nextMessages
+        }
+        return
+      }
       if (snapshot.messages.length >= messages.value.length) {
         messages.value = normalizeMessages(snapshot.messages)
       }
@@ -348,7 +380,7 @@ export function useConversation({ transport, generation, emit, settings }) {
    * is still settling the previous run) resolves 'busy' without reporting an
    * error, so the message queue can try again shortly.
    */
-  async function send(content, { metadata, clearDraft = true, attachments = [], settings: callSettings, quietBusy = false } = {}) {
+  async function send(content, { metadata, clearDraft = true, attachments = [], settings: callSettings, quietBusy = false, onAccepted } = {}) {
     const text = String(content ?? draft.value).trim()
     const files = Array.isArray(attachments) ? attachments.filter((file) => file?.relPath) : []
     if ((!text && !files.length) || !canSend.value) return false
@@ -363,6 +395,7 @@ export function useConversation({ transport, generation, emit, settings }) {
       if (stale(at)) return false
       if (clearDraft) draft.value = ''
       if (started?.taskId && metadata) runMetadata.set(started.taskId, metadata)
+      onAccepted?.(started)
       setRun(started)
       // Show the user's turn and an assistant placeholder immediately. Waiting
       // for a refetch would leave the conversation visually frozen for the
@@ -481,6 +514,7 @@ export function useConversation({ transport, generation, emit, settings }) {
       if (stale(at)) return false
       message.feedback = String(saved?.feedback ?? next)
       triggerRef(messages)
+      emit({ name: 'message-feedback', detail: { messageId: message.id, feedback: message.feedback } })
       return true
     } catch (error) {
       if (stale(at)) return false

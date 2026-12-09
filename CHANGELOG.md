@@ -14,8 +14,9 @@
 ### Changed
 
 - 图表技能：系列上限由固定 3 个改为 12 个，超出时报错而不是静默丢弃第 4 个及以后的数值列；新增 `--value-fields`（选择系列）和 `--series-field`（长表按维度拆分系列）。前端图表调色板扩到 12 色，系列超过 3 个时图例移到底部并可滚动，缺失值显示为断点而不是 0。见[设计](docs/design/2026-12-07-chart-series-limit-design.md)。
-- 对话组件：批准计划卡片后，权限模式选择器切换到 `acceptEdits`（与 DataAgent 批准计划后的会话模式一致），宿主未提供该选项时保持不变。
+- 对话组件：批准计划卡片后，权限模式选择器切换到 `acceptEdits`（与 DataAgent 批准计划后的会话模式一致），宿主未提供该选项时保持不变；刷新会话配置对象不再把已采用的模式冲回旧值。
 - 对话组件：失败或中断后的“重试”改为发送“继续”且不带附件，由 Agent 接着原运行继续，不再重复发送原请求。
+- Widget 对话区统一复用 `@opendataagent/agent-conversation`（Widget 内以私有标签 `<dataagent-widget-conversation>` 注册，避免与宿主页面预注册的 `<dataagent-conversation>` 冲突）与主站 `createNl2SqlTransport`，保持既有脚本地址、`data-*` 属性、`window.DataAgentWidget` API、事件与 `style.css` 接入契约不变；Widget 同步获得附件上传、运行中消息排队与「立即」发送、编辑排队消息还原附件、思考区/Markdown/附件/工具导出统一带鉴权下载以及全量分页历史恢复能力。见[设计](docs/design/2026-12-08-widget-conversation-unification-design.md)。
 
 ### Fixed
 
@@ -25,6 +26,7 @@
 - 前端 nginx 对入口页 `index.html` 返回 `Cache-Control: no-cache`，升级后浏览器不再继续使用缓存的旧页面（带 hash 的静态资源仍长期缓存）。
 - 智能体配置页的折叠分组（可见范围、预设问题、沙箱工具、高级设置）展开后箭头转为朝下。
 - 宽屏（≥1280px）下打开或关闭会话文件面板时，左侧会话栏宽度保持 300px 不再跳变。
+- Widget 在 SSE 流或工作区文件 `fetch` 请求返回 401 时同步切入登录提示并去重触发 `login:required`，与 Axios 请求行为一致。
 
 ### Removed
 

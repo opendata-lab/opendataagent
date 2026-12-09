@@ -1,6 +1,6 @@
 # Widget 对话组件统一设计
 
-日期：2026-12-08。状态：待评审。来源：用户 2026-12-08 决定统一 Widget 与主站对话组件。初稿由 Codex 只读核对代码后起草，Claude 抽查依据。关联计划：[2026-12-08-widget-conversation-unification-plan.md](../plans/2026-12-08-widget-conversation-unification-plan.md)。
+日期：2026-12-08。状态：已实施。来源：用户 2026-12-08 决定统一 Widget 与主站对话组件。初稿由 Codex 只读核对代码后起草，Claude 抽查依据。关联计划：[2026-12-08-widget-conversation-unification-plan.md](../plans/2026-12-08-widget-conversation-unification-plan.md)。
 
 
 ## 现状
@@ -41,18 +41,18 @@ Widget 的会话区改用同一个元素、同一个 DataAgent transport。宿�
 
 ## 方案
 
-1. **挂载和构建。** Widget 入口在 `createApp` 前注册元素，Widget Vite 配置按主站方式把 SDK SFC 编为 custom-element 样式，并把该标签作为原生自定义元素处理。`WidgetChat.vue` 在登录门内只挂一个元素，绑定 `:endpoint="topicId"` 和 `:transportFactory.prop`、`:endpointResolver.prop`、`:composerConfig.prop`。工厂在实例生命周期内保持稳定。欢迎语使用 `slot="empty"`，对话控件使用包内实现。首个 spike 验证脚本和主站同页时的全局标签注册，以及独立 IIFE 获得完整样式。`vite.widget.config.js:5–29`、`vite.config.js:50–64`、`SDK/element.js:19–38,72–87`
+1. **挂载和构建。** Widget 入口在 `createApp` 前以 Widget 私有标签 `<dataagent-widget-conversation>`（`defineAgentConversation('dataagent-widget-conversation')`）注册内置元素，避免复用或冲突于宿主页面预注册的旧版 `<dataagent-conversation>`；Widget Vite 配置按主站方式把 SDK SFC 编为 custom-element 样式，并通过 `tag.startsWith('dataagent-')` 将该标签作为原生自定义元素处理。`WidgetChat.vue` 在登录门内只挂一个 `<dataagent-widget-conversation>`，绑定 `:endpoint="topicId"` 和 `:transportFactory.prop`、`:endpointResolver.prop`、`:composerConfig.prop`。工厂在实例生命周期内保持稳定。欢迎语使用 `slot="empty"`，对话控件使用包内实现。首个 spike 验证脚本和主站同页时的全局标签注册，以及独立 IIFE 获得完整样式。`vite.widget.config.js:5–29`、`vite.config.js:50–64`、`SDK/element.js:19–38,72–87`
 2. **话题和恢复。** 外壳持有 `topicId` 与列表，把原始 `topic_id` 作为唯一切换信号。工厂用原有带 Widget 头的客户端调用 `createNl2SqlTransport(api, topicId, { getAgentId })`。空 endpoint 在第一次真实发送或上传时建话题，沿用 60 字标题规则与选中的权限模式。上传触发创建时也传当前 Composer 权限设置。创建中若用户已切换、点新建、退出登录或销毁实例，迟到响应不得重选旧话题，也不得把待发送内容发到新话题。端点切换沿用 SDK 的 generation，并保护在途上传及模式保存，归属按请求发出时的 endpoint 判断。`SDK/core/useEndpoint.js:23–61,77–115`、`SDK/ui/ConversationRoot.vue:135–154`、`SDK/ui/Composer.vue:291–348`
 3. **真实 transport。** 历史和运行续接使用共享适配器的分页和 SSE，只有经任务状态确认的 EOF 才形成终态。用混合快照覆盖旧 Widget 的两条恢复规则：消息有活跃任务但话题状态滞后，以及话题仍显示活跃但对应消息已终结。若复现差异，在共享适配器调和同一 `task_id` 的状态及游标。普通完成路径中，后端协调器先写回答和附件，再 `finish_task`，据此先验收共享终态刷新能取到文件。SSE 仍请求 `/tasks/{task_id}/sdk-events/stream`。`src/views/intelligence/useNl2SqlChat.js:221–237,334–369`、`Transport:72–87,141–183`、`dataagent-backend/core/task_coordinator.py:281–295`、`dataagent-backend/api/routes.py:343–365,471–477`
 4. **宿主事件和发送。** 监听元素本身的 `dataagent-ready`、`dataagent-run-change`、`dataagent-complete`、`dataagent-error`。外壳根据 `taskId` 和话题归属更新忙碌及列表，在真正观测到的运行结束时刷新列表和命令。恢复一个早已完成的话题不能制造新发送或完成通知。同一终态只处理一次。区分 SDK 的 `queued/running/waiting_input/waiting_permission` 和 Widget 列表现有的徽标口径，确保待处理、待授权提醒继续可达。
    - 在共享发送路径补最小观察事件，提供逻辑发送的开始、接受和提交结束，以及提交实际使用的 `content`、`settings`、来源和接受后的 `taskId`。保留现有 `beforeSend` 的准备／拒绝职责。按钮、推荐、重试、API 调用和队列消费由同一发送路径报告。开始用于 `message_send`，接受用于 `message:sent`，队列加入和 409 重试不重复计数。Widget 的 `input_source` 继续使用 `typed`、`suggestion`、`outbound`。
    - `open({ draft })` 在元素连接后用 `value` 与 `focus()` 消费一次，空 endpoint 无须等待历史加载的 `ready`。公开发送保留外壳的一条 pending，等待配置、元素和运行空闲后使用 `sendMessage()`；现有 UI 队列先取得自动发送机会，宿主 pending 等待，避免两边在同一终态并发提交。`cancel()` 转给当前运行。`message:done`、字符串 `error`、复制和反馈事件按现有触发条件适配，另外保留 `demo` 专有的 `message` 回调。`useNl2SqlChat.js` 的明确取消路径没有发 `message:done`，验收时断言这一区别。`W:938–975,1078–1108`、`src/views/intelligence/useNl2SqlChat.js:263–298,420–440,469–486`
 5. **文件。** 在元素内复用 `readFile` 和 Blob 下载逻辑。带 `readFile` 的 transport 通过同一条路径处理 Markdown 工作区链接、思考区工作区链接、附件下载和工具导出。生成明确的工作区链接标记，在内层消息区拦截，保留 `fileUrl` 对无 `readFile` 的消费者提供地址的行为，也保留外部链接正常导航。读取捕获点击时的 transport，保留文件名及路径编码，通过现有客户端发送站点头，下载后释放 Blob URL。预览保持同一鉴权入口；切换后丢弃旧回调。`SDK/core/message.js:27–36,79–95`、`SDK/ui/AttachmentPreview.vue:60–102`、`Transport:126–128,214–223`
-6. **样式和边界。** `styles.js` 留外层安装、面板、历史抽屉、提醒、登录和欢迎插槽样式。元素内部保留包的消息、Markdown、卡片、队列、输入及滚动样式。Widget 在元素宿主设置 `--dac-*` 变量，把项目色映射到共享主题设置，通过外层 Shadow DOM 中的 `dataagent-conversation::part(...)` 做必要的尺寸与间距调整。共享样式需在内层生效。给面板和元素设正确的 flex 收缩及 `min-height: 0`，让消息列表负责自己的滚动。文件拦截留在内层，SDK 事件使用现有 `bubbles/composed`，需要外点判断时用 `composedPath()`。宿主业务代码通过元素公开方法操作。`src/widget/styles.js:14–38,325–428,603–665`、`src/views/intelligence/conversationPresentation.css:1–16`、`SDK/ui/ConversationRoot.vue:122–133,420–438`、`SDK/ui/ModelPicker.vue:64–67`
+6. **样式和边界。** `styles.js` 留外层安装、面板、历史抽屉、提醒、登录和欢迎插槽样式。元素内部保留包的消息、Markdown、卡片、队列、输入及滚动样式。Widget 在元素宿主设置 `--dac-*` 变量，把项目色映射到共享主题设置，通过外层 Shadow DOM 中的 `.widget-conversation::part(...)`（挂载在 `<dataagent-widget-conversation>` 上）做必要的尺寸与间距调整。共享样式需在内层生效。给面板和元素设正确的 flex 收缩及 `min-height: 0`，让消息列表负责自己的滚动。文件拦截留在内层，SDK 事件使用现有 `bubbles/composed`，需要外点判断时用 `composedPath()`。宿主业务代码通过元素公开方法操作。`src/widget/styles.js:14–38,325–428,603–665`、`src/views/intelligence/conversationPresentation.css:1–16`、`SDK/ui/ConversationRoot.vue:122–133,420–438`、`SDK/ui/ModelPicker.vue:64–67`
 
 ## 接口变化
 
-- 嵌入保持原有 `data-*`、程序化安装配置、`window.DataAgentWidget`、实例控制器和 `on()` 事件契约，包括 `panel-layout`、`fullscreen` 的载荷。`/widget/dataagent-widget.bundle.js` 及同目录 `style.css` 继续按原方式交付。`src/widget/config.js:46–83`、`src/widget/entry.js:20–41,673–876`、`vite.widget.config.js:15–29`、`docs/handbook/widget.md:234–304,345`
+- 嵌入保持原有 `data-*`、程序化安装配置、`window.DataAgentWidget`、实例控制器和 `on()` 事件契约，包括 `panel-layout`、`fullscreen` 的载荷。`/widget/dataagent-widget.bundle.js` 及同目录 `style.css` 继续按原方式交付。Widget 内部使用私有自定义元素标签 `<dataagent-widget-conversation>`（`defineAgentConversation('dataagent-widget-conversation')`）挂载内置 SDK 副本，与宿主页面自行注册的 `<dataagent-conversation>` 互不干扰。`src/widget/config.js:46–83`、`src/widget/entry.js:20–41,666–876`、`vite.widget.config.js:15–29`、`docs/handbook/widget.md:234–304,345`
 - SDK 中供宿主使用的新增观察事件同步更新 README 与类型声明。事件由 Widget 转成现有公开回调。指南示例列出 `ready` 和 `message`，当前入口未找到 `ready` 的发射，实际 `message` 发射位于内建 `demo` 路径。以现有可观察行为写回归，SDK 的 `dataagent-ready` 不自动改写这两个公开事件的语义。`docs/handbook/widget.md:284–304`、`W:927–929`、`src/widget/entry.js:652–663,834–876`
 
 ## 取舍

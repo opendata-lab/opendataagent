@@ -91,13 +91,20 @@ function parseSseChunk(buffer, onEvent) {
   return rest
 }
 
-function createAxiosClient(baseURL, prefix, timeout, defaultHeaders = {}, onUnauthorized = null) {
+function createAxiosClient(baseURL, prefix, timeout, defaultHeaders = {}, onUnauthorized = null, getSessionToken = null) {
   const request = axios.create({
     baseURL: buildUrl(baseURL, prefix),
     timeout,
     headers: { ...defaultHeaders },
     ...(isDemoMode ? { adapter: demoAdapter } : {})
   })
+
+  if (typeof getSessionToken === 'function' && typeof request.interceptors?.request?.use === 'function') {
+    request.interceptors.request.use((config) => {
+      config.__sessionToken = getSessionToken()
+      return config
+    })
+  }
 
   request.interceptors.response.use(
     (response) => unwrapResponse(response),
@@ -110,11 +117,16 @@ function createAxiosClient(baseURL, prefix, timeout, defaultHeaders = {}, onUnau
         ? responseDetail?.code
         : error?.response?.data?.code
       if (responseCode) error.code = String(responseCode)
+      if (error?.response?.status && !error.status) error.status = error.response.status
       error.message = String(responseMessage || error.message || '网络错误')
 
       // 认证 401 交给调用方：SPA 可跳转登录页，Widget 切换到未登录状态。
+      // 若请求发起后会话已切换（例如重新登录），跳过过期的 401 回调。
       if (error?.response?.status === 401 && typeof onUnauthorized === 'function') {
-        onUnauthorized(error)
+        const hasCaptured = Boolean(error?.config && Object.prototype.hasOwnProperty.call(error.config, '__sessionToken'))
+        if (typeof getSessionToken !== 'function' || !hasCaptured || Object.is(getSessionToken(), error.config.__sessionToken)) {
+          onUnauthorized(error)
+        }
       }
       return Promise.reject(error)
     }
@@ -128,9 +140,23 @@ export function createNl2SqlApiClient(options = {}) {
   const timeout = options.timeout || DEFAULT_TIMEOUT
   const defaultHeaders = options.defaultHeaders || options.headers || {}
   const onUnauthorized = typeof options.onUnauthorized === 'function' ? options.onUnauthorized : null
-  const runtimeRequest = createAxiosClient(baseURL, RUNTIME_PREFIX, timeout, defaultHeaders, onUnauthorized)
-  const adminRequest = createAxiosClient(baseURL, ADMIN_PREFIX, timeout, defaultHeaders, onUnauthorized)
-  const dataagentRequest = createAxiosClient(baseURL, DATAAGENT_PREFIX, timeout, defaultHeaders, onUnauthorized)
+  const getSessionToken = typeof options.getSessionToken === 'function' ? options.getSessionToken : null
+  const runtimeRequest = createAxiosClient(baseURL, RUNTIME_PREFIX, timeout, defaultHeaders, onUnauthorized, getSessionToken)
+  const adminRequest = createAxiosClient(baseURL, ADMIN_PREFIX, timeout, defaultHeaders, onUnauthorized, getSessionToken)
+  const dataagentRequest = createAxiosClient(baseURL, DATAAGENT_PREFIX, timeout, defaultHeaders, onUnauthorized, getSessionToken)
+
+  const buildFetchHttpError = async (response, capturedSessionToken, hasSessionToken = false) => {
+    const error = new Error(await extractHttpError(response))
+    error.status = response.status
+    if (
+      response.status === 401
+      && typeof onUnauthorized === 'function'
+      && (!hasSessionToken || !getSessionToken || Object.is(getSessionToken(), capturedSessionToken))
+    ) {
+      onUnauthorized(error)
+    }
+    return error
+  }
 
   const runtimeApi = {
     getConfig() {
@@ -180,24 +206,28 @@ export function createNl2SqlApiClient(options = {}) {
       return buildUrl(baseURL, `${RUNTIME_PREFIX}/topics/${topicId}/files/${encoded}${query}`)
     },
     async fetchFileText(topicId, relPath) {
+      const hasSessionToken = Boolean(getSessionToken)
+      const sessionToken = hasSessionToken ? getSessionToken() : undefined
       const response = await fetch(this.fileUrl(topicId, relPath), {
         credentials: 'include',
         headers: { ...defaultHeaders }
       })
       if (!response.ok) {
-        throw new Error(await extractHttpError(response))
+        throw await buildFetchHttpError(response, sessionToken, hasSessionToken)
       }
       return response.text()
     },
     // 浏览器裸链接导航带不上 SPA/dataagent/widget 的自定义上下文头，文件
     // 下载统一改走 fetch -> Blob，由各聊天界面触发浏览器保存。
     async fetchFileBlob(topicId, relPath) {
+      const hasSessionToken = Boolean(getSessionToken)
+      const sessionToken = hasSessionToken ? getSessionToken() : undefined
       const response = await fetch(this.fileUrl(topicId, relPath), {
         credentials: 'include',
         headers: { ...defaultHeaders }
       })
       if (!response.ok) {
-        throw new Error(await extractHttpError(response))
+        throw await buildFetchHttpError(response, sessionToken, hasSessionToken)
       }
       return response.blob()
     }
@@ -233,6 +263,8 @@ export function createNl2SqlApiClient(options = {}) {
     },
     async streamSdkEvents(taskId, options = {}) {
       const { onRecord, signal, afterId = 0 } = options
+      const hasSessionToken = Boolean(getSessionToken)
+      const sessionToken = hasSessionToken ? getSessionToken() : undefined
       const response = await fetch(
         buildUrl(baseURL, `${RUNTIME_PREFIX}/tasks/${taskId}/sdk-events/stream?after_id=${encodeURIComponent(afterId)}`),
         {
@@ -243,7 +275,7 @@ export function createNl2SqlApiClient(options = {}) {
         }
       )
       if (!response.ok) {
-        throw new Error(await extractHttpError(response))
+        throw await buildFetchHttpError(response, sessionToken, hasSessionToken)
       }
       if (!response.body) {
         throw new Error('SSE stream body is empty')

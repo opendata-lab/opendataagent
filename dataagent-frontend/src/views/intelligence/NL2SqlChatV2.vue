@@ -394,8 +394,9 @@ const brandLogo = `${import.meta.env.BASE_URL}dataagent-icon.svg`
 const api = createNl2SqlApiClient({
   timeout: 300000,
   defaultHeaders: DATAAGENT_CLIENT_HEADERS,
+  getSessionToken: () => authStore.sessionToken,
   onUnauthorized: () => {
-    authStore.currentUser = null
+    authStore.clearSession()
     if (route.name !== 'Login') {
       router.push({ path: '/login', query: { redirect: route.fullPath } })
     }

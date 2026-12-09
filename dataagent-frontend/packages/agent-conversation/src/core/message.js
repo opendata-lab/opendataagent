@@ -76,18 +76,27 @@ export function parseMarkdown(text) {
   return html
 }
 
+const escapeAttr = (value) => String(value || '')
+  .replace(/&/g, '&amp;')
+  .replace(/"/g, '&quot;')
+  .replace(/</g, '&lt;')
+  .replace(/>/g, '&gt;')
+
 export function resolveMarkdownLinks(html, options = {}) {
   const resolveFileHref = typeof options.resolveFileHref === 'function' ? options.resolveFileHref : null
   if (!resolveFileHref) return html
   // Rewrite workspace-relative file links the agent emits (e.g.
-  // `[报告](output/report.xlsx)`) into real topic file download URLs; every
-  // other link is left untouched.
+  // `[报告](output/report.xlsx)`) into real topic file download URLs and mark
+  // them so transports with `readFile` can intercept and download with auth
+  // headers; every other link is left untouched.
   return html.replace(/(<a href=")([^"]+)(")/g, (match, open, rawHref, close) => {
     if (!isWorkspaceFileHref(rawHref)) return match
     let relPath = rawHref.replace(/^\.\//, '')
     try { relPath = decodeURI(relPath) } catch { /* keep the raw path */ }
     const resolved = resolveFileHref(relPath)
-    return resolved ? `${open}${resolved}${close}` : match
+    return resolved
+      ? `${open}${escapeAttr(resolved)}${close} data-dac-file-path="${escapeAttr(relPath)}"`
+      : match
   })
 }
 

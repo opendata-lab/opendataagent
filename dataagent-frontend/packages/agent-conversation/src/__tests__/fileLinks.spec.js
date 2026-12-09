@@ -93,4 +93,103 @@ describe('workspace file links', () => {
     expect(el.shadowRoot.textContent).toContain('见附件。')
     el.remove()
   })
+
+  it('downloads markdown, thinking, attachment, and tool export files via readFile when provided', async () => {
+    const readFile = vi.fn(async (relPath) => new Blob([`bytes:${relPath}`]))
+    const createObjectURL = vi.fn(() => 'blob:sdk-file')
+    const revokeObjectURL = vi.fn()
+    const origCreate = Object.getOwnPropertyDescriptor(URL, 'createObjectURL')
+    const origRevoke = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL')
+    Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: createObjectURL })
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: revokeObjectURL })
+    const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+
+    const el = document.createElement(DEFAULT_TAG)
+    Object.assign(el, {
+      endpoint: '/conv/auth',
+      transportFactory: () => ({
+        loadConversation: vi.fn(async () => ({
+          messages: [{
+            id: 'a-auth',
+            role: 'assistant',
+            content: '[报告](output/md%20报告.csv)',
+            blocks: [
+              { type: 'thinking', text: '思考中见 [草稿](output/think.txt)' },
+              {
+                type: 'tool_use',
+                tool_id: 't-exp',
+                tool_name: 'export_sql',
+                input: { sql: 'SELECT 1' },
+                output: JSON.stringify({
+                  kind: 'sql_export',
+                  sql: 'SELECT 1',
+                  file_path: '/ws/output/export 1.csv',
+                  columns: ['a'],
+                  preview_rows: [{ a: 1 }],
+                }),
+                is_error: false,
+              },
+              { type: 'main_text', text: '[报告](output/md%20报告.csv) 与 [外链](https://example.com)' },
+            ],
+            attachments: [{ name: '明细.csv', relPath: 'output/明细.csv' }],
+          }],
+          run: null,
+        })),
+        sendMessage: vi.fn(async () => ({ taskId: 't-1', status: 'running', detail: '' })),
+        cancelRun: vi.fn(async () => ({ taskId: 't-1', status: 'cancelled', detail: '' })),
+        submitInteraction: vi.fn(async () => {}),
+        fileUrl: (relPath) => `/api/topics/t-1/files/${relPath}`,
+        readFile,
+        streamEvents: async function* () {},
+      })
+    })
+    document.body.appendChild(el)
+    await settle()
+
+    const clickLink = (node) => node.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+
+    // 1. Markdown workspace link
+    const mdLink = el.shadowRoot.querySelector('.dac-bubble a[data-dac-file-path]')
+    expect(mdLink.getAttribute('data-dac-file-path')).toBe('output/md 报告.csv')
+    clickLink(mdLink)
+    await settle()
+    expect(readFile).toHaveBeenCalledWith('output/md 报告.csv')
+
+    // External link is NOT marked as a workspace file
+    const extLink = el.shadowRoot.querySelector('.dac-bubble a[href="https://example.com"]')
+    expect(extLink.hasAttribute('data-dac-file-path')).toBe(false)
+
+    // 2. Thinking block workspace link
+    el.shadowRoot.querySelector('.dac-thinking-summary').click()
+    await settle()
+    const thinkLink = el.shadowRoot.querySelector('.dac-thinking-content a[data-dac-file-path]')
+    clickLink(thinkLink)
+    await settle()
+    expect(readFile).toHaveBeenCalledWith('output/think.txt')
+
+    // 3. Attachment card download
+    const attLink = el.shadowRoot.querySelector('.dac-attachments a[data-dac-file-path]')
+    clickLink(attLink)
+    await settle()
+    expect(readFile).toHaveBeenCalledWith('output/明细.csv')
+
+    // 4. Tool export download
+    el.shadowRoot.querySelector('.tool-output-head')?.click()
+    await settle()
+    const expLink = el.shadowRoot.querySelector('.tool-export-download')
+    clickLink(expLink)
+    await settle()
+    expect(readFile).toHaveBeenCalledWith('output/export 1.csv')
+
+    expect(createObjectURL).toHaveBeenCalledTimes(4)
+    expect(anchorClick).toHaveBeenCalledTimes(4)
+    expect(revokeObjectURL).toHaveBeenCalledTimes(4)
+
+    el.remove()
+    anchorClick.mockRestore()
+    if (origCreate) Object.defineProperty(URL, 'createObjectURL', origCreate)
+    else Reflect.deleteProperty(URL, 'createObjectURL')
+    if (origRevoke) Object.defineProperty(URL, 'revokeObjectURL', origRevoke)
+    else Reflect.deleteProperty(URL, 'revokeObjectURL')
+  })
 })

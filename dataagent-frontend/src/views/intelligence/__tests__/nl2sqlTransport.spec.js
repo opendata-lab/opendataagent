@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest'
 import { createNl2SqlTransport } from '../nl2sqlTransport'
-import { StreamInterrupted } from '../../../../packages/agent-conversation/src/transport/errors.js'
+import { createNl2SqlApiClient } from '@/api/nl2sql'
+import { ConversationError, StreamInterrupted } from '../../../../packages/agent-conversation/src/transport/errors.js'
 
 const TOPIC = 'topic-1'
 
@@ -314,5 +315,154 @@ describe('it talks to the client that actually exists', () => {
 
     expect(api.topicApi.fetchFileBlob).toHaveBeenCalledWith(TOPIC, 'output/report.html')
     expect(blob).toBeInstanceOf(Blob)
+  })
+})
+
+describe('mixed snapshot reconciliation and HTTP error mapping', () => {
+  it('resumes an active assistant message even when topic current_task_status lagged behind', async () => {
+    const api = makeApi({
+      topicApi: {
+        getTopicMessages: vi.fn(async () => ({
+          items: [
+            { message_id: 'u1', sender_type: 'user', content: '问题' },
+            { message_id: 'a1', sender_type: 'assistant', task_id: 'task-live', status: 'running', resume_after_seq: 9 },
+          ],
+          total: 2,
+        })),
+        getTopic: vi.fn(async () => ({ current_task_id: '', current_task_status: '' })),
+      }
+    })
+
+    const { run } = await createNl2SqlTransport(api, TOPIC).loadConversation()
+    expect(run).toMatchObject({ taskId: 'task-live', status: 'running' })
+  })
+
+  it('does not treat a stale running topic as active when the matched assistant message is already terminal', async () => {
+    const api = makeApi({
+      topicApi: {
+        getTopicMessages: vi.fn(async () => ({
+          items: [
+            { message_id: 'u1', sender_type: 'user', content: '问题' },
+            { message_id: 'a1', sender_type: 'assistant', task_id: 'task-done', status: 'success', finished_at: '2026-12-08T10:00:00Z' },
+          ],
+          total: 2,
+        })),
+        getTopic: vi.fn(async () => ({ current_task_id: 'task-done', current_task_status: 'running' })),
+      }
+    })
+
+    const { run } = await createNl2SqlTransport(api, TOPIC).loadConversation()
+    expect(run).toMatchObject({ taskId: 'task-done', status: 'finished' })
+  })
+
+  it('keeps a newer active topic header run instead of overriding it with an older active assistant message', async () => {
+    const api = makeApi({
+      topicApi: {
+        getTopicMessages: vi.fn(async () => ({
+          items: [
+            { message_id: 'u1', sender_type: 'user', content: '问题 A' },
+            { message_id: 'a1', sender_type: 'assistant', task_id: 'task-a', status: 'running', resume_after_seq: 4 },
+          ],
+          total: 2,
+        })),
+        getTopic: vi.fn(async () => ({ current_task_id: 'task-b', current_task_status: 'running' })),
+      }
+    })
+
+    const { run } = await createNl2SqlTransport(api, TOPIC).loadConversation()
+    expect(run).toMatchObject({ taskId: 'task-b', status: 'running' })
+  })
+
+  it('keeps a newer terminal topic header when its task is not in loaded messages instead of resuming an older active row', async () => {
+    const api = makeApi({
+      topicApi: {
+        getTopicMessages: vi.fn(async () => ({
+          items: [
+            { message_id: 'u1', sender_type: 'user', content: '问题 A' },
+            { message_id: 'a1', sender_type: 'assistant', task_id: 'task-a', status: 'waiting_permission', resume_after_seq: 4 },
+          ],
+          total: 2,
+        })),
+        getTopic: vi.fn(async () => ({ current_task_id: 'task-b', current_task_status: 'finished' })),
+      }
+    })
+
+    const { run } = await createNl2SqlTransport(api, TOPIC).loadConversation()
+    expect(run).toMatchObject({ taskId: 'task-b', status: 'finished' })
+  })
+
+  it('does not revive a task when the topic header is already cancelled for the same task id', async () => {
+    const api = makeApi({
+      topicApi: {
+        getTopicMessages: vi.fn(async () => ({
+          items: [
+            { message_id: 'u1', sender_type: 'user', content: '问题 A' },
+            { message_id: 'a1', sender_type: 'assistant', task_id: 'task-a', status: 'waiting' },
+          ],
+          total: 2,
+        })),
+        getTopic: vi.fn(async () => ({ current_task_id: 'task-a', current_task_status: 'suspended' })),
+      }
+    })
+
+    const { run } = await createNl2SqlTransport(api, TOPIC).loadConversation()
+    expect(run).toMatchObject({ taskId: 'task-a', status: 'cancelled' })
+  })
+
+  it('resumes a newer active assistant row when the topic header still points to an older task present in loaded messages', async () => {
+    const api = makeApi({
+      topicApi: {
+        getTopicMessages: vi.fn(async () => ({
+          items: [
+            { message_id: 'u1', sender_type: 'user', content: '问题 A' },
+            { message_id: 'a1', sender_type: 'assistant', task_id: 'task-a', status: 'success' },
+            { message_id: 'u2', sender_type: 'user', content: '问题 B' },
+            { message_id: 'a2', sender_type: 'assistant', task_id: 'task-b', status: 'running', resume_after_seq: 2 },
+          ],
+          total: 4,
+        })),
+        getTopic: vi.fn(async () => ({ current_task_id: 'task-a', current_task_status: 'finished' })),
+      }
+    })
+
+    const { run } = await createNl2SqlTransport(api, TOPIC).loadConversation()
+    expect(run).toMatchObject({ taskId: 'task-b', status: 'running' })
+  })
+
+  it('preserves HTTP 409 status from axios-shaped deliverMessage errors for SDK queue retries', async () => {
+    const axios409 = Object.assign(new Error('busy'), { response: { status: 409 } })
+    const api = makeApi({
+      taskApi: { deliverMessage: vi.fn(async () => { throw axios409 }) }
+    })
+
+    await expect(createNl2SqlTransport(api, TOPIC).sendMessage({ content: 'queued' }))
+      .rejects.toMatchObject({ status: 409 })
+  })
+
+  it('maps SSE 401 failures to ConversationError instead of StreamInterrupted', async () => {
+    const err401 = Object.assign(new Error('Unauthorized'), { status: 401 })
+    const api = makeApi({
+      taskApi: { streamSdkEvents: vi.fn(async () => { throw err401 }) }
+    })
+
+    const stream = createNl2SqlTransport(api, TOPIC).streamEvents({ taskId: 't-1', afterId: 0 })
+    await expect(drain(stream)).rejects.toBeInstanceOf(ConversationError)
+    await expect(drain(createNl2SqlTransport(api, TOPIC).streamEvents({ taskId: 't-1', afterId: 0 })))
+      .rejects.not.toBeInstanceOf(StreamInterrupted)
+  })
+
+  it('forwards fetch 401 responses from SSE and file blob endpoints to onUnauthorized', async () => {
+    const onUnauthorized = vi.fn()
+    const origFetch = globalThis.fetch
+    globalThis.fetch = vi.fn(async () => new Response(JSON.stringify({ detail: '请先登录' }), { status: 401 }))
+    try {
+      const client = createNl2SqlApiClient({ baseURL: '', onUnauthorized })
+      await expect(client.topicApi.fetchFileBlob('t-1', 'a.csv')).rejects.toMatchObject({ status: 401 })
+      await expect(client.topicApi.fetchFileText('t-1', 'a.csv')).rejects.toMatchObject({ status: 401 })
+      await expect(client.taskApi.streamSdkEvents('task-1')).rejects.toMatchObject({ status: 401 })
+      expect(onUnauthorized).toHaveBeenCalledTimes(3)
+    } finally {
+      globalThis.fetch = origFetch
+    }
   })
 })

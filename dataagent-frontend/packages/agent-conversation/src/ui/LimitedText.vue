@@ -11,13 +11,14 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
 import { useStreamingText } from '../core/useStreamingText.js'
-import { parseMarkdown } from '../core/message.js'
+import { parseMarkdown, resolveMarkdownLinks } from '../core/message.js'
 
 const props = defineProps({
   text: { type: String, default: '' },
   markdown: { type: Boolean, default: false },
   streaming: { type: Boolean, default: false },
   previewLines: { type: Number, default: 0 },
+  fileUrl: { type: Function, default: null },
 })
 const emit = defineEmits(['rendered'])
 const expanded = ref(false)
@@ -34,7 +35,13 @@ const sampled = useStreamingText(
   () => expanded.value,
 )
 watch(sampled, () => emit('rendered'), { flush: 'post' })
-const html = computed(() => props.markdown ? parseMarkdown(sampled.value) : '')
+const parsed = computed(() => props.markdown ? parseMarkdown(sampled.value) : '')
+const html = computed(() => {
+  if (!props.markdown) return ''
+  return typeof props.fileUrl === 'function'
+    ? resolveMarkdownLinks(parsed.value, { resolveFileHref: props.fileUrl })
+    : parsed.value
+})
 watch(() => props.markdown, () => { expanded.value = false })
 </script>
 

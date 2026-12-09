@@ -115,6 +115,8 @@
             v-if="exportFileUrl"
             class="tool-export-download"
             :href="exportFileUrl"
+            :data-dac-file-path="exportFileRelPath"
+            :data-dac-file-name="exportFileName"
             download
           >
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 21h14" /></svg>
@@ -143,7 +145,7 @@
         <template v-else-if="showRawPayload">
           <div class="tool-code-block">
             <button v-if="!showRawMarkdown" type="button" class="tool-code-copy" @click="copyBlock('raw', normalizedRawText)">{{ copiedBlock === 'raw' ? '已复制' : '复制' }}</button>
-            <LimitedText :text="normalizedRawText" :markdown="showRawMarkdown" :preview-lines="showRawMarkdown ? 5 : 0" :class="showRawMarkdown ? 'tool-markdown' : 'tool-code tool-code-light'" />
+            <LimitedText :text="normalizedRawText" :markdown="showRawMarkdown" :file-url="showRawMarkdown ? fileUrlResolver : null" :preview-lines="showRawMarkdown ? 5 : 0" :class="showRawMarkdown ? 'tool-markdown' : 'tool-code tool-code-light'" />
           </div>
         </template>
       </div>

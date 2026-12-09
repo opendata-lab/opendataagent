@@ -1,6 +1,6 @@
 <template>
   <div class="dac-messages" part="messages" ref="scrollRef" @scroll.passive="handleScroll">
-    <div class="dac-messages-inner" part="messages-inner">
+    <div class="dac-messages-inner" part="messages-inner" @click="onMessagesClick">
     <div v-if="!messages.length" class="dac-empty" part="empty">
       <slot name="empty">暂无消息</slot>
     </div>
@@ -19,6 +19,9 @@
       :activity-label="activityLabel"
       @rendered="scrollToBottom()"
       @preview="(file) => $emit('preview', file)"
+      @download="(file) => $emit('download', file)"
+      @copied="(payload) => $emit('copied', payload)"
+      @copy-error="(error) => $emit('copy-error', error)"
       @decide="(payload) => $emit('decide', payload)"
       @answer="(payload) => $emit('answer', payload)"
       @retry="(message) => $emit('retry', message)"
@@ -45,8 +48,22 @@ const props = defineProps({
   activityLabel: { type: String, default: '正在处理…' },
 })
 
-defineEmits(['decide', 'answer', 'retry', 'feedback', 'preview'])
+const emit = defineEmits(['decide', 'answer', 'retry', 'feedback', 'preview', 'download', 'copied', 'copy-error'])
 const scrollRef = ref(null)
+
+const onMessagesClick = (event) => {
+  if (!props.canPreviewFiles) return
+  const target = event.target instanceof Element ? event.target : null
+  const anchor = target?.closest?.('a[data-dac-file-path]')
+  if (!anchor) return
+  // Attachment cards handle their own download click so they do not trigger twice.
+  if (anchor.closest('.dac-attachments')) return
+  const relPath = anchor.getAttribute('data-dac-file-path') || ''
+  if (!relPath) return
+  event.preventDefault()
+  const name = anchor.getAttribute('data-dac-file-name') || relPath.split('/').pop() || 'download'
+  emit('download', { relPath, name })
+}
 
 // Stable across refreshMessages replacing message objects. Never pass freshly
 // allocated state/callback props to historical items on each list render.
