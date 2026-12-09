@@ -257,7 +257,8 @@ async def oauth_callback(provider: str, request: Request):
         return _terminal_oauth_redirect("account_disabled")
     except IdentityConflictError:
         return _terminal_oauth_redirect("identity_conflict")
-    except ValueError:
+    except ValueError as e:
+        logger.error("OAuth account link rejected provider=%s reason=%s", provider, str(e))
         return _terminal_oauth_redirect("oauth_user_info_failed")
 
     redirect_path = sanitize_redirect_path(state_payload.get("redirect"), fallback="/")
