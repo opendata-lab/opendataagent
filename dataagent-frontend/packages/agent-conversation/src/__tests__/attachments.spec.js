@@ -228,6 +228,49 @@ describe('attachments', () => {
     el.remove()
   })
 
+  it('blocks suggested prompts while an upload is in progress and includes the uploaded file once complete', async () => {
+    let resolveUpload
+    const uploadFiles = vi.fn(() => new Promise((resolve) => { resolveUpload = resolve }))
+    const transport = makeTransport({ uploadFiles })
+    const el = document.createElement(DEFAULT_TAG)
+    Object.assign(el, {
+      endpoint: '/conv/s',
+      transportFactory: () => transport,
+      composerConfig: { suggestions: ['分析本月订单'] }
+    })
+    document.body.appendChild(el)
+    await settle()
+
+    const suggestion = () => el.shadowRoot.querySelector('.dac-suggestion')
+    expect(suggestion().disabled).toBe(false)
+
+    // Start a slow upload
+    const input = el.shadowRoot.querySelector('input[type="file"]')
+    Object.defineProperty(input, 'files', { value: [file('订单.csv')], configurable: true })
+    input.dispatchEvent(new Event('change'))
+    await settle()
+
+    expect(suggestion().disabled).toBe(true)
+    suggestion().click()
+    await settle()
+    expect(transport.sendMessage).not.toHaveBeenCalled()
+    expect(el.shadowRoot.querySelector('.dac-chip.is-pending')).toBeTruthy()
+
+    // Once upload finishes, suggestion is enabled and sends with the uploaded attachment
+    resolveUpload([{ name: '订单.csv', relPath: 'uploads/订单.csv' }])
+    await settle()
+    expect(suggestion().disabled).toBe(false)
+
+    suggestion().click()
+    await settle()
+    expect(transport.sendMessage).toHaveBeenCalledTimes(1)
+    expect(transport.sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+      content: '分析本月订单',
+      attachments: [{ name: '订单.csv', relPath: 'uploads/订单.csv' }],
+    }))
+    el.remove()
+  })
+
   it('displays human-readable attachment size on messages', async () => {
     const transport = makeTransport({
       loadConversation: async () => ({

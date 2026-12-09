@@ -208,6 +208,7 @@ const api = createNl2SqlApiClient({
   baseURL: props.config.apiBaseUrl,
   timeout: 300000,
   defaultHeaders: props.config.headers,
+  getSessionToken: () => sessionEpoch,
   onUnauthorized: requireLogin
 })
 

@@ -215,6 +215,8 @@
 
 - **图表重复显示（并入本项）**：同一张图在回答中部（工具块下方）和结尾各出现一次。原因已核实：图表脚本输出的 `chart_spec` 由 `ToolOutput.vue` 画在工具块下；同时系统提示 `prompts/data_agent_system_prompt.md` 第 53 行要求模型把完整 `chart_spec` JSON 放进回答，图表技能 `SKILL.md` 第 47 行也允许，`MarkdownText.vue` 于是把回答里的副本再画一次。本地最近 30 天的消息里没有带图回答，未能用落库数据复现，依据是代码路径与用户观察。建议方向：图只保留一份，数据来自工具结果，显示在结论处；模型不再把图表 JSON 写进回答（省输出 token，也避免模型改写数据），旧消息中已内嵌的 JSON 继续由 `stripChartSpecsFromText` 去掉；工具块只留“已生成图表”的提示。具体位置随本项设计一起定。涉及提示词、图表技能、前端两处渲染，属中等变更，需先写设计与计划。
 
+- **切换会话后迟到的计划批准可能改写目标会话权限模式**：现状（2026-12-08）：`ConversationRoot.vue` 的 `onDecide` 在 `submitInteraction` 返回后直接调用 `composerRef.value?.adoptPermissionMode('acceptEdits')`，未校验会话代际；在话题 A 批准计划后、请求尚未返回前切到可编辑的话题 B，迟到回调会覆盖话题 B 已恢复的权限模式，后续发送可能将 `acceptEdits` 持久化到话题 B（该竞态在 `main` 上已存在）。要做：在 `onDecide` 发起前记录 `endpointApi.generation.value`，仅在请求返回且代际未变化时应用 `adoptPermissionMode`，并补充跨会话切换的回归测试。来源：Codex review of PR #116, 2026-12-08。
+
 ### PR #5 二次评审发现（2026-11-04）
 
 - **失败段不保存会话快照**：`execute_pi_run` 只在 `run.completed`／`run.parked` 时调用 `commit_session_segment`。失败、超时或截断的执行段不写快照，下一条消息从更早的快照续聊，并忽略 `history`。界面能看到失败轮的问题和工具结果，模型却看不到。要做：决定失败段是否追加一条只含用户问题和失败摘要的条目，或在下一段的提示里说明上一轮失败；补跨段回归测试。来源：本次 PR 评审，关联[设计](design/2026-11-03-agent-runtime-sandbox-architecture-design.md) 3.4。

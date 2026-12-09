@@ -373,6 +373,62 @@ describe('mixed snapshot reconciliation and HTTP error mapping', () => {
     expect(run).toMatchObject({ taskId: 'task-b', status: 'running' })
   })
 
+  it('keeps a newer terminal topic header when its task is not in loaded messages instead of resuming an older active row', async () => {
+    const api = makeApi({
+      topicApi: {
+        getTopicMessages: vi.fn(async () => ({
+          items: [
+            { message_id: 'u1', sender_type: 'user', content: '问题 A' },
+            { message_id: 'a1', sender_type: 'assistant', task_id: 'task-a', status: 'waiting_permission', resume_after_seq: 4 },
+          ],
+          total: 2,
+        })),
+        getTopic: vi.fn(async () => ({ current_task_id: 'task-b', current_task_status: 'finished' })),
+      }
+    })
+
+    const { run } = await createNl2SqlTransport(api, TOPIC).loadConversation()
+    expect(run).toMatchObject({ taskId: 'task-b', status: 'finished' })
+  })
+
+  it('does not revive a task when the topic header is already cancelled for the same task id', async () => {
+    const api = makeApi({
+      topicApi: {
+        getTopicMessages: vi.fn(async () => ({
+          items: [
+            { message_id: 'u1', sender_type: 'user', content: '问题 A' },
+            { message_id: 'a1', sender_type: 'assistant', task_id: 'task-a', status: 'waiting' },
+          ],
+          total: 2,
+        })),
+        getTopic: vi.fn(async () => ({ current_task_id: 'task-a', current_task_status: 'suspended' })),
+      }
+    })
+
+    const { run } = await createNl2SqlTransport(api, TOPIC).loadConversation()
+    expect(run).toMatchObject({ taskId: 'task-a', status: 'cancelled' })
+  })
+
+  it('resumes a newer active assistant row when the topic header still points to an older task present in loaded messages', async () => {
+    const api = makeApi({
+      topicApi: {
+        getTopicMessages: vi.fn(async () => ({
+          items: [
+            { message_id: 'u1', sender_type: 'user', content: '问题 A' },
+            { message_id: 'a1', sender_type: 'assistant', task_id: 'task-a', status: 'success' },
+            { message_id: 'u2', sender_type: 'user', content: '问题 B' },
+            { message_id: 'a2', sender_type: 'assistant', task_id: 'task-b', status: 'running', resume_after_seq: 2 },
+          ],
+          total: 4,
+        })),
+        getTopic: vi.fn(async () => ({ current_task_id: 'task-a', current_task_status: 'finished' })),
+      }
+    })
+
+    const { run } = await createNl2SqlTransport(api, TOPIC).loadConversation()
+    expect(run).toMatchObject({ taskId: 'task-b', status: 'running' })
+  })
+
   it('preserves HTTP 409 status from axios-shaped deliverMessage errors for SDK queue retries', async () => {
     const axios409 = Object.assign(new Error('busy'), { response: { status: 409 } })
     const api = makeApi({

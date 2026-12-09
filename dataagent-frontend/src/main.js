@@ -19,7 +19,7 @@ app.use(router)
 export function handleUnauthorized() {
   import('./stores/auth').then(({ useAuthStore }) => {
     const authStore = useAuthStore()
-    authStore.currentUser = null
+    authStore.clearSession()
     const current = router.currentRoute.value
     if (current.name !== 'Login') {
       router.push({ path: '/login', query: { redirect: current.fullPath } })

@@ -90,24 +90,37 @@ export function createNl2SqlTransport(api, topicId, context = {}) {
         : null
 
       // Reconcile the topic header against the freshly loaded assistant rows:
-      // 1) A newest assistant row with an active status resumes when the topic
-      //    header has no active run (empty or lagged behind). Never replace an
-      //    active header run with an older assistant row's different task_id,
-      //    because messages are fetched before the topic header.
+      // 1) A newest assistant row with an active status may override the topic
+      //    header only when the header has no task yet (`!currentTaskId`) or
+      //    the header's task row exists in the loaded messages and precedes the
+      //    latest assistant row. Because messages are fetched before the topic
+      //    header, a header task absent from `messages` is newer and must be
+      //    kept, and a header that is already terminal/cancelled for the same
+      //    task id must never be revived.
       // 2) A topic header still claiming active is overridden when the message
       //    row for that same task_id has already reached a terminal status.
-      const latestAssistant = [...messages].reverse().find((item) => item.role === 'assistant')
+      const findLastIndex = (items, predicate) => {
+        for (let i = items.length - 1; i >= 0; i -= 1) {
+          if (predicate(items[i])) return i
+        }
+        return -1
+      }
+      const latestAssistantIndex = findLastIndex(messages, (item) => item.role === 'assistant')
+      const latestAssistant = latestAssistantIndex >= 0 ? messages[latestAssistantIndex] : null
       const latestStatus = String(latestAssistant?.status || '')
+      const headerTaskIndex = currentTaskId
+        ? findLastIndex(messages, (item) => item.role === 'assistant' && item.taskId === currentTaskId)
+        : -1
+      const headerPrecedesLatestAssistant = headerTaskIndex >= 0 && headerTaskIndex < latestAssistantIndex
+
       if (latestAssistant?.taskId && ACTIVE_MESSAGE_STATUSES.has(latestStatus)) {
-        if (!run || !ACTIVE_RUN_STATUSES.has(run.status)) {
+        if (!currentTaskId || headerPrecedesLatestAssistant) {
           run = toRunRef({ task_id: latestAssistant.taskId, task_status: latestStatus })
         }
-      } else if (run && ACTIVE_RUN_STATUSES.has(run.status)) {
-        const matched = [...messages].reverse().find(
-          (item) => item.role === 'assistant' && item.taskId === run.taskId,
-        )
+      } else if (run && ACTIVE_RUN_STATUSES.has(run.status) && headerTaskIndex >= 0) {
+        const matched = messages[headerTaskIndex]
         const matchedStatus = String(matched?.status || '')
-        if (matched && TERMINAL_MESSAGE_STATUSES.has(matchedStatus)) {
+        if (TERMINAL_MESSAGE_STATUSES.has(matchedStatus)) {
           run = toRunRef({
             task_id: matched.taskId,
             task_status: matchedStatus,

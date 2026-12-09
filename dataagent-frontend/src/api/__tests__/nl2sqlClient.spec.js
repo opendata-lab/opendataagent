@@ -228,4 +228,49 @@ describe('auth wiring', () => {
     client.adminApi.listAdminTopics({ source: '' })
     expect(clients[1].get).toHaveBeenCalledWith('/topics', { params: { source: '' } })
   })
+
+  it('skips onUnauthorized for delayed fetch 401 responses after the session changes', async () => {
+    const { createNl2SqlApiClient: create } = await import('../nl2sql')
+    let sessionToken = '1:alice:1'
+    const onUnauthorized = vi.fn(() => {
+      sessionToken = '2::0'
+    })
+    const resolvers = []
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
+      () => new Promise((resolve) => { resolvers.push(resolve) })
+    )
+
+    try {
+      const client = create({
+        baseURL: '',
+        getSessionToken: () => sessionToken,
+        onUnauthorized,
+      })
+
+      // Two concurrent file downloads start under expired session 1
+      const downloadA = client.topicApi.fetchFileBlob('t-1', 'a.csv')
+      const downloadB = client.topicApi.fetchFileBlob('t-1', 'b.csv')
+
+      // First 401 arrives -> triggers onUnauthorized and clears session (epoch 2)
+      resolvers[0](new Response(JSON.stringify({ detail: '未登录' }), { status: 401 }))
+      await expect(downloadA).rejects.toMatchObject({ status: 401 })
+      expect(onUnauthorized).toHaveBeenCalledTimes(1)
+
+      // User signs in again locally before second response arrives (epoch 3)
+      sessionToken = '3:alice:1'
+
+      // Second delayed 401 arrives -> rejects, but must NOT invoke onUnauthorized
+      resolvers[1](new Response(JSON.stringify({ detail: '未登录' }), { status: 401 }))
+      await expect(downloadB).rejects.toMatchObject({ status: 401 })
+      expect(onUnauthorized).toHaveBeenCalledTimes(1)
+
+      // A new request issued under session 3 still triggers onUnauthorized on 401
+      const downloadC = client.topicApi.fetchFileBlob('t-1', 'c.csv')
+      resolvers[2](new Response(JSON.stringify({ detail: '未登录' }), { status: 401 }))
+      await expect(downloadC).rejects.toMatchObject({ status: 401 })
+      expect(onUnauthorized).toHaveBeenCalledTimes(2)
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
 })

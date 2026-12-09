@@ -107,4 +107,22 @@ describe('useAuthStore', () => {
     store.oauthAuthorizeUrl('//evil.com')
     expect(authApiMock.oauthAuthorizeUrl).toHaveBeenCalledWith('')
   })
+
+  it('advances sessionToken across clearSession and re-login even for the same user', async () => {
+    authApiMock.login.mockResolvedValue({ id: 2, username: 'alice', is_admin: false, roles: [] })
+    const store = useAuthStore()
+
+    await store.loginLocal('alice', 'pw')
+    const firstToken = store.sessionToken
+
+    store.clearSession()
+    const clearedToken = store.sessionToken
+    expect(clearedToken).not.toBe(firstToken)
+    expect(store.isAuthenticated).toBe(false)
+
+    await store.loginLocal('alice', 'pw')
+    const reloginToken = store.sessionToken
+    expect(reloginToken).not.toBe(firstToken)
+    expect(reloginToken).not.toBe(clearedToken)
+  })
 })

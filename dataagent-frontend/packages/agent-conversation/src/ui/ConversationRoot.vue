@@ -37,7 +37,7 @@
         type="button"
         class="dac-suggestion"
         part="suggestion"
-        :disabled="disabled || !hasConfiguredModel"
+        :disabled="disabled || !hasConfiguredModel || composerUploading"
         @click="send(text, { source: 'suggestion' })"
       >{{ text }}</button>
     </div>
@@ -119,6 +119,7 @@ const hasConfiguredModel = computed(() => {
 const preparing = ref(false)
 let disposed = false
 const composerRef = ref(null)
+const composerUploading = computed(() => Boolean(composerRef.value?.uploading))
 const messageListRef = ref(null)
 const previewFile = ref(null)
 const host = useHost()
@@ -240,6 +241,7 @@ const onDraft = (value) => {
  */
 async function send(content, options = {}) {
   if (!hasConfiguredModel.value || preparing.value || conversation.isActive.value) return false
+  if (options.attachments === undefined && composerUploading.value) return false
   const messageContent = String(content ?? conversation.draft.value)
   const attachments = options.attachments ?? composerRef.value?.getAttachments?.() ?? []
   const activeSettings = options.settings ?? settings
@@ -327,6 +329,7 @@ function clearQueue() {
 }
 
 function onComposerSend() {
+  if (composerUploading.value) return false
   if (!conversation.isActive.value) return send(undefined, { source: 'composer' })
   const content = String(conversation.draft.value)
   const attachments = [...(composerRef.value?.getAttachments?.() ?? [])]

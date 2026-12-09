@@ -240,7 +240,10 @@ export const dataagentApi = {
   },
 
   fetchAdminTopicFile(topicId, relPath) {
-    return dataagentRequest.get(adminTopicFilePath(topicId, relPath), { responseType: 'blob' })
+    return dataagentRequest.get(adminTopicFilePath(topicId, relPath), {
+      responseType: 'blob',
+      timeout: 0
+    })
   },
 
   // ---- Evaluation datasets ----

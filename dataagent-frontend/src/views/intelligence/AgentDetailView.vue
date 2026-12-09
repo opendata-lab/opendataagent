@@ -661,8 +661,13 @@ const route = useRoute(),
 const canManage = computed(() => authStore.isAdmin);
 const api = createNl2SqlApiClient({
   defaultHeaders: DATAAGENT_CLIENT_HEADERS,
-  onUnauthorized: () =>
-    router.push({ path: "/login", query: { redirect: route.fullPath } }),
+  getSessionToken: () => authStore.sessionToken,
+  onUnauthorized: () => {
+    authStore.clearSession();
+    if (route.name !== "Login") {
+      router.push({ path: "/login", query: { redirect: route.fullPath } });
+    }
+  },
 });
 const agentId = computed(() => String(route.params.agentId || ""));
 const loading = ref(true),

@@ -300,8 +300,55 @@ describe('message queue', () => {
     })
     await settle()
 
+    expect(el.shadowRoot.textContent).toContain('第一条完成')
     expect(el.shadowRoot.textContent).toContain('第二条')
     expect(el.shadowRoot.querySelector('.dac-attachment-name')?.textContent).toContain('out.csv')
+    el.remove()
+  })
+
+  it('hydrates finished turn content, blocks, and status from raw snake_case snapshot rows without clobbering the next queued run', async () => {
+    const { transport, end } = makeTransport()
+    let releaseRefresh
+    transport.loadConversation
+      .mockResolvedValueOnce({ messages: [], run: null })
+      .mockImplementationOnce(() => new Promise((resolve) => { releaseRefresh = resolve }))
+    const el = mount(transport)
+    await settle()
+
+    await type(el, '第一条')
+    sendButton(el).click()
+    await settle()
+    await type(el, '第二条')
+    sendButton(el).click()
+    await settle()
+
+    end('t-1', 'finished')
+    await settle()
+    expect(sentContents(transport)).toEqual(['第一条', '第二条'])
+
+    releaseRefresh({
+      messages: [
+        { message_id: 'u1-db', sender_type: 'user', content: '第一条' },
+        {
+          message_id: 'a1-db',
+          sender_type: 'assistant',
+          task_id: 't-1',
+          status: 'success',
+          content: '',
+          blocks: [{ type: 'main_text', text: '快照补全回答' }],
+          attachments: [{ name: 'report.csv', rel_path: 'output/report.csv' }],
+          finished_at: '2026-12-08T10:00:00Z',
+        },
+      ],
+      run: { taskId: 't-1', status: 'finished', detail: '' }
+    })
+    await settle()
+
+    expect(el.shadowRoot.textContent).toContain('快照补全回答')
+    expect(el.shadowRoot.textContent).toContain('第二条')
+    expect(el.shadowRoot.querySelector('.dac-attachment-name')?.textContent).toContain('report.csv')
+    // t-2 is still running (stop button visible)
+    expect(el.shadowRoot.querySelector('[part~="stop-button"]')).not.toBeNull()
     el.remove()
   })
 })

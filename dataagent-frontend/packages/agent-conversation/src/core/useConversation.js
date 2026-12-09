@@ -337,19 +337,33 @@ export function useConversation({ transport, generation, emit, settings }) {
       if (stale(at)) return
       if (expectedTaskId && run.value?.taskId !== expectedTaskId) {
         // A newer run has already started (for example from the message queue).
-        // Never overwrite the live run's messages; only hydrate the finished
-        // turn's persisted id/attachments in place if it is still present.
-        const finishedSnapshot = snapshot.messages.find(
-          (item) => item.role === 'assistant' && item.taskId === expectedTaskId,
-        )
-        const localFinished = assistantFor(expectedTaskId)
-        if (finishedSnapshot && localFinished) {
-          if (finishedSnapshot.id) localFinished.id = finishedSnapshot.id
-          if (finishedSnapshot.attachments?.length) {
-            localFinished.attachments = normalizeConversationMessage(finishedSnapshot).attachments
+        // Never overwrite the live run's messages; replace only the finished
+        // assistant turn with the normalized snapshot row (accepting the same
+        // raw `sender_type` / `task_id` shapes normal snapshot loading accepts).
+        const snapshotItems = Array.isArray(snapshot?.messages) ? snapshot.messages : []
+        const rawFinished = [...snapshotItems].reverse().find((item) => {
+          const role = String(item?.role || item?.sender_type || 'user') === 'assistant' ? 'assistant' : 'user'
+          const taskId = String(item?.taskId || item?.task_id || '')
+          return role === 'assistant' && taskId === expectedTaskId
+        })
+        let localIndex = -1
+        for (let i = messages.value.length - 1; i >= 0; i -= 1) {
+          const item = messages.value[i]
+          if (item?.role === 'assistant' && item?.taskId === expectedTaskId) {
+            localIndex = i
+            break
           }
-          if (finishedSnapshot.finishedAt) localFinished.finishedAt = finishedSnapshot.finishedAt
-          triggerRef(messages)
+        }
+        if (rawFinished && localIndex >= 0) {
+          const localFinished = messages.value[localIndex]
+          const hydrated = normalizeConversationMessage(rawFinished)
+          hydrated.renderVersion = (localFinished.renderVersion || 0) + 1
+          if (!hydrated.finishedAt && localFinished.finishedAt) {
+            hydrated.finishedAt = localFinished.finishedAt
+          }
+          const nextMessages = [...messages.value]
+          nextMessages[localIndex] = hydrated
+          messages.value = nextMessages
         }
         return
       }

@@ -444,6 +444,7 @@ const adoptPermissionMode = (mode) => {
 defineExpose({
   adoptPermissionMode,
   syncPermissionMode,
+  uploading,
   focus: () => nextTick(() => { inputRef.value?.focus(); autoResize() }),
   getSettings: () => settings.value,
   getAttachments: () => attachments.value,
