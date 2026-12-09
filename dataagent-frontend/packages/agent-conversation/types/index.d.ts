@@ -102,7 +102,8 @@ export interface ComposerConfig {
   default_provider_id?: string
   default_model?: string
   /** As the shells already declare them (`PERMISSION_MODE_OPTIONS`). */
-  permissionModes?: { value: string; label: string; desc?: string }[]
+  /** `name` is the short form shown on the closed picker; `label` and `desc` show in the list. */
+  permissionModes?: { value: string; label: string; name?: string; desc?: string }[]
   /**
    * The mode this conversation is saved with. Supply it when switching
    * conversations, or the picker keeps showing the previous one's. After a
