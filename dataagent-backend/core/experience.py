@@ -1694,7 +1694,7 @@ def _render_session_records(
     heading_label: str,
     tasks: list[dict[str, Any]],
 ) -> tuple[str, list[str], list[str]]:
-    """Select, group, and render sanitized session records for one assistant.
+    """Select, group, and render session records for one assistant.
 
     Returns ``(markdown, selected_task_ids, selected_topic_ids)``.
     """
@@ -1722,7 +1722,7 @@ def _render_session_records(
 
 
 def build_session_records(agent_id: str, day: date) -> tuple[str, int]:
-    """Sanitized markdown of one assistant's eligible tasks on `day`, grouped by conversation."""
+    """Markdown of one assistant's eligible tasks on `day`, grouped by conversation."""
     store = get_topic_task_store()
     eligible = eligible_digest_tasks(day, agent_id=agent_id)
     markdown, task_ids, _ = _render_session_records(
