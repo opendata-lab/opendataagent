@@ -1327,6 +1327,15 @@ def _fetch_all_sdk_records(store, task_id: str) -> list[dict[str, Any]]:
     return all_records
 
 
+_SCRIPT_RE = re.compile(r"([\w.-]+\.(?:py|sh))\b")
+
+
+def _retry_key(name: str, tool_input: Any) -> str:
+    """Pair a retry with its failure: same tool and, for shell calls, the same script."""
+    match = _SCRIPT_RE.search(str(tool_input or ""))
+    return f"{name}:{match.group(1)}" if match else name
+
+
 def _structured_steps(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Build step entries, excluding awaiting_approval/not_executed from success & retry-fix pairing."""
     steps: list[dict[str, Any]] = []
@@ -1341,6 +1350,7 @@ def _structured_steps(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             call = started.get(str(data.get("tool_call_id") or ""), {})
             name = str(data.get("tool_name") or call.get("tool_name") or "tool")
             input_text = _clip(call.get("input"), MAX_STEP_INPUT_CHARS)
+            retry_key = _retry_key(name, call.get("input"))
 
             if event == "tool.completed" and (bool(data.get("awaiting_approval")) or bool(data.get("not_executed"))):
                 # Explicitly excluded from success evidence and [重试修复] pairing.
@@ -1356,7 +1366,7 @@ def _structured_steps(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             output_text = _clip(raw_output, MAX_STEP_OUTPUT_CHARS)
 
             if failed:
-                failed_tool_index[name] = len(steps)
+                failed_tool_index[retry_key] = len(steps)
                 steps.append({
                     "kind": "error",
                     "tool_name": name,
@@ -1366,7 +1376,7 @@ def _structured_steps(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     ),
                 })
             else:
-                paired_error_idx = failed_tool_index.pop(name, None)
+                paired_error_idx = failed_tool_index.pop(retry_key, None)
                 tag = " [重试修复]" if paired_error_idx is not None else ""
                 kind = "retry_fix" if paired_error_idx is not None else "ok"
                 steps.append({

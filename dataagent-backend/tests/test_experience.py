@@ -2029,3 +2029,21 @@ def test_one_assistant_failing_does_not_stop_the_others(monkeypatch):
     monkeypatch.setattr(experience, "_start_digest", fake_start)
 
     assert asyncio.run(experience.run_daily_digest(datetime.now(get_business_tz()).date())) == ["topic_agent_ok"]
+
+
+def test_retry_fix_pairs_shell_calls_by_script():
+    # SQL and schema lookups both run through `bash`; only the same script counts as the retry.
+    def call(cid, command, *, error=False, output="ok"):
+        return [
+            {"event_type": "tool.started", "data": {"tool_call_id": cid, "tool_name": "bash", "input": {"command": command}}},
+            {"event_type": "tool.completed", "data": {"tool_call_id": cid, "tool_name": "bash", "is_error": error, "output": output}},
+        ]
+
+    records = (
+        call("a", '"$PY" "$SKILLS/q/scripts/run_sql.py" --sql "select bad_col from t"', error=True, output="Unknown column")
+        + call("b", '"$PY" "$SKILLS/q/scripts/describe_table.py" --table t')
+        + call("c", '"$PY" "$SKILLS/q/scripts/run_sql.py" --sql "select good_col from t"')
+    )
+    steps = experience._structured_steps(records)
+    assert [s["kind"] for s in steps] == ["error", "ok", "retry_fix"]
+    assert steps[2]["retry_of"] == 0
