@@ -27,7 +27,7 @@ operations:
   apply:
     guidance:
       - If the implementation grows past about twice the proposal's size estimate, stop and report before continuing.
-      - Put screenshots and verification reports in the pull request, not in the repository.
+      - Write the verification report as text in the pull request (scenario table: passed / not run and which test covers it). Screenshots stay local outside the repository; give their absolute paths in the handoff result for the reviewer. The gh CLI cannot upload images, so do not try.
   archive:
     guidance:
       - Archive inside the same pull request before marking it ready for review, and run openspec validate before and after (`openspec validate <id> --strict`, then `openspec archive <id> --yes`, then `openspec validate --all --strict`).
