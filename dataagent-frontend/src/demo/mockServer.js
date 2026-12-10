@@ -785,6 +785,10 @@ export const demoAdapter = async (config) => {
     return createResponse(config, { items: [], total: 0 })
   }
 
+  if (method === 'get' && /^\/v1\/nl2sql-admin\/experiences\/[^/]+\/versions$/.test(pathname)) {
+    return createResponse(config, [])
+  }
+
   if (method === 'get' && pathname === '/v1/nl2sql-admin/experiences/injection-preview') {
     return createResponse(config, {
       items: [],

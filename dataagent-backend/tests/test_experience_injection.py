@@ -403,6 +403,11 @@ def _db_row(item):
     }
 
 
+def _entry_update_sql(executed):
+    """The UPDATE of the knowledge row itself (version-history statements run around it)."""
+    return next(sql for sql, *_ in executed if "UPDATE da_agent_experience SET" in " ".join(sql.split()))
+
+
 def test_status_only_patch_skips_body_validation(monkeypatch):
     existing = {
         **entry("exp1", body="超" * 20005),
@@ -415,7 +420,7 @@ def test_status_only_patch_skips_body_validation(monkeypatch):
     # Status-only update does not use FOR UPDATE and updates only status + audit columns.
     experience.update_experience("exp1", status="disabled", updated_by="admin")
     assert "FOR UPDATE" not in executed[0][0]
-    update_sql = executed[1][0]
+    update_sql = _entry_update_sql(executed)
     assert "status = %s" in update_sql
     assert "content = %s" not in update_sql
     assert state["committed"] == 1
@@ -441,8 +446,8 @@ def test_pending_editable_and_stale_patch_cannot_demote_approved_entry(monkeypat
     # Editing fields on an already-approved item without supplying status never touches status.
     executed.clear()
     assert experience.update_experience("exp_a", title="修订已生效标题") is not None
-    assert "status = %s" not in executed[1][0]
-    assert "title = %s" in executed[1][0]
+    assert "status = %s" not in _entry_update_sql(executed)
+    assert "title = %s" in _entry_update_sql(executed)
 
     # Returning a reviewed item to pending is rejected and rolled back.
     with pytest.raises(ValueError, match="pending"):

@@ -623,6 +623,28 @@ class ExperienceTargetSummary(BaseModel):
     updated_at: str = ""
 
 
+class ExperienceVersion(BaseModel):
+    """One snapshot of a live knowledge entry (知识修改历史)."""
+
+    version_no: int
+    source: str  # baseline | created | approved | edited | proposal_applied | disabled | enabled | restored
+    source_ref: Optional[str] = None  # proposal experience_id, or the restored version_no
+    updated_by: str = ""
+    created_at: Optional[str] = None
+    title: str
+    when_text: str
+    body: str
+    status: str
+    scope: str
+    agent_id: Optional[str] = None
+    domain: Optional[str] = None
+    canonical_subject: Optional[str] = None
+    claim_key: Optional[str] = None
+    entry_type: Optional[str] = None
+    subtype: Optional[str] = None
+    meta: dict[str, Any] = Field(default_factory=dict)
+
+
 class Experience(BaseModel):
     experience_id: str
     title: str
