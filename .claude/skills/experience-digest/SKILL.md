@@ -44,6 +44,7 @@ tools: [read, write]
 
 - `domain`（≤ 64 字）：业务域，如 `交易`、`调度`、`供应链`。优先复用 `existing_knowledge.json` 中已有的业务域名称。
 - `canonical_subject`（≤ 80 字）：**业务对象/概念**，如 `订单`、`GMV`、`工作流`、`Worker 分组`。优先复用存量中的 `canonical_subject`。
+- `domain`、`canonical_subject`、`claim_key` 均为可选：说不清业务域或业务对象时留空，不要硬造；只有同时填了 `canonical_subject` 和 `claim_key` 才会参与去重。
 - **表名、数据源、服务名、字段名只能写入 `meta.targets`**（用于检索与关联展示），**严禁**作为 `canonical_subject`。
 - `claim_key`（≤ 80 字）：该业务对象下的具体结论或方法标识（建议英文小写下划线，如 `monthly_new_buyer_retention`、`order_status_code_dict`），同一业务对象下不同方法/字典/规则必须使用不同 `claim_key`。
 

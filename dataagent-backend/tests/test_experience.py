@@ -2056,3 +2056,27 @@ def test_feedback_signal_from_records_label_does_not_reject_candidate():
         entry_type="procedure", subtype="analysis_method", meta=meta, strict=True
     )
     assert cleaned["feedback_signal"] == "none"
+
+
+def test_candidates_without_domain_subject_or_claim_key_are_stored_and_skips_are_logged(mem_db, monkeypatch, tmp_path, caplog):
+    # Business domain / object are optional (user, 2026-12-10); a candidate without them still reaches review.
+    from core import topic_files
+
+    out = tmp_path / "candidates.json"
+    plain = _sample_candidate(domain=None, canonical_subject=None, claim_key=None, body="没有业务域与业务对象的知识。")
+    no_sources = _sample_candidate(claim_key="other_claim", source_task_ids=[])
+    out.write_text(json.dumps([plain, no_sources], ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(topic_files, "safe_workspace_file", lambda tid, rel: out)
+    monkeypatch.setattr(
+        experience,
+        "get_topic_task_store",
+        lambda: SimpleNamespace(
+            get_topic=lambda tid: {"topic_id": tid, "agent_id": experience.DIGEST_AGENT_ID, "digest_target_agent_id": AGENT}
+        ),
+    )
+    with caplog.at_level("WARNING", logger="core.experience"):
+        assert experience.collect_candidates("topic_optional", "task_optional") == 1
+    stored = [e for e in experience.list_experiences(status="pending", agent_id=AGENT)["items"] if e["body"] == "没有业务域与业务对象的知识。"]
+    assert len(stored) == 1 and stored[0]["domain"] is None and stored[0]["canonical_subject"] is None
+    assert stored[0]["dedup_key"] is None
+    assert any("candidate_skipped" in r.getMessage() and "no source_task_ids" in r.getMessage() for r in caplog.records)

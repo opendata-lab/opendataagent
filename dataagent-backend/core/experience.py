@@ -2100,32 +2100,37 @@ def collect_candidates(topic_id: str, task_id: str) -> int:
     raw_items = items if isinstance(items, list) else []
     pending_keys, active_keys = _existing_dedup_keys(target_agent)
     stored = 0
-    for item in raw_items[:MAX_CANDIDATES]:
+    def skip(index: int, reason: str) -> None:
+        logger.warning("experience.digest.candidate_skipped topic_id=%s index=%s reason=%s", topic_id, index, reason)
+
+    for index, item in enumerate(raw_items[:MAX_CANDIDATES]):
         if not isinstance(item, dict):
+            skip(index, "not an object")
             continue
         content = str(item.get("body") or "").strip()
         if not content or len(content) > MAX_DIGEST_CONTENT_CHARS:
+            skip(index, f"body empty or over {MAX_DIGEST_CONTENT_CHARS} chars")
             continue
 
         operation = str(item.get("operation") or "").strip()
         if operation not in OPERATIONS:
+            skip(index, f"unknown operation {operation!r}")
             continue
 
-        domain = str(item.get("domain") or "").strip()
-        canonical_subject = str(item.get("canonical_subject") or "").strip()
-        claim_key = str(item.get("claim_key") or "").strip()
-        if not domain or not canonical_subject or not claim_key:
-            continue
+        # domain / canonical_subject / claim_key are optional; without subject + claim_key there is no dedup.
+        domain = str(item.get("domain") or "").strip() or None
+        canonical_subject = str(item.get("canonical_subject") or "").strip() or None
+        claim_key = str(item.get("claim_key") or "").strip() or None
 
         sources = item.get("source_task_ids")
-        if not isinstance(sources, list):
-            continue
-        source_ids = [str(s).strip() for s in sources if str(s or "").strip()][:20]
+        source_ids = [str(s).strip() for s in sources if str(s or "").strip()][:20] if isinstance(sources, list) else []
         if not source_ids:
+            skip(index, "no source_task_ids")
             continue
 
         meta = item.get("meta")
         if not isinstance(meta, dict):
+            skip(index, "meta is not an object")
             continue
 
         proposal_scope = "agent"
@@ -2134,11 +2139,14 @@ def collect_candidates(topic_id: str, task_id: str) -> int:
         if operation in ("update", "deprecate"):
             target_exp_id = str(item.get("target_experience_id") or "").strip() or None
             if not target_exp_id:
+                skip(index, f"{operation} without target_experience_id")
                 continue
             target_row = get_experience(target_exp_id)
             if not target_row or target_row.get("status") != "active":
+                skip(index, f"target {target_exp_id} missing or not active")
                 continue
             if target_row["scope"] == "agent" and target_row.get("agent_id") != target_agent:
+                skip(index, f"target {target_exp_id} belongs to another assistant")
                 continue
             proposal_scope = target_row["scope"]
             proposal_agent_id = target_row["agent_id"]
@@ -2148,6 +2156,7 @@ def collect_candidates(topic_id: str, task_id: str) -> int:
             dedup_key in pending_keys
             or (operation == "add" and dedup_key in active_keys)
         ):
+            skip(index, f"duplicate of existing knowledge (claim_key={claim_key})")
             continue
 
         try:
@@ -2177,7 +2186,7 @@ def collect_candidates(topic_id: str, task_id: str) -> int:
             if dedup_key:
                 pending_keys.add(dedup_key)
         except ValueError as exc:
-            logger.warning("experience.digest.candidate_rejected topic_id=%s claim_key=%s reason=%s", topic_id, claim_key, exc)
+            skip(index, f"validation: {exc}")
             continue
 
     logger.info(
