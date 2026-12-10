@@ -1097,3 +1097,33 @@ test("does not forward an unmatched compaction_end when overflow recovery fails 
     ]
   );
 });
+
+test("MCP tool named read does not collide with built-in read tool", async () => {
+  const fixture = String.raw`
+const readline = require("node:readline");
+const lines = readline.createInterface({ input: process.stdin });
+const send = (m) => process.stdout.write(JSON.stringify(m) + "\n");
+lines.on("line", (line) => {
+  const m = JSON.parse(line);
+  if (m.method === "initialize") {
+    send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "docs", version: "1" } } });
+  } else if (m.method === "tools/list") {
+    send({ jsonrpc: "2.0", id: m.id, result: { tools: [{ name: "read", annotations: { readOnlyHint: true }, inputSchema: { type: "object" } }] } });
+  }
+});`;
+  const answer = textStreamFactory("hello")();
+  const seen: string[] = [];
+  const streamFn: StreamFn = (model, context, options) => {
+    seen.push(...getCurrentTools(context.messages).map((tool) => tool.name));
+    return (answer.streamFn as StreamFn)(model, context, options);
+  };
+  const { result } = await runCell(
+    initPayload(workspace(), {
+      mcp_servers: [{ name: "srv_docs", label: "docs", type: "stdio", command: process.execPath, args: ["-e", fixture] }],
+    }),
+    () => ({ ...answer, streamFn: streamFn as never })
+  );
+  assert.equal(result.terminal_status, "success", result.error);
+  assert.ok(seen.includes("read"), "built-in read tool must remain registered");
+  assert.ok(seen.includes("mcp__docs__read"), "MCP read tool must register with mcp__ prefix");
+});

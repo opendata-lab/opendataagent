@@ -335,10 +335,12 @@ def resolve_runtime_mcp_servers(
         server_id = str(row.get("server_id") or "")
         if server_id not in selected_set or not row.get("enabled"):
             continue
+        label = str(row.get("name") or server_id).strip() or server_id
         transport = str(row.get("transport") or "stdio")
         if transport == "stdio":
             resolved[server_id] = {
                 "type": "stdio",
+                "label": label,
                 "command": str(row.get("command") or ""),
                 "args": list(row.get("args") or []),
                 "env": dict(row.get("env") or {}),
@@ -349,5 +351,5 @@ def resolve_runtime_mcp_servers(
         headers = {k: v for k, v in headers.items() if k.lower() not in identity_keys}
         headers.update(current_headers())
         url = str(row.get("url") or "")
-        resolved[server_id] = {"type": transport, "url": url, "headers": headers}
+        resolved[server_id] = {"type": transport, "label": label, "url": url, "headers": headers}
     return resolved

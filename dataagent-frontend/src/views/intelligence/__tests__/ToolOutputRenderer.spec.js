@@ -367,7 +367,7 @@ describe('ToolOutputRenderer', () => {
 
     expect(wrapper.find('.shell-trace-summary').exists()).toBe(true)
     expect(wrapper.find('.tool-output-head').exists()).toBe(false)
-    expect(wrapper.text()).toContain('执行工具：github / get_me')
+    expect(wrapper.text()).toContain('MCP · github / get_me')
     expect(wrapper.text()).not.toContain('mcp__github__get_me')
   })
 
@@ -381,7 +381,7 @@ describe('ToolOutputRenderer', () => {
     })
 
     expect(wrapper.find('.shell-trace-summary').exists()).toBe(true)
-    expect(wrapper.text()).toContain('执行工具：github / search_code')
+    expect(wrapper.text()).toContain('MCP · github / search_code')
     expect(wrapper.text()).not.toContain('搜索文件')
   })
 

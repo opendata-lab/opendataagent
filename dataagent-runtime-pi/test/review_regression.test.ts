@@ -40,7 +40,7 @@ function modelFactory(onContext: (text:string)=>void, callTool = false) {
     const call=callTool && turn++===0;
     const message: AssistantMessage={role:"assistant",api:model.api,provider:model.provider,model:model.id,timestamp:Date.now(),
       stopReason:call?"toolUse":"stop",usage:{input:1,output:1,cacheRead:0,cacheWrite:0,totalTokens:2,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}},
-      content:call?[{type:"toolCall",id:"fold-call",name:"operation",arguments:{}}]:[{type:"text",text:"done"}]};
+      content:call?[{type:"toolCall",id:"fold-call",name:"mcp__review__operation",arguments:{}}]:[{type:"text",text:"done"}]};
     const stream=createAssistantMessageEventStream();
     queueMicrotask(()=>{stream.push({type:"done",reason:call?"toolUse":"stop",message});stream.end();});
     return stream;
@@ -52,7 +52,7 @@ for(const outcome of ["success","error","transport"] as const) {
     const root=fs.mkdtempSync(path.join(os.tmpdir(),"oda-review-"));
     t.after(()=>{fs.rmSync(root,{recursive:true,force:true});fs.rmSync(root+"-results",{recursive:true,force:true});});
     const server=mcpFixture(outcome); const payload=init(root,server);
-    payload.resume_operation={request_id:"approved-1",operation_status:"executing",payload:{tool_name:"operation",server_name:server.name,
+    payload.resume_operation={request_id:"approved-1",operation_status:"executing",payload:{tool_name:"mcp__review__operation",mcp_tool_name:"operation",server_name:server.name,
       server_identity:createHash("sha256").update(JSON.stringify(server)).digest("hex"),arguments:{}}};
     let saved:any;let context="";const events:NeutralAgentEvent[]=[];
     const result=await new Cell(modelFactory(text=>{context=text;})).run(payload,e=>events.push(e),()=>{},async(_id,value)=>{saved=value;});

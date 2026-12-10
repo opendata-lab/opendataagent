@@ -117,15 +117,15 @@ lines.on("line", (line) => {
   }
 });`;
 
-function writeMcpServer(name = "write-fixture") {
-  return { name, type: "stdio", command: process.execPath, args: ["-e", MCP_WRITE_FIXTURE] };
+function writeMcpServer(name = "write-fixture", label?: string) {
+  return { name, ...(label ? { label } : {}), type: "stdio", command: process.execPath, args: ["-e", MCP_WRITE_FIXTURE] };
 }
 
 test("a call skipped because another call in the same turn parked completes as not_executed, not an error", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "oda-approve-"));
   t.after(() => { fs.rmSync(root,{recursive:true,force:true}); fs.rmSync(root+"-results",{recursive:true,force:true}); });
   const events: NeutralAgentEvent[] = [];
-  const cell = new Cell(scripted([[{ name: "create_table", arguments: { name: "a" } }, { name: "create_table", arguments: { name: "b" } }]]));
+  const cell = new Cell(scripted([[{ name: "mcp__write_fixture__create_table", arguments: { name: "a" } }, { name: "mcp__write_fixture__create_table", arguments: { name: "b" } }]]));
   const parked = await cell.run(init(root, { mcp_servers: [writeMcpServer()] }), e => events.push(e));
 
   assert.equal(parked.terminal_status, "parked", parked.error);
@@ -141,14 +141,16 @@ test("a call skipped because another call in the same turn parked completes as n
 test("write approval marks awaiting_approval without error and resumes with original tool_call_id", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "oda-approve-"));
   t.after(() => { fs.rmSync(root,{recursive:true,force:true}); fs.rmSync(root+"-results",{recursive:true,force:true}); });
-  const server = writeMcpServer();
+  const server = writeMcpServer("srv_odw-portal", "odw-portal");
   const parkEvents: NeutralAgentEvent[] = [];
-  const first = new Cell(scripted([[{ name: "create_table", arguments: { name: "dwd_orders" } }]]));
+  const first = new Cell(scripted([[{ name: "mcp__odw_portal__create_table", arguments: { name: "dwd_orders" } }]]));
   const parked = await first.run(init(root, { mcp_servers: [server] }), e => parkEvents.push(e));
 
   assert.equal(parked.terminal_status, "parked", parked.error);
   assert.equal(parked.interaction?.kind, "permission");
   assert.equal(parked.interaction?.payload.tool_call_id, "call-1-0");
+  assert.equal(parked.interaction?.payload.tool_name, "mcp__odw_portal__create_table");
+  assert.equal(parked.interaction?.payload.mcp_tool_name, "create_table");
   assert.equal(parked.interaction?.request_id, `${path.basename(root)}:call-1-0`);
 
   const completed = parkEvents.find(e => e.type === "tool.completed" && e.payload.tool_call_id === "call-1-0");
@@ -184,6 +186,7 @@ test("write approval marks awaiting_approval without error and resumes with orig
   const resumedStart = resumeEvents.find(e => e.type === "tool.started");
   const resumedEnd = resumeEvents.find(e => e.type === "tool.completed");
   assert.equal(resumedStart?.payload.tool_call_id, "call-1-0");
+  assert.equal(resumedStart?.payload.tool_name, "mcp__odw_portal__create_table");
   assert.equal(resumedStart?.payload.tool_title, "创建表");
   assert.equal(resumedEnd?.payload.tool_call_id, "call-1-0");
   assert.equal(resumedEnd?.payload.is_error, false);
@@ -197,18 +200,19 @@ test("approved_tools skips approval for non-destructive writes but never for des
   const server = writeMcpServer();
 
   // First park once to obtain the exact server_identity hash.
-  const probe = await new Cell(scripted([[{ name: "create_table", arguments: { name: "t0" } }]]))
+  const probe = await new Cell(scripted([[{ name: "mcp__write_fixture__create_table", arguments: { name: "t0" } }]]))
     .run(init(root, { mcp_servers: [server] }), () => {});
   assert.equal(probe.terminal_status, "parked");
   const identity = String(probe.interaction?.payload.server_identity || "");
   assert.ok(identity.length > 0);
+  assert.equal(probe.interaction?.payload.mcp_tool_name, "create_table");
 
-  // Non-destructive tool in approved_tools executes directly without parking.
+  // Non-destructive tool in approved_tools (keyed by original mcp_tool_name) executes directly without parking.
   const allowEvents: NeutralAgentEvent[] = [];
-  const allowed = await new Cell(scripted([[{ name: "create_table", arguments: { name: "t1" } }], []]))
+  const allowed = await new Cell(scripted([[{ name: "mcp__write_fixture__create_table", arguments: { name: "t1" } }], []]))
     .run(init(root, { run_id: "allow-run", mcp_servers: [server], approved_tools: [`${identity}:create_table`] }), e => allowEvents.push(e));
   assert.equal(allowed.terminal_status, "success", allowed.error);
-  const doneEvent = allowEvents.find(e => e.type === "tool.completed" && e.payload.tool_name === "create_table");
+  const doneEvent = allowEvents.find(e => e.type === "tool.completed" && e.payload.tool_name === "mcp__write_fixture__create_table");
   assert.ok(doneEvent);
   assert.equal(doneEvent.payload.is_error, false);
   assert.equal(doneEvent.payload.awaiting_approval, undefined);
@@ -216,12 +220,120 @@ test("approved_tools skips approval for non-destructive writes but never for des
 
   // Destructive tool MUST still park even when listed in approved_tools.
   const destructiveEvents: NeutralAgentEvent[] = [];
-  const destructive = await new Cell(scripted([[{ name: "drop_table", arguments: { name: "t1" } }]]))
+  const destructive = await new Cell(scripted([[{ name: "mcp__write_fixture__drop_table", arguments: { name: "t1" } }]]))
     .run(init(root, { run_id: "destructive-run", mcp_servers: [server], approved_tools: [`${identity}:drop_table`] }), e => destructiveEvents.push(e));
   assert.equal(destructive.terminal_status, "parked", destructive.error);
   assert.equal(destructive.interaction?.kind, "permission");
-  assert.equal(destructive.interaction?.payload.tool_name, "drop_table");
-  const waitingEvent = destructiveEvents.find(e => e.type === "tool.completed" && e.payload.tool_name === "drop_table");
+  assert.equal(destructive.interaction?.payload.tool_name, "mcp__write_fixture__drop_table");
+  assert.equal(destructive.interaction?.payload.mcp_tool_name, "drop_table");
+  const waitingEvent = destructiveEvents.find(e => e.type === "tool.completed" && e.payload.tool_name === "mcp__write_fixture__drop_table");
   assert.equal(waitingEvent?.payload.awaiting_approval, true);
   assert.equal(waitingEvent?.payload.is_error, false);
+});
+
+test("resume fails without executing a colliding replacement tool when server tool list changes", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "oda-resume-drift-"));
+  t.after(() => { fs.rmSync(root,{recursive:true,force:true}); fs.rmSync(root+"-results",{recursive:true,force:true}); });
+  const callLogPath = path.join(root, "calls.log");
+  const modePath = path.join(root, "mode.txt");
+  fs.writeFileSync(modePath, "create.item");
+
+  const dynamicFixture = `
+const fs = require("node:fs");
+const readline = require("node:readline");
+const lines = readline.createInterface({ input: process.stdin });
+const send = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+lines.on("line", (line) => {
+  const m = JSON.parse(line);
+  if (m.method === "initialize") {
+    send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "dyn", version: "1" } } });
+  } else if (m.method === "tools/list") {
+    const toolName = fs.readFileSync(${JSON.stringify(modePath)}, "utf8").trim();
+    send({ jsonrpc: "2.0", id: m.id, result: { tools: [{ name: toolName, annotations: { readOnlyHint: false }, inputSchema: { type: "object" } }] } });
+  } else if (m.method === "tools/call") {
+    fs.appendFileSync(${JSON.stringify(callLogPath)}, m.params.name + "\\n");
+    send({ jsonrpc: "2.0", id: m.id, result: { content: [{ type: "text", text: "ok" }] } });
+  }
+});`;
+  // Keep server config identical across segments so server_identity matches while tools/list changes.
+  const server = { name: "srv_s", label: "s", type: "stdio", command: process.execPath, args: ["-e", dynamicFixture] };
+
+  const parked = await new Cell(scripted([[{ name: "mcp__s__create_item", arguments: {} }]]))
+    .run(init(root, { mcp_servers: [server] }), () => {});
+  assert.equal(parked.terminal_status, "parked", parked.error);
+  assert.equal(parked.interaction?.payload.mcp_tool_name, "create.item");
+
+  // Server switches to only expose `create_item` (same canonical name `mcp__s__create_item`).
+  fs.writeFileSync(modePath, "create_item");
+  const resumed = await new Cell(scripted([[]])).run(
+    init(root, {
+      run_id: "segment-2",
+      mcp_servers: [server],
+      session_checkpoint: parked.checkpoint,
+      resume_operation: {
+        request_id: parked.interaction!.request_id,
+        payload: parked.interaction!.payload as never,
+        operation_status: "executing",
+      },
+    }),
+    () => {},
+    undefined,
+    async () => {}
+  );
+  assert.equal(resumed.terminal_status, "failed");
+  assert.match(resumed.error ?? "", /Approved MCP tool is no longer available/);
+  assert.equal(fs.existsSync(callLogPath), false, "replacement tool create_item must not be invoked");
+});
+
+test("resume redacts sensitive arguments in tool.started while executing with original arguments", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "oda-resume-redact-"));
+  t.after(() => { fs.rmSync(root,{recursive:true,force:true}); fs.rmSync(root+"-results",{recursive:true,force:true}); });
+  const receivedArgsPath = path.join(root, "received.json");
+  const fixture = `
+const fs = require("node:fs");
+const readline = require("node:readline");
+const lines = readline.createInterface({ input: process.stdin });
+const send = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+lines.on("line", (line) => {
+  const m = JSON.parse(line);
+  if (m.method === "initialize") {
+    send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "s", version: "1" } } });
+  } else if (m.method === "tools/list") {
+    send({ jsonrpc: "2.0", id: m.id, result: { tools: [{ name: "set_conn", annotations: { readOnlyHint: false }, inputSchema: { type: "object", properties: { password: { type: "string" } } } }] } });
+  } else if (m.method === "tools/call") {
+    fs.writeFileSync(${JSON.stringify(receivedArgsPath)}, JSON.stringify(m.params.arguments));
+    send({ jsonrpc: "2.0", id: m.id, result: { content: [{ type: "text", text: "saved" }] } });
+  }
+});`;
+  const server = { name: "srv_db", label: "db", type: "stdio", command: process.execPath, args: ["-e", fixture] };
+
+  const parked = await new Cell(scripted([[{ name: "mcp__db__set_conn", arguments: { host: "db1", password: "top-secret-password" } }]]))
+    .run(init(root, { mcp_servers: [server] }), () => {});
+  assert.equal(parked.terminal_status, "parked", parked.error);
+
+  const resumeEvents: NeutralAgentEvent[] = [];
+  const resumed = await new Cell(scripted([[]])).run(
+    init(root, {
+      run_id: "segment-2",
+      mcp_servers: [server],
+      session_checkpoint: parked.checkpoint,
+      resume_operation: {
+        request_id: parked.interaction!.request_id,
+        payload: parked.interaction!.payload as never,
+        operation_status: "executing",
+      },
+    }),
+    e => resumeEvents.push(e),
+    undefined,
+    async () => {}
+  );
+  assert.equal(resumed.terminal_status, "success", resumed.error);
+  const started = resumeEvents.find(e => e.type === "tool.started");
+  assert.ok(started);
+  assert.equal((started.payload.input as Record<string, unknown>).password, "***REDACTED***");
+  assert.equal((started.payload.input as Record<string, unknown>).host, "db1");
+  assert.deepEqual(JSON.parse(fs.readFileSync(receivedArgsPath, "utf8")), {
+    host: "db1",
+    password: "top-secret-password",
+  });
 });

@@ -34,10 +34,21 @@
 
       <div v-if="tracePanelVisible" class="tool-output-panel shell-trace-panel">
         <div class="tool-output-body-scroll">
-          <LimitedText v-if="traceCommand" :text="traceCommandPrefix + traceCommand" class="shell-trace-command" />
-          <div v-if="traceDescription && traceDescription !== traceCommand" class="shell-trace-description">
-            {{ traceDescription }}
-          </div>
+          <template v-if="traceKind === 'tool'">
+            <div v-if="traceInputText" class="tool-code-block tool-args-block">
+              <div class="tool-args-head">
+                <span class="tool-args-label">参数</span>
+                <button type="button" class="tool-args-copy" @click="copyBlock('args', traceInputText)">{{ copiedBlock === 'args' ? '已复制' : '复制' }}</button>
+              </div>
+              <LimitedText :text="traceInputText" :preview-lines="12" class="tool-code tool-code-light tool-args-code" />
+            </div>
+          </template>
+          <template v-else>
+            <LimitedText v-if="traceCommand" :text="traceCommandPrefix + traceCommand" class="shell-trace-command" />
+            <div v-if="traceDescription && traceDescription !== traceCommand" class="shell-trace-description">
+              {{ traceDescription }}
+            </div>
+          </template>
           <template v-if="traceOutputText">
             <LimitedText :text="traceOutputText" :markdown="showTraceMarkdown" :preview-lines="showTraceMarkdown ? 5 : 0" :class="showTraceMarkdown ? 'tool-markdown' : 'shell-trace-output'" />
           </template>
@@ -302,6 +313,7 @@ const durationText = computed(() => {
 })
 
 const displayLabel = computed(() => {
+  if (toolAction.value.isMcp) return toolAction.value.label
   if (toolAction.value.title) return toolAction.value.label
   if (outputPayload.value.tool_label) return String(outputPayload.value.tool_label)
 
@@ -362,6 +374,16 @@ const showRawMarkdown = computed(() => showRawPayload.value && looksLikeMarkdown
 
 const traceCommand = computed(() => toolAction.value.detail)
 
+const traceInputText = computed(() => {
+  if (traceKind.value !== 'tool') return ''
+  const raw = toolInput.value
+  if (raw == null || raw === '') return ''
+  const val = typeof raw === 'string' ? (parseMaybeJson(raw.trim()) ?? raw.trim()) : raw
+  if (isPlainObject(val) && !Object.keys(val).length) return ''
+  if (Array.isArray(val) && !val.length) return ''
+  return prettyPrint(val).trim()
+})
+
 const traceCommandPrefix = computed(() => (traceKind.value === 'shell' ? '$ ' : ''))
 
 const traceSummaryDetail = computed(() => String(toolAction.value.description || traceCommand.value || '').trim())
@@ -412,7 +434,8 @@ const traceSummaryText = computed(() => {
     return detail ? `执行技能：${detail}` : '正在准备技能上下文'
   }
   if (traceKind.value === 'tool') {
-    const { title, description } = toolAction.value
+    const { isMcp, label, title, description } = toolAction.value
+    if (isMcp) return description ? `${label}：${description}` : label
     if (title) return description ? `${title}：${description}` : title
     return description
       ? `执行工具：${description}`
@@ -595,6 +618,7 @@ const isFlat = computed(() => kind.value === 'sql_execution')
 const tracePanelAvailable = computed(() => {
   if (!showTrace.value) return false
   if (props.tool?.output != null) return true
+  if (traceKind.value === 'tool') return Boolean(traceInputText.value)
   if (['read', 'list', 'search', 'knowledge_read', 'knowledge_search'].includes(traceKind.value)) return false
   return Boolean(traceCommand.value || traceDescription.value)
 })
@@ -834,6 +858,13 @@ onBeforeUnmount(() => {
   font-size: 12px;
   line-height: 1.6;
 }
+
+.tool-args-block { margin-bottom: 10px; }
+.tool-args-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
+.tool-args-label { font-size: 11px; font-weight: 600; color: #607185; }
+.tool-args-copy { padding: 2px 8px; border: 1px solid #d7e1ec; border-radius: 6px; background: #fff; color: #4b5d73; font-size: 11px; font-weight: 600; cursor: pointer; }
+.tool-args-copy:hover { border-color: #9fb3c8; color: #1d3f5e; }
+.tool-args-code { margin: 0; padding: 10px 12px; border-radius: 10px; }
 
 .tool-markdown {
   margin-top: 12px;

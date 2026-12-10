@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { connectMcpServers, createMcpTransport, probeMcpServer } from "../src/mcp/mcp-client.js";
+import { createHash } from "node:crypto";
+import { connectMcpServers, createMcpToolName, createMcpTransport, probeMcpServer } from "../src/mcp/mcp-client.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 test("connectMcpServers returns empty tools when servers list is empty or undefined", async () => {
@@ -288,4 +289,82 @@ lines.on("line", (line) => {
   } finally {
     await bridge.close?.();
   }
+});
+
+function stdioToolServer(
+  config: { name: string; label?: string },
+  toolNames: string[]
+) {
+  const fixture = `
+const readline = require("node:readline");
+const lines = readline.createInterface({ input: process.stdin });
+const send = (message) => process.stdout.write(JSON.stringify(message) + "\\n");
+const tools = ${JSON.stringify(toolNames)}.map((name) => ({ name, inputSchema: { type: "object" } }));
+lines.on("line", (line) => {
+  const message = JSON.parse(line);
+  if (message.method === "initialize") {
+    send({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "f", version: "1" } } });
+  } else if (message.method === "tools/list") {
+    send({ jsonrpc: "2.0", id: message.id, result: { tools } });
+  } else if (message.method === "tools/call") {
+    send({ jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: "called:" + message.params.name }] } });
+  }
+});`;
+  return { ...config, type: "stdio", command: process.execPath, args: ["-e", fixture] };
+}
+
+test("connectMcpServers registers Pi-standard mcp__<label>__<tool> names and dispatches original tool names", async () => {
+  const bridge = await connectMcpServers(
+    [stdioToolServer({ name: "srv_odw-portal", label: "odw-portal" }, ["query_table"])],
+    { connectTimeoutMs: 2_000 }
+  );
+  try {
+    const tools = bridge.tools as Array<{ name: string; mcpToolName: string; execute: Function }>;
+    assert.equal(tools.length, 1);
+    assert.equal(tools[0].name, "mcp__odw_portal__query_table");
+    assert.equal(tools[0].mcpToolName, "query_table");
+    const res = await tools[0].execute("c1", {});
+    assert.equal(res.content[0].text, "called:query_table");
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("connectMcpServers disambiguates same tool across servers and sanitized collisions within a server", async () => {
+  const bridge = await connectMcpServers(
+    [
+      stdioToolServer({ name: "srv_a", label: "a" }, ["search"]),
+      stdioToolServer({ name: "srv_b", label: "b" }, ["search"]),
+      stdioToolServer({ name: "srv_s", label: "s" }, ["get.item", "get_item"]),
+    ],
+    { connectTimeoutMs: 2_000 }
+  );
+  try {
+    const tools = bridge.tools as Array<{ name: string; mcpToolName: string; execute: Function }>;
+    assert.equal(tools[0].name, "mcp__a__search");
+    assert.equal(tools[1].name, "mcp__b__search");
+
+    const first = tools[2];
+    const second = tools[3];
+    assert.equal(first.name, "mcp__s__get_item");
+    assert.equal(first.mcpToolName, "get.item");
+    const expectedHash = createHash("sha256").update("s\0get_item").digest("hex").slice(0, 8);
+    assert.equal(second.name, `mcp__s__get_item_${expectedHash}`);
+    assert.equal(second.mcpToolName, "get_item");
+    assert.equal((await first.execute("c1", {})).content[0].text, "called:get.item");
+    assert.equal((await second.execute("c2", {})).content[0].text, "called:get_item");
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("createMcpToolName truncates names over 64 chars with 8-char hex sha256 suffix", () => {
+  const server = "very-long-mcp-server-name";
+  const tool = "extremely_long_tool_name_that_pushes_past_the_sixty_four_char_limit";
+  const result = createMcpToolName(server, tool);
+  assert.ok(result.length <= 64);
+  const expectedHash = createHash("sha256").update(`${server}\0${tool}`).digest("hex").slice(0, 8);
+  assert.match(result, /_[0-9a-f]{8}$/);
+  assert.equal(result.endsWith(`_${expectedHash}`), true);
+  assert.equal(result.length, 64);
 });

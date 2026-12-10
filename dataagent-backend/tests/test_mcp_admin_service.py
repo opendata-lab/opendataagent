@@ -310,6 +310,18 @@ def test_runtime_resolution_uses_selected_enabled_rows_and_preserves_transport(m
                 "enabled": True,
             },
             {
+                "server_id": "srv_odw-portal",
+                "name": "odw-portal",
+                "source": "configured",
+                "transport": "http",
+                "url": "https://odw.example.test/mcp",
+                "headers": {"Authorization": "Bearer tok"},
+                "command": "",
+                "args": [],
+                "env": {},
+                "enabled": True,
+            },
+            {
                 "server_id": "disabled",
                 "name": "disabled",
                 "source": "configured",
@@ -325,13 +337,20 @@ def test_runtime_resolution_uses_selected_enabled_rows_and_preserves_transport(m
     )
     monkeypatch.setattr(mcp_admin_service, "get_runtime_registry_store", lambda: registry)
 
-    assert mcp_admin_service.resolve_runtime_mcp_servers(["stdio-tools", "disabled"]) == {
+    assert mcp_admin_service.resolve_runtime_mcp_servers(["stdio-tools", "srv_odw-portal", "disabled"]) == {
         "stdio-tools": {
             "type": "stdio",
+            "label": "stdio-tools",
             "command": "uvx",
             "args": ["mcp-tools"],
             "env": {"MODE": "readonly"},
-        }
+        },
+        "srv_odw-portal": {
+            "type": "http",
+            "label": "odw-portal",
+            "url": "https://odw.example.test/mcp",
+            "headers": {"Authorization": "Bearer tok"},
+        },
     }
 
 

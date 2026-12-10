@@ -12,6 +12,28 @@ import { redactString } from "../observability/redaction.js";
 /** An error the MCP server itself returned, already worded for the model. */
 export class McpToolError extends Error {}
 
+/** Provider tool names are limited to 64 characters of `[A-Za-z0-9_-]`. */
+const MAX_TOOL_NAME_LENGTH = 64;
+
+/**
+ * Mirrors `@earendil-works/pi-coding-agent` 1.4.0 `dist/extensions/mcp/tools.js`
+ * `createMcpToolName` (not exported from the package entry).
+ *
+ * Produces `mcp__<server>__<tool>` sanitized to `[A-Za-z0-9_]`; truncates and
+ * appends an 8-hex-char SHA-256(`<server>\0<tool>`) suffix when over 64 chars
+ * or colliding with an already-registered MCP tool name.
+ */
+export function createMcpToolName(
+  server: string,
+  tool: string,
+  isTaken: (name: string) => boolean = () => false
+): string {
+  const name = `mcp__${server}__${tool}`.replace(/[^A-Za-z0-9_]/g, "_");
+  if (name.length <= MAX_TOOL_NAME_LENGTH && !isTaken(name)) return name;
+  const hash = createHash("sha256").update(`${server}\0${tool}`).digest("hex").slice(0, 8);
+  return `${name.slice(0, MAX_TOOL_NAME_LENGTH - hash.length - 1)}_${hash}`;
+}
+
 export interface McpBridgeResult {
   tools: unknown[];
   close: () => Promise<void>;
@@ -268,6 +290,7 @@ export async function connectMcpServers(
 ): Promise<McpBridgeResult> {
   const allTools: unknown[] = [];
   const clients: Client[] = [];
+  const registeredNames = new Set<string>();
   const timeoutMs = options?.connectTimeoutMs ?? 10_000;
 
   for (const server of servers || []) {
@@ -292,24 +315,30 @@ export async function connectMcpServers(
       const toolsList = await client.listTools();
       logDiagnostic(`MCP server '${server.name}' connected, discovered ${toolsList.tools.length} tools`);
 
+      const serverLabel = server.label?.trim() || server.name;
+      const serverIdentity = createHash("sha256").update(JSON.stringify(server)).digest("hex");
+
       for (const mcpTool of toolsList.tools) {
         const toolName = mcpTool.name;
+        const registeredName = createMcpToolName(serverLabel, toolName, (candidate) => registeredNames.has(candidate));
+        registeredNames.add(registeredName);
         const title = mcpToolTitle(mcpTool);
         const toolDescription = mcpTool.description || "";
         const inputSchema = (mcpTool.inputSchema as Record<string, unknown>) || Type.Object({});
 
         allTools.push({
-          name: toolName,
+          name: registeredName,
+          mcpToolName: toolName,
           mcpServerName: server.name,
-          mcpServerIdentity: createHash("sha256").update(JSON.stringify(server)).digest("hex"),
+          mcpServerIdentity: serverIdentity,
           mcpAnnotations: mcpTool.annotations ?? {},
           label: title || toolName,
           mcpTitle: title,
           description: toolDescription,
           parameters: inputSchema,
-          prepareArguments: (args: unknown) => prepareArguments(args, inputSchema, toolName),
+          prepareArguments: (args: unknown) => prepareArguments(args, inputSchema, registeredName),
           execute: async (_toolCallId: string, params: Record<string, unknown>, signal?: AbortSignal) => {
-            const prepared = prepareArguments(params || {}, inputSchema, toolName);
+            const prepared = prepareArguments(params || {}, inputSchema, registeredName);
             try {
               const readonly = mcpTool.annotations?.readOnlyHint === true && mcpTool.annotations?.destructiveHint !== true;
               const budget = Math.min(options?.remainingMs?.() ?? 1800_000,
