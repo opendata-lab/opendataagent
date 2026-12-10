@@ -14,8 +14,13 @@
         <div v-if="openNo === v.version_no" class="history-body">
           <p><strong>{{ v.title }}</strong></p>
           <p class="muted">{{ v.when_text }}</p>
-          <p v-if="v.domain || v.canonical_subject" class="muted">{{ [v.domain, v.canonical_subject].filter(Boolean).join(' / ') }}</p>
+          <p class="muted">{{ detailLine(v) }}</p>
           <p class="read-text">{{ v.body }}</p>
+          <dl v-if="metaRows(v).length" class="history-meta">
+            <template v-for="row in metaRows(v)" :key="row.label">
+              <dt>{{ row.label }}</dt><dd>{{ row.value }}</dd>
+            </template>
+          </dl>
           <el-button
             v-if="!readonly && index > 0"
             size="small"
@@ -61,7 +66,29 @@ const SOURCE_TEXT = {
 function sourceText(v) {
   const text = SOURCE_TEXT[v.source] || v.source
   if (v.source === 'restored' && v.source_ref) return `${text} v${v.source_ref}`
+  if (v.source_ref) return `${text}（${v.source_ref}）`
   return text
+}
+
+const STATUS_TEXT = { active: '生效', disabled: '已停用' }
+
+function detailLine(v) {
+  const scope = v.scope === 'global' ? '全局（所有助手）' : (v.agent_id || '助手')
+  return [STATUS_TEXT[v.status] || v.status, scope, v.domain, v.canonical_subject, v.entry_type]
+    .filter(Boolean)
+    .join(' · ')
+}
+
+const META_LABELS = { verified_by: '验证来源', checked_scope: '核对范围', evidence: '证据', source_ref: '出处' }
+
+function metaRows(v) {
+  const meta = v.meta || {}
+  const rows = Object.entries(META_LABELS)
+    .filter(([key]) => meta[key])
+    .map(([key, label]) => ({ label, value: String(meta[key]) }))
+  const condition = meta.applicability?.condition
+  if (condition) rows.push({ label: '适用条件', value: String(condition) })
+  return rows
 }
 
 function toggle(no) {
@@ -117,4 +144,7 @@ h3 { margin: 24px 0 8px; font-size: 14px; }
 .history-body { padding: 0 12px 12px; font-size: 13px; }
 .history-body p { margin: 4px 0; }
 .read-text { line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
+.history-meta { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 4px 12px; margin: 8px 0; color: #475569; }
+.history-meta dt { color: #64748b; }
+.history-meta dd { margin: 0; overflow-wrap: anywhere; }
 </style>

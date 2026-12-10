@@ -635,6 +635,8 @@ class ExperienceVersion(BaseModel):
     when_text: str
     body: str
     status: str
+    scope: str
+    agent_id: Optional[str] = None
     domain: Optional[str] = None
     canonical_subject: Optional[str] = None
     claim_key: Optional[str] = None

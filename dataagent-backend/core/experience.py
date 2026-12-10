@@ -1154,6 +1154,8 @@ def list_experience_versions(experience_id: str) -> list[dict[str, Any]]:
             "when_text": row["when_text"],
             "body": row["content"],
             "status": row["status"],
+            "scope": row["scope"],
+            "agent_id": row.get("agent_id"),
             "domain": row.get("domain"),
             "canonical_subject": row.get("canonical_subject"),
             "claim_key": row.get("claim_key"),
