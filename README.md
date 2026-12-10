@@ -36,6 +36,18 @@ OpenDataAgent（DataAgent）是一个独立的智能体平台：管理员配置�
 
 它不内置任何数据平台。访问外部系统只通过智能体显式绑定的 MCP，每次调用都带上用户与智能体标识，由 MCP 一侧决定能看哪些数据。[OpenDataWorks](https://github.com/opendata-lab/opendataworks) 就是这样接入的一个宿主。
 
+## 界面预览
+
+问答页：智能体先思考，再执行 SQL，最后给出图表和结论；「查看工作过程」可以展开每一步。
+
+![问答页](docs/images/chat.png)
+
+智能体编排：提示词、Skill、MCP、沙箱工具与预览调试在同一页完成。
+
+![智能体编排](docs/images/agent-builder.png)
+
+截图来自前端演示模式（`npm run dev:demo`），数据为演示数据。
+
 ## 核心能力
 
 - **智能体编排**：在管理台组合模型、系统提示、MCP、Skill 与运行预算，草稿与发布分离。
@@ -120,7 +132,7 @@ dataagent-backend（FastAPI）── MySQL / Redis
 | `tools/dataagent-evals/` | 评测器（builtin / DeepEval / Opik） |
 | `deploy/` | Docker Compose 与环境模板 |
 | `scripts/` | 启停、日志导出、离线包、评测脚本 |
-| `docs/` | 架构、API、Widget 文档与待办 |
+| `docs/` | 架构、API、Widget 文档与 README 截图 |
 
 ## 本地开发
 

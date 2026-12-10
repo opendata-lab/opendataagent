@@ -245,7 +245,7 @@ const handleDemoWidgetTopics = (params = {}) => {
   const page = Math.max(1, Number(params.page) || 1)
   const pageSize = Math.max(1, Number(params.page_size) || 20)
   const keyword = String(params.keyword || '').trim().toLowerCase()
-  const filtered = demoWidgetTopics.filter((topic) => {
+  const filtered = [...demoTopics.map(demoOwnTopicSummary), ...demoWidgetTopics].filter((topic) => {
     if (params.source && (topic.source || 'widget') !== params.source) return false
     if (params.user_id && Number(topic.user_id) !== Number(params.user_id)) return false
     if (params.agent_id && topic.agent_id !== params.agent_id) return false
@@ -264,7 +264,7 @@ const handleDemoWidgetTopicMessages = (topicId, params = {}) => {
   const page = Math.max(1, Number(params.page) || 1)
   const pageSize = Math.max(1, Number(params.page_size) || 200)
   const order = String(params.order || 'asc').toLowerCase() === 'desc' ? 'desc' : 'asc'
-  const topic = demoWidgetTopics.find((item) => item.topic_id === topicId)
+  const topic = demoWidgetTopics.find((item) => item.topic_id === topicId) || findDemoTopic(topicId)
   if (!topic) return null
   const all = (topic.messages || []).map((msg) => clone({ ...msg, topic_id: topicId }))
   if (order === 'desc') all.reverse()
@@ -660,6 +660,15 @@ const publicTopic = (topic) => {
   }
 }
 
+// 演示管理员自己的会话：管理员列表里与 Widget 会话一起出现，可续聊。
+const demoOwnTopicSummary = (topic) => ({
+  ...topic,
+  source: 'web',
+  user_id: 1,
+  username: 'demo_admin',
+  display_name: '演示管理员',
+  can_continue: true
+})
 const findDemoTopic = (topicId) => demoTopics.find((topic) => String(topic.topic_id) === String(topicId))
 
 const demoNow = () => new Date().toISOString()
@@ -700,7 +709,10 @@ export const demoAdapter = async (config) => {
     return createResponse(config, {
       demo: true,
       supports_async_tasks: true,
-      stream_transport: 'mock'
+      stream_transport: 'mock',
+      providers: clone(demoProviderSettings.providers),
+      default_provider_id: demoProviderSettings.provider_id,
+      default_model: demoProviderSettings.model
     })
   }
 
@@ -865,6 +877,15 @@ export const demoAdapter = async (config) => {
       message: '演示模型检测通过',
       checked_at: demoNow()
     })
+  }
+
+  if (method === 'get' && pathname.match(/^\/v1\/nl2sql-admin\/topics\/[^/]+$/)) {
+    const topicId = decodeURIComponent(pathname.split('/')[4])
+    const own = findDemoTopic(topicId)
+    const topic = own ? demoOwnTopicSummary(own) : demoWidgetTopics.find((item) => item.topic_id === topicId)
+    if (!topic) return createRejectedResponse(config, '会话不存在', 404)
+    const { messages, ...summary } = topic
+    return createResponse(config, clone(summary))
   }
 
   if (method === 'get' && pathname.match(/^\/v1\/nl2sql-admin\/topics\/[^/]+\/messages$/)) {

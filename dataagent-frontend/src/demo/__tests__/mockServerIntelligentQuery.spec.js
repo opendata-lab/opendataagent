@@ -157,4 +157,23 @@ describe('demoAdapter intelligent query admin endpoints', () => {
       request('get', '/api/v1/nl2sql-admin/topics/unknown/messages')
     ).rejects.toMatchObject({ response: { status: 404 } })
   })
+
+  it('lets the demo admin open their own conversations from the admin listing', async () => {
+    const own = await request('get', '/api/v1/nl2sql-admin/topics', { params: { source: 'web' } })
+    expect(own.data.items.map((t) => t.topic_id)).toContain('demo-topic-chart')
+    expect(own.data.items[0]).toMatchObject({ source: 'web', can_continue: true })
+
+    const detail = await request('get', '/api/v1/nl2sql-admin/topics/demo-topic-chart')
+    expect(detail.data).toMatchObject({ topic_id: 'demo-topic-chart', can_continue: true })
+    expect(detail.data.messages).toBeUndefined()
+
+    const messages = await request('get', '/api/v1/nl2sql-admin/topics/demo-topic-chart/messages')
+    expect(messages.data.items.map((m) => m.message_id)).toEqual(['demo-chart-user-1', 'demo-chart-assistant-1'])
+  })
+
+  it('reports the demo model in runtime config so the chat composer is enabled', async () => {
+    const config = await request('get', '/api/v1/nl2sql/runtime-config')
+    expect(config.data.providers[0]).toMatchObject({ provider_id: 'demo-provider', models: ['demo-nl2sql'] })
+    expect(config.data.default_model).toBe('demo-nl2sql')
+  })
 })
