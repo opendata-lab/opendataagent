@@ -26,9 +26,9 @@
 ## 3. 语义目录与两层加载（会话启动目录 + 按需正文）
 
 - **改动文件**：
-  - `dataagent-backend/core/experience.py`：保持稳定文件名（基于不可变 `experience_id` 的 `sha256(experience_id).md`）；`entry_text` 输出可共享字段与 `targets` 锚点（不含原始任务 ID 与总结话题 ID）；`build_injection` 保持既有优先级文案，将全部活跃条目按 `domain → canonical_subject` 语义分组渲染目录（未填写归入 `未分类`，条数 ≤ 100 且总长 ≤ 4000 字 / 12 KB 双上限，溢出走正文层 `grep`），并加入「确认业务对象或锚点后主动检索」与「压缩后复用前先重读正文」指引；`injection_preview` 返回分组目录文本、条数、字节占用与溢出数。
+  - `dataagent-backend/core/experience.py`：保持稳定文件名（基于不可变 `experience_id` 的 `sha256(experience_id).md`）；`entry_text` 输出可共享字段与 `targets` 锚点（不含原始任务 ID 与总结话题 ID）；`build_injection` 保持既有优先级文案，将全部活跃条目按 `domain → canonical_subject` 语义分组渲染目录（业务域与业务对象为可选字段，未填写的条目不分组、直接列在目录开头，条数 ≤ 100 且总长 ≤ 4000 字 / 12 KB 双上限，溢出走正文层 `grep`），并加入「确认业务对象或锚点后主动检索」与「压缩后复用前先重读正文」指引；`injection_preview` 返回分组目录文本、条数、字节占用与溢出数。
   - 核对 `core/task_executor.py`、主站 `toolPresentation.js`、Widget 与 OntoFoundry（vendored SDK）对 `/opt/skills/_knowledge_memory` 路径的实时与重载渲染兼容性。
-- **测试**：`dataagent-backend/tests/test_experience_injection.py` 覆盖优先级文案保留、`domain → canonical_subject` 语义分组（不按 `entry_type` 或表名分组）、`未分类` 兜底、目录条数/字节预算溢出、稳定文件名与字段边界。
+- **测试**：`dataagent-backend/tests/test_experience_injection.py` 覆盖优先级文案保留、`domain → canonical_subject` 语义分组（不按 `entry_type` 或表名分组）、未填写域/对象的条目不分组直接列出、目录条数/字节预算溢出、稳定文件名与字段边界。
 
 ## 4. 管理与审核 UI
 

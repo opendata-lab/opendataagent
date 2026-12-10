@@ -53,8 +53,6 @@ REVIEW_DECISIONS = ("applied", "retired", "rejected")
 VERIFIED_BY_VALUES = ("user", "tool", "authoritative_doc", "both")
 FEEDBACK_SIGNALS = ("none", "like", "dislike")
 
-UNCLASSIFIED_DOMAIN = "未分类"
-UNCLASSIFIED_SUBJECT = "未分类"
 
 # 6 top-level entry types -> allowed subtypes and allowed verified_by values.
 ENTRY_TYPE_SPEC: dict[str, dict[str, Any]] = {
@@ -1089,8 +1087,8 @@ def entry_text(item: dict[str, Any]) -> str:
     """
     title = str(item.get("title") or "").strip()
     when_text = str(item.get("when_text") or "").strip()
-    domain = str(item.get("domain") or "").strip() or UNCLASSIFIED_DOMAIN
-    subject = str(item.get("canonical_subject") or "").strip() or UNCLASSIFIED_SUBJECT
+    domain = str(item.get("domain") or "").strip()
+    subject = str(item.get("canonical_subject") or "").strip()
     entry_type = str(item.get("entry_type") or "").strip()
     subtype = str(item.get("subtype") or "").strip()
     meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
@@ -1106,7 +1104,7 @@ def entry_text(item: dict[str, Any]) -> str:
     if when_text:
         lines.append(f"适用场景：{when_text}")
     type_desc = f"{entry_type}/{subtype}" if (entry_type and subtype) else entry_type
-    meta_parts = [f"业务域：{domain}", f"业务对象：{subject}"]
+    meta_parts = [part for part in (f"业务域：{domain}" if domain else "", f"业务对象：{subject}" if subject else "") if part]
     if type_desc:
         meta_parts.append(f"类型：{type_desc}")
     lines.append(" | ".join(meta_parts))
@@ -1147,31 +1145,27 @@ def _catalog_entry_line(item: dict[str, Any]) -> str:
 
 
 def _render_semantic_catalog(items: list[dict[str, Any]], omitted: int = 0) -> str:
-    """Group items by domain -> canonical_subject (never by entry_type or table name)."""
+    """Group items by domain -> canonical_subject; both are optional, so entries without them are listed ungrouped."""
     if not items and omitted <= 0:
         return ""
-    # Preserve deterministic order: named domains/subjects before 未分类, then newest entry desc.
-    domain_groups: dict[str, dict[str, list[dict[str, Any]]]] = {}
-    domain_rank: dict[str, tuple[int, str]] = {}
-    subject_rank: dict[tuple[str, str], tuple[int, str]] = {}
+    ungrouped: list[dict[str, Any]] = []
+    groups: dict[str, dict[str, list[dict[str, Any]]]] = {}  # insertion order = newest first
+    for item in items:
+        dom = str(item.get("domain") or "").strip()
+        subj = str(item.get("canonical_subject") or "").strip()
+        if not dom and not subj:
+            ungrouped.append(item)
+        else:
+            groups.setdefault(dom, {}).setdefault(subj, []).append(item)
 
-    for idx, item in enumerate(items):
-        dom = str(item.get("domain") or "").strip() or UNCLASSIFIED_DOMAIN
-        subj = str(item.get("canonical_subject") or "").strip() or UNCLASSIFIED_SUBJECT
-        domain_groups.setdefault(dom, {}).setdefault(subj, []).append(item)
-        if dom not in domain_rank:
-            domain_rank[dom] = (1 if dom == UNCLASSIFIED_DOMAIN else 0, f"{idx:06d}:{dom}")
-        if (dom, subj) not in subject_rank:
-            subject_rank[(dom, subj)] = (1 if subj == UNCLASSIFIED_SUBJECT else 0, f"{idx:06d}:{subj}")
-
-    lines: list[str] = []
-    for dom in sorted(domain_groups.keys(), key=lambda d: domain_rank[d]):
-        lines.append(f"### {dom}")
-        subjects = domain_groups[dom]
-        for subj in sorted(subjects.keys(), key=lambda s: subject_rank[(dom, s)]):
-            lines.append(f"#### {subj}")
-            for item in subjects[subj]:
-                lines.append(_catalog_entry_line(item))
+    lines = [_catalog_entry_line(item) for item in ungrouped]
+    for dom, subjects in groups.items():
+        if dom:
+            lines.append(f"### {dom}")
+        for subj, entries in subjects.items():
+            if subj:
+                lines.append(f"#### {subj}")
+            lines.extend(_catalog_entry_line(item) for item in entries)
     if omitted > 0:
         lines.append(f"- 另有 {omitted} 篇未列出，用 grep 搜索知识目录 {INJECTION_ROOT}")
     return "\n".join(lines)
