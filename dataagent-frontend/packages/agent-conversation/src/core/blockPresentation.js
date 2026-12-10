@@ -38,7 +38,10 @@ export function createBlockPresentation() {
         oldByType.get(entry.block.type).push(entry)
       }
       const ordinals = new Map()
-      const entries = blocksOf(message).map(block => {
+      const visibleBlocks = blocksOf(message).filter(block => (
+        block.type !== 'thinking' || block.status === 'streaming' || String(block.content || block.text || '').trim()
+      ))
+      const entries = visibleBlocks.map(block => {
         const identity = identityOf(block)
         const ordinal = ordinals.get(block.type) || 0
         ordinals.set(block.type, ordinal + 1)

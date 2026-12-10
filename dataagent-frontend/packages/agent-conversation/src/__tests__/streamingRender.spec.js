@@ -35,6 +35,50 @@ afterEach(() => {
 })
 
 describe('streaming rendering', () => {
+  it.each(['stored blocks', 'stored Pi records'])('hides completed empty thinking from %s', (source) => {
+    const emptyThinking = ['', ' \n\t ']
+    const piEvent = (event_type, data) => ({ record_type: 'pi_event', event_type, data })
+    const message = normalizeConversationMessage({
+      id: 'history', role: 'assistant', status: 'success', content: '最终回答',
+      ...(source === 'stored blocks'
+        ? { blocks: emptyThinking.map(text => ({ type: 'thinking', text })) }
+        : { records: [
+            piEvent('turn.started', { turn_id: 'turn-1' }),
+            ...emptyThinking.map((text, index) => piEvent('content.completed', {
+              turn_id: 'turn-1', content_id: `thinking-${index}`, kind: 'reasoning', text,
+            })),
+          ] }),
+    })
+
+    const wrapper = mounted(MessageList, { messages: [message] })
+    expect(wrapper.findComponent(ThinkingBlock).exists()).toBe(false)
+    expect(wrapper.get('.dac-bubble').text()).toBe('最终回答')
+  })
+
+  it('keeps an empty thinking placeholder until the block stops streaming', async () => {
+    const state = reactive(createChatState())
+    processV2Record(state, stream({ type: 'message_start' }))
+    processV2Record(state, stream({ type: 'content_block_start', index: 0, content_block: { type: 'thinking' } }))
+    const message = reactive({ id: 'live', role: 'assistant', _v2state: state })
+    const wrapper = mounted(MessageList, { messages: [message] })
+    expect(wrapper.getComponent(ThinkingBlock).get('.dac-thinking-dot').exists()).toBe(true)
+
+    processV2Record(state, stream({ type: 'content_block_stop', index: 0 }))
+    await nextTick()
+    expect(wrapper.findComponent(ThinkingBlock).exists()).toBe(false)
+  })
+
+  it('keeps the original content of non-empty completed thinking', () => {
+    const text = ' \n想一下\n '
+    const message = normalizeConversationMessage({
+      id: 'history', role: 'assistant', blocks: [{ type: 'thinking', text }],
+    })
+    const wrapper = mounted(MessageList, { messages: [message] })
+    const thinking = wrapper.getComponent(ThinkingBlock)
+    expect(thinking.props('block').content).toBe(text)
+    expect(thinking.get('.dac-thinking-preview').text()).toBe('想一下')
+  })
+
   it('scrolls again when the throttled tail is rendered after the last token', async () => {
     vi.useFakeTimers()
     let callback
