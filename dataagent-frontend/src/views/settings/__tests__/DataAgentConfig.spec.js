@@ -62,9 +62,9 @@ const stubs = {
     template: '<div v-if="modelValue" class="el-dialog-stub"><h3>{{ title }}</h3><slot /><slot name="footer" /></div>'
   },
   'el-input-number': {
-    props: ['modelValue'],
+    props: ['modelValue', 'min', 'max', 'step', 'placeholder'],
     emits: ['update:modelValue'],
-    template: '<input type="number" :value="modelValue" @input="$emit(\'update:modelValue\', Number($event.target.value))" />'
+    template: '<input type="number" :value="modelValue" :min="min" :max="max" :step="step" :placeholder="placeholder" @input="$emit(\'update:modelValue\', Number($event.target.value))" />'
   },
   'el-tooltip': { template: '<span><slot /></span>' },
   'el-icon': { template: '<i><slot /></i>' },
@@ -320,6 +320,24 @@ describe('DataAgentConfig', () => {
     expect(wrapper.vm.currentDraft.name).toBe('新建供应商')
     expect(wrapper.vm.currentDraft.is_new).toBe(true)
     expect(wrapper.vm.currentDraft.api_format).toBe('/v1/messages')
+  })
+
+  it('defaults new model context_window to 128000 with a 65536 minimum and compaction hint', async () => {
+    const wrapper = mountConfig()
+    await flushPromises()
+
+    wrapper.vm.openAddModelDialog()
+    await wrapper.vm.$nextTick()
+
+    expect(wrapper.vm.modelDialogForm.context_window).toBe(128000)
+    const numberInputs = wrapper.findAll('.el-dialog-stub input[type="number"]')
+    expect(numberInputs).toHaveLength(2)
+    expect(numberInputs[0].attributes('min')).toBe('65536')
+    expect(numberInputs[0].attributes('placeholder')).toBe('128000')
+    expect(wrapper.find('.el-dialog-stub').text()).toContain('同时决定自动压缩点（窗口减 16k），不能小于 64k')
+
+    wrapper.vm.openEditModelDialog('anthropic/claude-sonnet-4.5')
+    expect(wrapper.vm.modelDialogForm.context_window).toBe(128000)
   })
 
   it('allows adding model via dialog with max_output_tokens and context_window', async () => {

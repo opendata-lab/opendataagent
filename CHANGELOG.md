@@ -8,6 +8,7 @@
 
 ### Added
 
+- 对话组件与运行时新增自动压缩进行中提示：长会话触发上下文压缩期间，运行中状态行显示「正在压缩较早的对话…」，压缩完成、恢复输出或运行结束后自动清除。运行时新增 `context.compaction_started` 与 `context.compaction_completed` 中性事件并同步事件契约（见[设计](docs/design/2026-12-09-context-compaction-small-window-design.md)）。
 - 知识修改历史：生效知识每次变化（新建、编辑、通过更新提案、停用/启用、恢复）都保存完整版本，知识抽屉底部「修改历史」可查看任一版本并恢复；升级前已有的知识在第一次变化时先保存原内容。新增迁移 `20261210_000051`（只新增一张表）。
 - 知识总结提质（[#124](https://github.com/opendata-lab/opendataagent/pull/124)，见[设计](docs/design/2026-12-09-knowledge-digest-design.md)）：
   - **总结输入**：总结读取完成和报错的任务，以及当天收到点赞或点踩的早先任务。保留失败调用与修复它的那次调用的对应关系，同一工具、同一脚本的重试才标为修复。同时带上已有知识的快照，避免重复。
@@ -22,6 +23,7 @@
 
 ### Changed
 
+- 模型配置页：新增模型及编辑未配置上下文窗口的模型时，默认上下文窗口由 1,000,000 调整为 128000，输入框下限设为 65536（64k）并附压缩点说明（见[设计](docs/design/2026-12-09-context-compaction-small-window-design.md)）。
 - 发版：npm 包 `@opendataagent/agent-conversation` 与应用使用同一版本号，自 0.5.1 起由同一个 `v<版本>` tag 发布，不再使用 `sdk-v*` tag；版本不一致时 npm 发布失败。
 - 对话组件：回答正常完成后，执行过程（思考、工具调用、中间输出）折叠为一行「已工作 X 分 Y 秒」，只显示结论；点开显示原来的完整过程。运行中、失败或停止的回答不折叠；工具生成的图表在折叠时仍显示在结论下方（结论里已有图时不重复）。主站与 Widget 一致。
 - 对话组件输入框改版：左侧为上传（+）和权限模式，右侧为模型、上下文容量环和发送；权限模式与模型改用同一种自定义弹出列表（不再使用浏览器原生下拉），收起时显示图标加文字，展开时每项附说明。主站与 Widget 一致。
@@ -48,6 +50,7 @@
 
 ### Removed
 
+- 删除不再使用的上下文治理环境变量及运行时协议字段：`DATAAGENT_CONTEXT_PROTECT_TAIL_TURNS`、`DATAAGENT_CONTEXT_PRUNE_HIGH_WATERMARK_RATIO`、`DATAAGENT_CONTEXT_PRUNE_TARGET_RATIO`（对应 `governance_settings` 中的 `protect_tail_turns`、`prune_high_watermark_ratio`、`prune_target_ratio`）。设置文件忽略未知字段，已有配置不影响启动。
 - 对话组件：移除独立的“计划”开关（`composerConfig.planMode`），计划模式改由权限模式选择器中的 `plan` 选项提供。
 
 ## [0.1.1] - 2026-11-11

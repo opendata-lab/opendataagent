@@ -29,7 +29,9 @@
         "run.failed",
         "run.cancelled",
         "run.suspended",
-        "run.retrying"
+        "run.retrying",
+        "context.compaction_started",
+        "context.compaction_completed"
       ],
       "description": "tool.progress is deliberately absent: nothing rendered it, so it only grew the record table. Liveness uses the run.heartbeat protocol frame."
     },

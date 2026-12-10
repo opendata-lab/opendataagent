@@ -36,6 +36,8 @@ export function createChatState() {
     errorText: null,
     /** Model retry notice while a transient failure is being retried. */
     retryText: '',
+    /** Context compaction notice while earlier messages are being summarized. */
+    compactionText: '',
   }
 }
 

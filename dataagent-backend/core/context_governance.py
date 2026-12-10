@@ -41,26 +41,6 @@ def resolve_cache_retention(cfg: Any, provider_env: dict[str, str] | None = None
     return configured or "short"
 
 
-def resolve_prune_watermarks(cfg: Any) -> tuple[float, float]:
-    """Return (high, target), validated as 0 < target < high <= 1.
-
-    Inverting them would compact up to a larger context than it started from,
-    and a high mark above 1 would never trigger at all.
-    """
-    # `or default` would silently accept 0.0 as "unset" and substitute the
-    # default, turning an invalid configuration into a working one.
-    raw_high = getattr(cfg, "dataagent_context_prune_high_watermark_ratio", None)
-    raw_target = getattr(cfg, "dataagent_context_prune_target_ratio", None)
-    high = float(0.90 if raw_high is None else raw_high)
-    target = float(0.50 if raw_target is None else raw_target)
-    if not (0 < target < high <= 1):
-        raise InvalidContextGovernance(
-            "context prune watermarks must satisfy 0 < target < high <= 1; "
-            f"got target={target}, high={high}"
-        )
-    return high, target
-
-
 def max_context_tokens(cfg: Any) -> int:
     """Window Pi assumes for a model without a configured one (cell.ts)."""
     return int(getattr(cfg, "dataagent_context_max_context_tokens", 64_000))
@@ -68,14 +48,10 @@ def max_context_tokens(cfg: Any) -> int:
 
 def build_governance_settings(cfg: Any, provider_env: dict[str, str] | None = None) -> dict[str, Any]:
     """Assemble the ``governance_settings`` section of the cell.init frame."""
-    high, target = resolve_prune_watermarks(cfg)
     return {
         "max_inline_result_bytes": int(
             getattr(cfg, "dataagent_context_max_inline_result_bytes", 16 * 1024)
         ),
-        "protect_tail_turns": int(getattr(cfg, "dataagent_context_protect_tail_turns", 6)),
         "max_context_tokens": max_context_tokens(cfg),
-        "prune_high_watermark_ratio": high,
-        "prune_target_ratio": target,
         "cache_retention": resolve_cache_retention(cfg, provider_env),
     }

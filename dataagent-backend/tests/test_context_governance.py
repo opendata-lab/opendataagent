@@ -20,17 +20,13 @@ from core.context_governance import (  # noqa: E402
     InvalidContextGovernance,
     build_governance_settings,
     resolve_cache_retention,
-    resolve_prune_watermarks,
 )
 
 
 def _cfg(**overrides):
     base = dict(
         dataagent_context_max_inline_result_bytes=16384,
-        dataagent_context_protect_tail_turns=6,
         dataagent_context_max_context_tokens=64000,
-        dataagent_context_prune_high_watermark_ratio=0.90,
-        dataagent_context_prune_target_ratio=0.70,
         dataagent_pi_cache_retention="short",
     )
     base.update(overrides)
@@ -39,23 +35,13 @@ def _cfg(**overrides):
 
 def test_defaults_produce_a_complete_governance_section():
     settings = build_governance_settings(_cfg())
-    assert settings["prune_high_watermark_ratio"] == 0.90
-    assert settings["prune_target_ratio"] == 0.70
-    assert settings["cache_retention"] == "short"
-
-
-@pytest.mark.parametrize(
-    "high,target",
-    [(0.7, 0.9), (0.9, 0.9), (1.2, 0.7), (0.9, 0.0), (0.9, -0.1)],
-)
-def test_invalid_watermarks_are_rejected(high, target):
-    """Inverted marks would compact up to a larger context than they started from."""
-    cfg = _cfg(
-        dataagent_context_prune_high_watermark_ratio=high,
-        dataagent_context_prune_target_ratio=target,
-    )
-    with pytest.raises(InvalidContextGovernance):
-        resolve_prune_watermarks(cfg)
+    assert settings == {
+        "max_inline_result_bytes": 16384,
+        "max_context_tokens": 64000,
+        "cache_retention": "short",
+    }
+    for removed in ("protect_tail_turns", "prune_high_watermark_ratio", "prune_target_ratio"):
+        assert removed not in settings
 
 
 def test_an_unknown_cache_retention_is_rejected():

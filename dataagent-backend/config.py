@@ -86,7 +86,7 @@ class Settings(BaseSettings):
     dataagent_node_bin: str = ""
     dataagent_runtime_pi_dir: str = ""
     # Timeout and context governance settings for pi_agent_core runtime.
-    # The three context_* names mirror the ``governance_settings`` wire contract
+    # The context_* names mirror the ``governance_settings`` wire contract
     # consumed by the Cell (src/protocol/frames.ts); keep them in lockstep.
     dataagent_run_idle_timeout_seconds: int = Field(default=300, gt=0)
     # Logging (docs/design/2026-11-19-logging-standard-design.md). Empty dir:
@@ -100,13 +100,7 @@ class Settings(BaseSettings):
     dataagent_experience_digest_hour: int = Field(default=2, ge=0, le=23)  # in DATAAGENT_TIMEZONE
     dataagent_experience_injection_enabled: bool = False
     dataagent_context_max_inline_result_bytes: int = 16 * 1024
-    dataagent_context_protect_tail_turns: int = 6
     dataagent_context_max_context_tokens: int = 64_000
-    # Compaction watermarks, as fractions of max_context_tokens. Pruning runs
-    # only when the context crosses the high mark, because pi-ai caches the
-    # prompt prefix and rewriting history on every turn invalidates it.
-    dataagent_context_prune_high_watermark_ratio: float = 0.90
-    dataagent_context_prune_target_ratio: float = 0.50
     # Prompt cache retention passed explicitly to the Cell: short | long | off.
     # DISABLE_PROMPT_CACHING never reached the Pi runtime, so caching was on
     # while the backend believed it was off.

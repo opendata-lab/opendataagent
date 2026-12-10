@@ -32,6 +32,8 @@ export const AgentEventType = Object.freeze({
   RUN_CANCELLED: 'run.cancelled',
   RUN_SUSPENDED: 'run.suspended',
   RUN_RETRYING: 'run.retrying',
+  CONTEXT_COMPACTION_STARTED: 'context.compaction_started',
+  CONTEXT_COMPACTION_COMPLETED: 'context.compaction_completed',
 })
 
 const TERMINAL_TYPES = new Set([
@@ -63,8 +65,25 @@ export function reducePiEvent(state, record) {
   if (type !== AgentEventType.RUN_RETRYING && type !== AgentEventType.USAGE_UPDATED) {
     state.retryText = ''
   }
+  // A compaction notice lasts until compaction finishes, the run makes progress, or ends.
+  if (type !== AgentEventType.CONTEXT_COMPACTION_STARTED && type !== AgentEventType.USAGE_UPDATED) {
+    state.compactionText = ''
+  }
 
   switch (type) {
+    case AgentEventType.CONTEXT_COMPACTION_STARTED: {
+      state.compactionText = '正在压缩较早的对话…'
+      for (const block of state.blocks) {
+        if (block.status === 'streaming') block.status = 'done'
+      }
+      break
+    }
+
+    case AgentEventType.CONTEXT_COMPACTION_COMPLETED: {
+      state.compactionText = ''
+      break
+    }
+
     case AgentEventType.RUN_RETRYING: {
       const attempt = Number(data.attempt) || 0
       const max = Number(data.max_attempts) || 0

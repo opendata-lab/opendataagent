@@ -273,12 +273,13 @@
         <el-form-item label="上下文窗口">
           <el-input-number
             v-model="modelDialogForm.context_window"
-            :min="1"
+            :min="65536"
             :max="10000000"
             :step="8192"
-            placeholder="1000000"
+            placeholder="128000"
             class="full-width"
           />
+          <div class="form-item-hint">同时决定自动压缩点（窗口减 16k），不能小于 64k</div>
         </el-form-item>
         <el-form-item label="最大输出 Token">
           <el-input-number
@@ -316,7 +317,7 @@ const modelDialogVisible = ref(false)
 const modelDialogMode = ref('add')
 const modelDialogForm = reactive({
   id: '',
-  context_window: 1000000,
+  context_window: 128000,
   max_output_tokens: 128000
 })
 const advancedOpenMap = reactive({})
@@ -946,7 +947,7 @@ const addNewProvider = () => {
 const openAddModelDialog = () => {
   modelDialogMode.value = 'add'
   modelDialogForm.id = ''
-  modelDialogForm.context_window = 1000000
+  modelDialogForm.context_window = 128000
   modelDialogForm.max_output_tokens = 128000
   modelDialogVisible.value = true
 }
@@ -955,7 +956,7 @@ const openEditModelDialog = (modelId) => {
   modelDialogMode.value = 'edit'
   const details = currentDraft.value?.model_details?.[modelId] || {}
   modelDialogForm.id = modelId
-  modelDialogForm.context_window = details.context_window ?? 1000000
+  modelDialogForm.context_window = details.context_window ?? 128000
   modelDialogForm.max_output_tokens = details.max_output_tokens ?? 128000
   modelDialogVisible.value = true
 }
@@ -1011,7 +1012,7 @@ const addCustomModel = () => {
   if (!model) return
   modelDialogForm.id = model
   modelDialogMode.value = 'add'
-  modelDialogForm.context_window = 1000000
+  modelDialogForm.context_window = 128000
   modelDialogForm.max_output_tokens = 128000
   saveModelDialog()
   customModelInput.value = ''
@@ -1664,6 +1665,13 @@ onMounted(() => {
 
 .model-enabled-desc {
   margin-top: 3px;
+  color: var(--settings-muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.form-item-hint {
+  margin-top: 4px;
   color: var(--settings-muted);
   font-size: 12px;
   line-height: 1.45;

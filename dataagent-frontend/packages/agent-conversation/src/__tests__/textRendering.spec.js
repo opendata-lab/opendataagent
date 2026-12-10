@@ -121,6 +121,45 @@ describe('answer text', () => {
     release?.()
     el.remove()
   })
+
+  it('shows the compaction notice on the activity line until compaction finishes', async () => {
+    let advance
+    let finish
+    const transport = makeTransport([], {
+      streamEvents: async function* () {
+        yield { type: 'event', seqId: 1, event: { record_type: 'pi_event', event_type: 'run.started', data: {} } }
+        yield {
+          type: 'event',
+          seqId: 2,
+          event: { record_type: 'pi_event', event_type: 'context.compaction_started', data: { reason: 'threshold' } }
+        }
+        await new Promise((resolve) => { advance = resolve })
+        yield {
+          type: 'event',
+          seqId: 3,
+          event: { record_type: 'pi_event', event_type: 'context.compaction_completed', data: { reason: 'threshold', ok: true } }
+        }
+        await new Promise((resolve) => { finish = resolve })
+      }
+    })
+    const el = await mount(transport)
+
+    const waitFrame = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      await settle()
+    }
+
+    await el.sendMessage('继续分析')
+    await waitFrame()
+    expect(el.shadowRoot.querySelector('.dac-activity').textContent).toContain('正在压缩较早的对话…')
+
+    advance?.()
+    await waitFrame()
+    expect(el.shadowRoot.querySelector('.dac-activity').textContent).toContain('正在处理')
+
+    finish?.()
+    el.remove()
+  })
 })
 
 const parseToDom = (markdown) => {

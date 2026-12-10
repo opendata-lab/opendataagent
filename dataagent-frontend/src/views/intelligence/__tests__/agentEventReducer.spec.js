@@ -144,6 +144,40 @@ describe('Pi agent event reducer', () => {
     expect(failed.errorText).toBe('模型服务暂时不可用')
   })
 
+  it('shows a compaction notice while compacting and clears it on completion, progress, or terminal events', () => {
+    const compacting = feed([
+      piEvent(AgentEventType.RUN_STARTED),
+      piEvent(AgentEventType.TURN_STARTED, { turn_id: 'turn-1' }),
+      piEvent(AgentEventType.CONTENT_DELTA, { turn_id: 'turn-1', content_id: 'c-0', kind: 'answer', delta: 'part' }),
+      piEvent(AgentEventType.CONTEXT_COMPACTION_STARTED, { reason: 'threshold' }),
+    ])
+    expect(compacting.compactionText).toBe('正在压缩较早的对话…')
+    expect(compacting.status).toBe('streaming')
+    expect(compacting.blocks.every(block => block.status === 'done')).toBe(true)
+
+    const completed = feed([
+      piEvent(AgentEventType.RUN_STARTED),
+      piEvent(AgentEventType.CONTEXT_COMPACTION_STARTED, { reason: 'threshold' }),
+      piEvent(AgentEventType.CONTEXT_COMPACTION_COMPLETED, { reason: 'threshold', ok: true }),
+    ])
+    expect(completed.compactionText).toBe('')
+
+    const progressed = feed([
+      piEvent(AgentEventType.RUN_STARTED),
+      piEvent(AgentEventType.CONTEXT_COMPACTION_STARTED, { reason: 'threshold' }),
+      piEvent(AgentEventType.CONTENT_DELTA, { turn_id: 'turn-2', content_id: 'c-0', kind: 'answer', delta: 'next' }),
+    ])
+    expect(progressed.compactionText).toBe('')
+
+    const finished = feed([
+      piEvent(AgentEventType.RUN_STARTED),
+      piEvent(AgentEventType.CONTEXT_COMPACTION_STARTED, { reason: 'overflow' }),
+      piEvent(AgentEventType.RUN_COMPLETED, { terminal_status: 'success' }),
+    ])
+    expect(finished.compactionText).toBe('')
+    expect(finished.status).toBe('done')
+  })
+
   it('tolerates a missing turn.started rather than losing the answer', () => {
     const state = feed([
       piEvent(AgentEventType.RUN_STARTED),
