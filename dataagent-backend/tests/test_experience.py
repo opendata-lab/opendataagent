@@ -2047,3 +2047,12 @@ def test_retry_fix_pairs_shell_calls_by_script():
     steps = experience._structured_steps(records)
     assert [s["kind"] for s in steps] == ["error", "ok", "retry_fix"]
     assert steps[2]["retry_of"] == 0
+
+
+def test_feedback_signal_from_records_label_does_not_reject_candidate():
+    # The session records print 「用户评价：无」; a model copying 「无」 must not lose the candidate.
+    meta = _sample_candidate(meta={"feedback_signal": "无"})["meta"]
+    _, _, cleaned = experience._validate_taxonomy_and_meta(
+        entry_type="procedure", subtype="analysis_method", meta=meta, strict=True
+    )
+    assert cleaned["feedback_signal"] == "none"

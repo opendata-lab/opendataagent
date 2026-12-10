@@ -252,10 +252,9 @@ def _validate_taxonomy_and_meta(
                 raise ValueError("meta.targets must be a list")
             cleaned_meta["targets"] = [str(t).strip() for t in cleaned_meta["targets"] if str(t or "").strip()][:30]
 
-    feedback_signal = str(cleaned_meta.get("feedback_signal") or "none").strip()
-    if feedback_signal not in FEEDBACK_SIGNALS:
-        raise ValueError(f"invalid meta.feedback_signal: {feedback_signal}")
-    cleaned_meta["feedback_signal"] = feedback_signal
+    # A review hint only: anything other than like/dislike (e.g. the records' 「无」) means none.
+    feedback_signal = str(cleaned_meta.get("feedback_signal") or "").strip().lower()
+    cleaned_meta["feedback_signal"] = feedback_signal if feedback_signal in FEEDBACK_SIGNALS else "none"
 
     fields = cleaned_meta.get("fields")
     if fields is not None and not isinstance(fields, dict):
@@ -2183,7 +2182,8 @@ def collect_candidates(topic_id: str, task_id: str) -> int:
             stored += 1
             if dedup_key:
                 pending_keys.add(dedup_key)
-        except ValueError:
+        except ValueError as exc:
+            logger.warning("experience.digest.candidate_rejected topic_id=%s claim_key=%s reason=%s", topic_id, claim_key, exc)
             continue
 
     logger.info(
