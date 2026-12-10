@@ -58,7 +58,7 @@ describe('completed conversation rendering', () => {
     const initialCounts = Object.fromEntries(Object.entries(renders).map(([name, spy]) => [name, spy.mock.calls.length]))
     // 10 turns rendered once, plus one re-render for each answer opened.
     expect(initialCounts.MessageItem).toBe(10 + toggles.length)
-    expect(initialCounts.ThinkingBlock).toBe(42)
+    expect(initialCounts.ThinkingBlock).toBe(34) // 8 completed thinking blocks in the fixture are empty.
     expect(initialCounts.ToolOutput).toBe(38)
     expect(initialCounts.MarkdownText).toBe(messages.reduce((n, m) => n + (m._v2state?.blocks.filter(b => b.type === 'text').length || 0), 0))
     // Every visible text source parses once; folded thinking/output never parses.
