@@ -75,6 +75,12 @@
   - **每日总结定时调度按标题判重的竞态与改名问题**：定时路径仍以 `digest_exists(title)` 判重，存在并发竞态并在助手改名后失效；后续改为基于 `(target_agent_id, day)` 结构化键的原子幂等守卫（来源：2026-12-09 Codex 评审）另：入队失败时已创建的空总结会话仍按标题判重，当天无法自动重试（2026-12-10 冒烟复现：调度进程外调用 `run_daily_digest` 入队失败后留下空会话），可用手动总结补跑。
 - **来源**：用户 2026-12-09 提出；2026-12-09 Codex 评审与用户架构决策修订。[设计](design/2026-12-09-knowledge-digest-design.md) · [计划](plans/2026-12-09-knowledge-digest-plan.md)
 
+### Widget 内联模式窄容器下历史侧栏无法收起
+
+- **现状**（2026-12-10 发现，v0.4.1 起即存在）：`WidgetChat.vue` 中 `historyVisible = isInline || historyOpen`，内联模式侧栏始终显示；容器宽度 ≤600px 时 `styles.js` 的 `@container` 规则把侧栏变成覆盖在对话区上的浮层并显示遮罩，但点击遮罩调用的 `closeHistory` 只清 `historyOpen`，内联模式下不起作用，选中会话后侧栏也不收起，对话区一直被遮住。悬浮面板模式不受影响（标题栏有历史按钮）。
+- **要做**：窄容器下内联模式改为与悬浮面板一致——默认收起、提供历史按钮、选中会话或点遮罩后收起；补 `WidgetChat.spec.js` 与浏览器回归用例（440px 内联）。
+- **来源**：2026-12-10 知识总结 Widget 显示验证（本地 `data-display-mode="inline"`、440px 容器截图）。
+
 ### 知识运行前检索与钩子注入（知识修订的后续）
 
 - **现状**（2026-11-26）：知识修订第一期只有“系统提示词中的知识目录 + 模型自行扩展关键词 grep/read”，没有运行前检索。Pi 以空扩展列表运行（`dataagent-runtime-pi/src/kernel/sdk-session.ts`）。
