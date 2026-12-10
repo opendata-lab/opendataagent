@@ -12,7 +12,7 @@ reconnected mid-block shows the text produced so far.
 Everything runs on the backend event loop: the writer calls ``publish``
 synchronously from the run loop, so ``subscribe`` (queue plus snapshot) cannot
 interleave with a publish. The SSE must therefore be served by the process
-running the task (single-process deployment; see docs/TODO.md).
+running the task (single-process deployment; see issue #140).
 """
 
 from __future__ import annotations

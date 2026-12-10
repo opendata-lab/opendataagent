@@ -1,0 +1,32 @@
+schema: spec-driven
+
+context: |
+  Write all OpenSpec artifacts in Chinese (simplified). Keep code identifiers, paths and commands as they are.
+  Canonical specs under openspec/specs/ describe current observable behavior; record proposed changes as delta specs under openspec/changes/.
+  Follow AGENTS.md for stack, testing and verification commands.
+  Size every change for the real use: an intranet deployment with a handful of admins and analysts, not an enterprise multi-tenant system.
+
+rules:
+  proposal:
+    - List 3-5 concrete use cases, each saying who uses it, how often, at what data scale and in which deployment.
+    - State non-goals explicitly (what this change will not do).
+    - Give a size estimate (for example "backend about +200 lines").
+  specs:
+    - Write requirements as observable behavior, not implementation details.
+    - Every use case needs at least one WHEN/THEN scenario; each scenario is a test anchor that names its entry point, input and expected result, and must become an automated test or an end-to-end smoke step.
+    - Cover meaningful failure cases, not only the happy path. Do not add requirements no use case needs.
+  design:
+    - Explain consequential decisions and trade-offs; do not restate the spec.
+    - Prefer the simplest solution delivered in one step; no transition periods or optional branches unless asked.
+  tasks:
+    - Make each task independently checkable and name its targeted verification command.
+    - End with a task that runs the full relevant suites and builds once.
+
+operations:
+  apply:
+    guidance:
+      - If the implementation grows past about twice the proposal's size estimate, stop and report before continuing.
+      - Put screenshots and verification reports in the pull request, not in the repository.
+  archive:
+    guidance:
+      - Archive only after the pull request is merged, and run openspec validate before and after.

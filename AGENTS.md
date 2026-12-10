@@ -14,37 +14,32 @@ Use Node from `.nvmrc` (`. "$HOME/.nvm/nvm.sh" && nvm use`) before frontend/runt
 - Do not move skill-specific behavior into shared runtime modules unless the behavior is genuinely generic.
 - Design for the simplest solution that works, delivered in one step. Do not add transition periods, phased rollouts, or optional branches unless the user asks for them.
 
-## Design & Plan Workflow
+## Change Workflow (OpenSpec)
+
+This repo uses [OpenSpec](https://github.com/Fission-AI/OpenSpec) (CLI `openspec`, 2.x; no agent skills installed). `openspec/specs/` describes current behavior; `openspec/changes/<id>/` holds work in progress. Artifact rules live in `openspec/config.yaml`.
 
 - Change sizing:
-  - Small changes: single-file or local fixes without schema, API, architecture, deployment, or cross-module impact may proceed directly.
-  - Medium and large changes: anything involving architecture, data model, public interfaces, cross-frontend/backend coordination, deployment behavior, timeout strategy, or operational risk must start with design and plan documents.
-- Active document directories:
-  - design docs live in `docs/design/`
-  - implementation plans live in `docs/plans/`
-- Naming rules:
-  - design: `YYYY-MM-DD-<topic>-design.md`
-  - plan: `YYYY-MM-DD-<topic>-plan.md`
-  - design and plan for the same change must share the same `<topic>` slug
-- Authoring order:
-  - write design before plan
-  - keep design focused on current state, problem, scope, solution, interfaces, and tradeoffs
-  - keep plan focused on executable tasks, touched files, verification, rollout, and backout
-  - identify the affected frontend, backend, DataAgent, and infrastructure stacks when that context matters for implementation
-- Reuse rules:
-  - if a matching active topic already exists, update it instead of creating a duplicate
-  - if scope drifts during implementation, update design and plan before continuing code changes
+  - Small changes: single-file or local fixes without schema, API, architecture, deployment, or cross-module impact may proceed directly, without an OpenSpec change.
+  - Medium and large changes: anything involving architecture, data model, public interfaces, cross-frontend/backend coordination, deployment behavior, timeout strategy, or operational risk must start with an OpenSpec change.
+- Steps for a change (each command prints what to do next; follow it):
+  1. `openspec list --specs` and `openspec show <spec> --type spec` to read the current behavior of the area you will touch, then read the code.
+  2. `openspec new change <kebab-id>`.
+  3. For each artifact in order (`proposal`, `specs`, `design`, `tasks`): run `openspec instructions <artifact> --change <id>`, write the file it names using its template. `openspec status --change <id>` shows what is left.
+  4. Get the proposal and specs reviewed before writing code. If scope drifts during implementation, update the artifacts first.
+  5. `openspec instructions apply --change <id>`, implement the tasks, tick them in `tasks.md`.
+  6. `openspec validate <id>` must pass before opening the pull request. The PR lists every scenario as passed or not run.
+  7. After merge: `openspec archive <id>` (merges the delta specs into `openspec/specs/`), `openspec validate --all`, commit in a follow-up PR.
+- Existing `docs/design/` and `docs/plans/` documents are history: read them for background, do not add new ones.
 - Applicability:
   - repository-wide rules apply to the whole repo
   - modules may define stricter local rules in addenda, but may not weaken the repository-wide rules
 
 ## Backlog
 
-- `docs/TODO.md` is the single place for deferred work. Record every confirmed follow-up there: items a review or verification found but the current change does not fix, known gaps of a shipped feature, pre-existing failures noticed in passing, and environment blockers that left verification undone.
-- Do not leave deferred work only in code comments, commit messages, chat summaries, or scattered TODO files.
-- Each entry states the current state, what needs to be done, and its source with the date it was found, and links the related design, plan, or report.
-- Before starting a backlog item, check whether it is medium or large; if so, write the design and plan first and link them from the entry.
-- When an item is done, move it to the "已完成" section of `docs/TODO.md` with a link to the result instead of deleting it.
+- Deferred work lives in [GitHub Issues](https://github.com/opendata-lab/opendataagent/issues) (labels: `bug`/`enhancement` plus one `area:*`). `docs/TODO.md` only points there. Issues are public: no local paths, hostnames, credentials or internal handoff paths.
+- Open an issue for every confirmed follow-up: items a review or verification found but the current change does not fix, known gaps of a shipped feature, pre-existing failures noticed in passing, and environment blockers that left verification undone. Do not leave deferred work only in code comments, commit messages or chat summaries.
+- Each issue states the current state, what needs to be done, and its source with the date it was found.
+- Before starting an issue, check whether it is medium or large; if so, start an OpenSpec change and reference the issue in its proposal. Close the issue from the pull request (`Closes #<n>`).
 
 ### Intelligent Query module rules
 
