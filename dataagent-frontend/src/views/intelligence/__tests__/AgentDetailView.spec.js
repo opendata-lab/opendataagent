@@ -1,5 +1,13 @@
-import { flushPromises, shallowMount } from '@vue/test-utils'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount as fullMount, shallowMount } from '@vue/test-utils'
+import { nextTick } from 'vue'
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { defineAgentConversation } from '@opendataagent/agent-conversation'
+import { pickOption, pickedValue } from '../../../../packages/agent-conversation/src/__tests__/pickerHelpers.js'
+import { PERMISSION_MODE_OPTIONS } from '../permissionModes'
+
+beforeAll(() => {
+  defineAgentConversation()
+})
 
 const routerPush = vi.hoisted(() => vi.fn())
 const authState = vi.hoisted(() => ({ isAdmin: true }))
@@ -23,6 +31,8 @@ const dataagentApi = vi.hoisted(() =>
   ),
 )
 const runtimeApi = vi.hoisted(() => ({ getConfig: vi.fn() }))
+const topicApi = vi.hoisted(() => ({ getTopic: vi.fn(), getTopicMessages: vi.fn(), updateTopic: vi.fn(), deleteTopic: vi.fn() }))
+const taskApi = vi.hoisted(() => ({ streamSdkEvents: vi.fn(), getTask: vi.fn(), cancelTask: vi.fn() }))
 const leaveGuard = vi.hoisted(() => vi.fn())
 vi.mock('vue-router', () => ({
   useRoute: () => ({ params: { agentId: 'agent_1' }, query: {} }),
@@ -33,7 +43,7 @@ vi.mock('vue-router', () => ({
 vi.mock('@/api/dataagent', () => ({ dataagentApi }))
 vi.mock('@/api/nl2sql', () => ({
   DATAAGENT_CLIENT_HEADERS: {},
-  createNl2SqlApiClient: () => ({ runtimeApi }),
+  createNl2SqlApiClient: () => ({ runtimeApi, topicApi, taskApi }),
 }))
 vi.mock('@/stores/auth', () => ({ useAuthStore: () => authState }))
 vi.mock('element-plus', async (original) => ({
@@ -66,25 +76,18 @@ const profile = {
   can_publish: true,
   preview_status: 'finished',
 }
+const commonStubs = {
+  Icon: true,
+  ElSelect: { template: '<div><slot /></div>' },
+  ElOption: true,
+  ElButton: { props: ['disabled'], template: '<button :disabled="disabled"><slot /></button>' },
+  ElPopover: { name: 'ElPopover', props: ['visible'], template: '<div><slot name="reference" /><slot /></div>' },
+}
 const mount = () =>
   shallowMount(AgentDetailView, {
     global: {
-      stubs: {
-        Icon: true,
-        ElSelect: { template: '<div><slot /></div>' },
-        ElOption: true,
-        ElButton: { props: ['disabled'], template: '<button :disabled="disabled"><slot /></button>' },
-        ElPopover: {
-          name: 'ElPopover',
-          props: ['visible'],
-          template: '<div><slot name="reference" /><slot /></div>',
-        },
-      },
-      config: {
-        compilerOptions: {
-          isCustomElement: (tag) => tag === 'dataagent-conversation',
-        },
-      },
+      stubs: commonStubs,
+      config: { compilerOptions: { isCustomElement: (tag) => tag === 'dataagent-conversation' } },
     },
   })
 beforeEach(() => {
@@ -126,7 +129,14 @@ beforeEach(() => {
     providers: [{ provider_id: 'model', models: ['test'], enabled: true }],
     default_provider_id: 'model',
     default_model: 'test',
+    default_context_window: 64000,
   })
+  topicApi.getTopic.mockReset().mockResolvedValue({ topic_id: 'preview_1', permission_mode: 'default' })
+  topicApi.getTopicMessages.mockReset().mockResolvedValue({ items: [], total: 0 })
+  topicApi.updateTopic.mockReset().mockResolvedValue({ topic_id: 'preview_1', permission_mode: 'plan' })
+  topicApi.deleteTopic.mockReset().mockResolvedValue({ status: 'ok' })
+  taskApi.streamSdkEvents.mockReset().mockResolvedValue()
+  taskApi.getTask.mockReset().mockResolvedValue({ task_id: 'task_1', task_status: 'finished' })
 })
 
 describe('agent draft workbench', () => {
@@ -403,4 +413,67 @@ it('saves draft with mode-only visibility and saves grants independently via set
     role_ids: [3],
   })
   wrapper.unmount()
+})
+
+describe('preview permission mode and context ring', () => {
+  const shadowOf = (wrapper) => wrapper.element.querySelector('dataagent-conversation')?.shadowRoot
+  const mountPreview = () => fullMount(AgentDetailView, {
+    attachTo: document.body,
+    global: { stubs: { ...commonStubs, AgentExperienceCards: true, ChatMcpConfigDialog: true } },
+  })
+
+  it('shows the shared permission mode picker defaulting to Default on a new preview', async () => {
+    const wrapper = mountPreview()
+    await flushPromises(); await nextTick()
+    const shadow = shadowOf(wrapper)
+    expect(pickedValue(shadow, 'permission-mode')).toBe('default')
+    const trigger = shadow.querySelector('[data-control="permission-mode"]')
+    trigger.click(); await nextTick()
+    const rendered = [...trigger.closest('.dac-option-picker').querySelectorAll('[role="option"]')].map((el) => [
+      el.getAttribute('data-value'),
+      el.querySelector('.dac-option-name')?.textContent,
+      el.querySelector('.dac-option-desc')?.textContent,
+    ])
+    expect(rendered).toEqual(PERMISSION_MODE_OPTIONS.map((o) => [o.value, o.label, o.desc]))
+    wrapper.unmount()
+    await nextTick()
+  })
+
+  it('restores saved bypassPermissions on reopen, forwards it on send, and persists switch to plan', async () => {
+    dataagentApi.getAgentDraft.mockResolvedValueOnce({ ...profile, preview_topic_id: 'preview_saved' })
+    topicApi.getTopic.mockResolvedValue({ topic_id: 'preview_saved', permission_mode: 'bypassPermissions' })
+    dataagentApi.submitAgentPreview.mockResolvedValueOnce({ task_id: 'task_1', topic_id: 'preview_saved', task_status: 'waiting' })
+    const wrapper = mountPreview()
+    await flushPromises(); await nextTick()
+
+    const shadow = shadowOf(wrapper)
+    expect(pickedValue(shadow, 'permission-mode')).toBe('bypassPermissions')
+    expect(shadow.querySelector('[data-control="permission-mode"]').textContent).toContain('Bypass')
+
+    await wrapper.vm.sendPreview('测试写操作')
+    await flushPromises()
+    expect(dataagentApi.submitAgentPreview).toHaveBeenCalledWith('agent_1', expect.objectContaining({
+      topic_id: 'preview_saved',
+      permission_mode: 'bypassPermissions',
+    }))
+
+    await pickOption(shadow, 'permission-mode', 'plan')
+    await flushPromises()
+    expect(topicApi.updateTopic).toHaveBeenCalledWith('preview_saved', { permission_mode: 'plan' })
+    wrapper.unmount()
+    await nextTick()
+  })
+
+  it('renders the context ring at 25% using defaultContextWindow when the model has no configured window', async () => {
+    dataagentApi.getAgentDraft.mockResolvedValueOnce({ ...profile, preview_topic_id: 'preview_ctx' })
+    topicApi.getTopicMessages.mockResolvedValueOnce({
+      total: 1,
+      items: [{ message_id: 'm1', sender_type: 'assistant', content: 'ok', status: 'success', usage: { context_tokens: 16000 } }],
+    })
+    const wrapper = mountPreview()
+    await flushPromises(); await nextTick()
+    expect(shadowOf(wrapper).querySelector('[part~="context-ring"]')?.getAttribute('aria-label')).toBe('上下文已用 25%')
+    wrapper.unmount()
+    await nextTick()
+  })
 })

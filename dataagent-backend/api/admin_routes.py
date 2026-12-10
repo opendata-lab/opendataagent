@@ -726,10 +726,18 @@ async def submit_agent_preview(
     try:
         draft = agent_drafts.get(agent_id)
         check_revision(draft, request.expected_revision)
-        topic = get_topic_task_store().get_topic(request.topic_id, context=_preview_owner_context(user))
+        store = get_topic_task_store()
+        owner_context = _preview_owner_context(user)
+        topic = store.get_topic(request.topic_id, context=owner_context)
         if not topic or not topic.get("is_agent_preview") or topic.get("agent_id") != agent_id:
             raise ValueError("preview topic not found")
         token = await anyio.to_thread.run_sync(agent_drafts.reserve_preview, agent_id, request.expected_revision, topic)
+        if request.permission_mode is not None:
+            store.update_topic(
+                request.topic_id,
+                permission_mode=request.permission_mode,
+                context=owner_context,
+            )
         result = await submit_message_task(
             topic_id=request.topic_id,
             message_type="text",

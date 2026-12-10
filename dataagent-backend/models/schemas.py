@@ -418,6 +418,7 @@ class AgentPreviewMessageRequest(AgentDraftRevisionRequest):
     message_content: str = Field(min_length=1)
     provider_id: Optional[str] = None
     model: Optional[str] = None
+    permission_mode: Optional[str] = None
 
 
 class AgentSkillCapability(BaseModel):
