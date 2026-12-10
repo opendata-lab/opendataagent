@@ -30,4 +30,4 @@ operations:
       - Put screenshots and verification reports in the pull request, not in the repository.
   archive:
     guidance:
-      - Archive only after the pull request is merged, and run openspec validate before and after.
+      - Archive inside the same pull request before marking it ready for review, and run openspec validate before and after (`openspec validate <id> --strict`, then `openspec archive <id> --yes`, then `openspec validate --all --strict`).
