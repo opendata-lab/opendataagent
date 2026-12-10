@@ -573,6 +573,25 @@ def test_review_actions_approve_reject_target_validation_and_snapshot_preservati
     assert rejected["review_decision"] == "rejected"
     assert experience.get_experience(dep2["experience_id"]) is not None
 
+    # Disabled manual entry (review_decision=NULL) must still be listed under status='disabled' and default list.
+    manual_disabled = experience.create_experience(
+        title="手动停用条目",
+        when_text="查订单时",
+        body="人工创建的条目，稍后停用。",
+        scope="agent",
+        agent_id=AGENT,
+    )
+    experience.update_experience(manual_disabled["experience_id"], status="disabled", user_id=7)
+    assert manual_disabled["review_decision"] is None
+    disabled_ids = {i["experience_id"] for i in experience.list_experiences(status="disabled", agent_id=AGENT)["items"]}
+    assert manual_disabled["experience_id"] in disabled_ids
+    assert target["experience_id"] in disabled_ids
+    assert upd["experience_id"] not in disabled_ids
+    assert dep["experience_id"] not in disabled_ids
+    assert dep2["experience_id"] not in disabled_ids
+    all_default_ids = {i["experience_id"] for i in experience.list_experiences(agent_id=AGENT)["items"]}
+    assert manual_disabled["experience_id"] in all_default_ids
+
 
 def test_admin_routes_filters_400_target_error_and_backward_compatibility(mem_db):
     from main import app
@@ -690,7 +709,7 @@ def test_pure_error_day_and_pure_late_feedback_day_discovery_and_extraction(mem_
     monkeypatch.setattr(
         experience,
         "get_topic_task_store",
-        lambda: SimpleNamespace(list_sdk_records=lambda **kw: []),
+        lambda: SimpleNamespace(list_sdk_records=lambda *, task_id, after_id=0, limit=500: []),
     )
 
     discovered = experience.agents_with_tasks(day)
@@ -746,6 +765,14 @@ def test_awaiting_approval_excluded_pagination_over_500_and_tail_budget_preserva
     assert len(fetched) == 650
     assert pstore.calls == 2
 
+    # TypeError from list_sdk_records must surface (no silent single-page fallback).
+    class _BrokenStore:
+        def list_sdk_records(self, *, task_id, limit=500):
+            return []
+
+    with pytest.raises(TypeError):
+        experience._fetch_all_sdk_records(_BrokenStore(), "task_broken")
+
     # 3. Long task (>6500 chars): middle exploration steps dropped, final fix + answer + feedback preserved!
     many_steps = []
     for i in range(1, 35):
@@ -784,6 +811,62 @@ def test_awaiting_approval_excluded_pagination_over_500_and_tail_budget_preserva
     # SQL block preserved; table & chart_spec omitted.
     assert "```sql" in section
     assert "张三" not in section and "chart_spec" not in section
+
+
+def test_retry_fix_pairs_same_tool_across_schema_lookup_and_preserves_pair_on_clip():
+    # Sequence: SQL fail -> schema lookup ok -> corrected SQL ok -> final call.
+    seq_records = [
+        {"seq_id": 1, "event_type": "tool.started", "data": {"tool_call_id": "sql1", "tool_name": "run_sql", "input": {"sql": "SELECT bad_col FROM orders"}}},
+        {"seq_id": 2, "event_type": "tool.completed", "data": {"tool_call_id": "sql1", "tool_name": "run_sql", "is_error": True, "output": "ERROR: Unknown column 'bad_col'"}},
+        {"seq_id": 3, "event_type": "tool.started", "data": {"tool_call_id": "meta1", "tool_name": "describe_table", "input": {"table": "orders"}}},
+        {"seq_id": 4, "event_type": "tool.completed", "data": {"tool_call_id": "meta1", "tool_name": "describe_table", "is_error": False, "output": "columns: order_id, pay_amt"}},
+        {"seq_id": 5, "event_type": "tool.started", "data": {"tool_call_id": "sql2", "tool_name": "run_sql", "input": {"sql": "SELECT SUM(pay_amt) FROM orders"}}},
+        {"seq_id": 6, "event_type": "tool.completed", "data": {"tool_call_id": "sql2", "tool_name": "run_sql", "is_error": False, "output": '{"rows": [{"sum": 100}]}'}},
+        {"seq_id": 7, "event_type": "tool.started", "data": {"tool_call_id": "fin1", "tool_name": "render_summary", "input": {"title": "final_chart_call"}}},
+        {"seq_id": 8, "event_type": "tool.completed", "data": {"tool_call_id": "fin1", "tool_name": "render_summary", "is_error": False, "output": "ok"}},
+    ]
+    steps = experience._structured_steps(seq_records)
+    assert len(steps) == 4
+    assert steps[0]["kind"] == "error" and steps[0]["tool_name"] == "run_sql"
+    assert steps[1]["kind"] == "ok" and "[重试修复]" not in steps[1]["text"]
+    assert steps[2]["kind"] == "retry_fix" and steps[2]["retry_of"] == 0 and "[重试修复]" in steps[2]["text"]
+    assert steps[3]["kind"] == "ok" and "[重试修复]" not in steps[3]["text"]
+
+    # Long trace clipping keeps the failed SQL, its same-tool retry, and the final call together.
+    long_records = []
+    for i in range(1, 20):
+        long_records.append({"seq_id": i * 2 - 1, "event_type": "tool.started", "data": {"tool_call_id": f"pre{i}", "tool_name": "list_tables", "input": {"q": f"pre_{i}_" + ("a" * 180)}}})
+        long_records.append({"seq_id": i * 2, "event_type": "tool.completed", "data": {"tool_call_id": f"pre{i}", "tool_name": "list_tables", "is_error": False, "output": f"pre_out_{i}_" + ("b" * 180)}})
+    long_records.extend([
+        {"seq_id": 501, "event_type": "tool.started", "data": {"tool_call_id": "sql_fail", "tool_name": "run_sql", "input": {"sql": "SELECT bad_col_marker FROM orders"}}},
+        {"seq_id": 502, "event_type": "tool.completed", "data": {"tool_call_id": "sql_fail", "tool_name": "run_sql", "is_error": True, "output": "ERROR: Unknown column 'bad_col_marker'"}},
+        {"seq_id": 503, "event_type": "tool.started", "data": {"tool_call_id": "schema_ok", "tool_name": "describe_table", "input": {"table": "orders_schema_lookup"}}},
+        {"seq_id": 504, "event_type": "tool.completed", "data": {"tool_call_id": "schema_ok", "tool_name": "describe_table", "is_error": False, "output": "columns: pay_amt_marker"}},
+    ])
+    for i in range(1, 16):
+        long_records.append({"seq_id": 600 + i * 2 - 1, "event_type": "tool.started", "data": {"tool_call_id": f"mid{i}", "tool_name": "read_doc", "input": {"p": f"mid_{i}_" + ("c" * 180)}}})
+        long_records.append({"seq_id": 600 + i * 2, "event_type": "tool.completed", "data": {"tool_call_id": f"mid{i}", "tool_name": "read_doc", "is_error": False, "output": f"mid_out_{i}_" + ("d" * 180)}})
+    long_records.extend([
+        {"seq_id": 901, "event_type": "tool.started", "data": {"tool_call_id": "sql_fix", "tool_name": "run_sql", "input": {"sql": "SELECT SUM(pay_amt_marker) FROM orders"}}},
+        {"seq_id": 902, "event_type": "tool.completed", "data": {"tool_call_id": "sql_fix", "tool_name": "run_sql", "is_error": False, "output": '{"rows": [{"sum": 42}]}'}},
+        {"seq_id": 903, "event_type": "tool.started", "data": {"tool_call_id": "fin_call", "tool_name": "render_summary", "input": {"title": "final_call_marker"}}},
+        {"seq_id": 904, "event_type": "tool.completed", "data": {"tool_call_id": "fin_call", "tool_name": "render_summary", "is_error": False, "output": "rendered"}},
+    ])
+    task = {
+        "task_id": "task_retry_pair",
+        "topic_id": "topic_retry_pair",
+        "task_status": "finished",
+        "feedback": "",
+        "question": "查订单总支付额",
+        "answer": "已按 pay_amt_marker 修正查询。",
+    }
+    section = experience._format_task_section(1, task, long_records)
+    assert len(section) <= experience.MAX_TASK_CHARS
+    assert "已省略" in section
+    assert "bad_col_marker" in section
+    assert "pay_amt_marker" in section and "run_sql（成功） [重试修复]" in section
+    assert "describe_table（成功） [重试修复]" not in section
+    assert "final_call_marker" in section
 
 
 def test_digest_uploads_sessions_and_existing_knowledge_snapshot(mem_db, monkeypatch):
@@ -834,7 +917,7 @@ def test_digest_uploads_sessions_and_existing_knowledge_snapshot(mem_db, monkeyp
         return {}
 
     fake_store = SimpleNamespace(
-        list_sdk_records=lambda **kw: sdk_records if kw.get("after_id", 0) == 0 else [],
+        list_sdk_records=lambda *, task_id, after_id=0, limit=500: sdk_records if after_id == 0 else [],
         create_topic=lambda **kw: {"topic_id": "topic_digest_upload"},
     )
     monkeypatch.setattr(experience, "get_topic_task_store", lambda: fake_store)
@@ -1081,7 +1164,7 @@ def test_manual_digest_by_day_reruns_scheduler_off_and_enqueue_failure(mem_db, m
         return {"accepted": True, "topic_id": kw["topic_id"], "task_id": f"dtask_{kw['topic_id']}"}
 
     fake_store = SimpleNamespace(
-        list_sdk_records=lambda **kw: [],
+        list_sdk_records=lambda *, task_id, after_id=0, limit=500: [],
         create_topic=fake_create_topic,
     )
     monkeypatch.setattr(experience, "get_topic_task_store", lambda: fake_store)
@@ -1244,7 +1327,7 @@ def test_manual_digest_by_topics_visibility_and_snapshot(
 
     fake_store = SimpleNamespace(
         get_topic=fake_get_topic,
-        list_sdk_records=lambda **kw: [],
+        list_sdk_records=lambda *, task_id, after_id=0, limit=500: [],
         create_topic=fake_create_topic,
     )
     monkeypatch.setattr(experience, "get_topic_task_store", lambda: fake_store)
@@ -1647,6 +1730,9 @@ def test_review_flow_body_search_and_catalog_visibility(store):
         updated_by="admin",
     )
     experience.update_experience(disabled_entry["experience_id"], updated_by="admin", status="disabled")
+    disabled_list = experience.list_experiences(status="disabled", agent_id=AGENT)["items"]
+    assert disabled_entry["experience_id"] in {item["experience_id"] for item in disabled_list}
+    assert disabled_entry["review_decision"] is None
     still_pending = experience.create_experience(
         title="TEST-pending-2",
         when_text="任意时",

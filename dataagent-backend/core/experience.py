@@ -347,8 +347,9 @@ def _connect():
 def _is_archived_proposal_sql(alias: str = "e") -> str:
     return (
         f"({alias}.status = 'disabled' AND ("
-        f"{alias}.review_decision = 'rejected' "
-        f"OR ({alias}.operation IN ('update', 'deprecate') AND {alias}.review_decision IN ('applied', 'retired'))"
+        f"COALESCE({alias}.review_decision, '') = 'rejected' "
+        f"OR (COALESCE({alias}.operation, '') IN ('update', 'deprecate') "
+        f"AND COALESCE({alias}.review_decision, '') IN ('applied', 'retired'))"
         f"))"
     )
 
@@ -1313,11 +1314,7 @@ def _fetch_all_sdk_records(store, task_id: str) -> list[dict[str, Any]]:
     all_records: list[dict[str, Any]] = []
     cursor = 0
     for _ in range(SDK_RECORD_MAX_PAGES):
-        try:
-            batch = store.list_sdk_records(task_id=task_id, after_id=cursor, limit=SDK_RECORD_PAGE_SIZE)
-        except TypeError:
-            # Compatibility for simple test stubs that don't accept after_id.
-            return list(store.list_sdk_records(task_id=task_id, limit=SDK_RECORD_PAGE_SIZE) or [])
+        batch = list(store.list_sdk_records(task_id=task_id, after_id=cursor, limit=SDK_RECORD_PAGE_SIZE) or [])
         if not batch:
             break
         all_records.extend(batch)
@@ -1334,7 +1331,7 @@ def _structured_steps(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Build step entries, excluding awaiting_approval/not_executed from success & retry-fix pairing."""
     steps: list[dict[str, Any]] = []
     started: dict[str, dict[str, Any]] = {}
-    had_prior_error = False
+    failed_tool_index: dict[str, int] = {}
     for record in records:
         event = str(record.get("event_type") or "")
         data = record.get("data") or {}
@@ -1349,6 +1346,7 @@ def _structured_steps(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 # Explicitly excluded from success evidence and [重试修复] pairing.
                 steps.append({
                     "kind": "not_executed",
+                    "tool_name": name,
                     "text": f"- {name}（待审批/未执行）输入：{input_text}",
                 })
                 continue
@@ -1358,33 +1356,34 @@ def _structured_steps(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             output_text = _clip(raw_output, MAX_STEP_OUTPUT_CHARS)
 
             if failed:
-                had_prior_error = True
+                failed_tool_index[name] = len(steps)
                 steps.append({
                     "kind": "error",
+                    "tool_name": name,
                     "text": (
                         f"- {name}（失败）输入：{input_text}\n"
                         f"  输出开头：{output_text}"
                     ),
                 })
             else:
-                tag = " [重试修复]" if had_prior_error else ""
-                kind = "retry_fix" if had_prior_error else "ok"
-                had_prior_error = False
+                paired_error_idx = failed_tool_index.pop(name, None)
+                tag = " [重试修复]" if paired_error_idx is not None else ""
+                kind = "retry_fix" if paired_error_idx is not None else "ok"
                 steps.append({
                     "kind": kind,
+                    "tool_name": name,
+                    "retry_of": paired_error_idx,
                     "text": (
                         f"- {name}（成功）{tag}输入：{input_text}\n"
                         f"  输出开头：{output_text}"
                     ),
                 })
         elif event == "run.retrying":
-            had_prior_error = True
             steps.append({
                 "kind": "error",
                 "text": f"- 模型调用重试：{_clip(data.get('error_message'), 200)}",
             })
         elif event == "run.failed":
-            had_prior_error = True
             steps.append({
                 "kind": "error",
                 "text": f"- 运行失败：{data.get('error_code') or ''} {_clip(data.get('detail') or data.get('message'), 400)}",
@@ -1425,14 +1424,14 @@ def _format_task_section(index: int, task: dict[str, Any], records: list[dict[st
     if len(full) <= MAX_TASK_CHARS:
         return full
 
-    # Identify protected indices: last retry_fix (and its preceding error), or last error + last real step.
+    # Identify protected indices: last retry_fix (and its paired failed call), or last error + last real step.
     protected: set[int] = set()
     last_fix_idx = max((i for i, s in enumerate(steps) if s["kind"] == "retry_fix"), default=-1)
     if last_fix_idx >= 0:
         protected.add(last_fix_idx)
-        prev_err = max((i for i in range(last_fix_idx) if steps[i]["kind"] == "error"), default=-1)
-        if prev_err >= 0:
-            protected.add(prev_err)
+        paired_err = steps[last_fix_idx].get("retry_of")
+        if isinstance(paired_err, int) and 0 <= paired_err < last_fix_idx:
+            protected.add(paired_err)
     else:
         last_err = max((i for i, s in enumerate(steps) if s["kind"] == "error"), default=-1)
         if last_err >= 0:

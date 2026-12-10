@@ -109,19 +109,28 @@ describe('Knowledge management page', () => {
     expect(textarea.attributes('placeholder')).not.toContain('不要写业务口径定义')
 
     const longBody = '口'.repeat(3000)
-    drawer.vm.form = { title: '长口径文档', when_text: '查销售额时', body: longBody, target: 'global' }
+    drawer.vm.form = {
+      title: '长口径文档',
+      when_text: '查销售额时',
+      body: longBody,
+      domain: '交易',
+      canonical_subject: '销售额',
+      target: 'global'
+    }
     await flushPromises()
     await drawer.vm.save()
     expect(api.createExperience).toHaveBeenCalledWith({
       title: '长口径文档',
       when_text: '查销售额时',
       body: longBody,
+      domain: '交易',
+      canonical_subject: '销售额',
       scope: 'global',
       agent_id: null
     })
   })
 
-  it('rejects manual body over 20000 chars and digest body over 500 chars', async () => {
+  it('rejects manual body over 20000 chars, allows digest body up to 1200 chars, and rejects over 1200 chars', async () => {
     const wrapper = await mountPage()
     wrapper.vm.openDrawer(null, true)
     await flushPromises()
@@ -134,15 +143,23 @@ describe('Knowledge management page', () => {
     await vi.waitFor(() => expect(drawer.text()).toContain('最多 20000 字'))
 
     const pendingWrapper = await mountPage({ status: 'pending' })
-    pendingWrapper.vm.reviewForm.body = '长'.repeat(501)
+    pendingWrapper.vm.reviewForm.body = '长'.repeat(700)
+    await flushPromises()
+    await pendingWrapper.vm.savePending()
+    expect(api.updateExperience).toHaveBeenCalledWith('e1', expect.objectContaining({
+      body: '长'.repeat(700)
+    }))
+
+    api.updateExperience.mockClear()
+    pendingWrapper.vm.reviewForm.body = '长'.repeat(1201)
     await flushPromises()
     await pendingWrapper.vm.approve()
     expect(api.updateExperience).not.toHaveBeenCalled()
     await flushPromises()
-    await vi.waitFor(() => expect(pendingWrapper.text()).toContain('最多 500 字'))
+    await vi.waitFor(() => expect(pendingWrapper.text()).toContain('最多 1200 字'))
   })
 
-  it('reviews pending digest knowledge: editable in place, approvable, ignorable, and shows sources only for digest', async () => {
+  it('reviews pending digest knowledge: editable in place with domain/subject, approvable, ignorable, and shows sources only for digest', async () => {
     const wrapper = await mountPage({ status: 'pending' })
     expect(wrapper.find('.review-queue').text()).toContain('确认关联键')
     expect(wrapper.vm.reviewForm.target).toBe('a')
@@ -158,26 +175,44 @@ describe('Knowledge management page', () => {
     expect(push).toHaveBeenLastCalledWith({ path: '/chat', query: { agent_id: 'a', topic_id: 'widget-source' } })
     expect(wrapper.find('.entry-sources').text()).toContain('来源摘要')
 
-    // Save edits while staying pending
-    wrapper.vm.reviewForm = { title: '修订草稿', when_text: '修订场景', body: '修订正文', target: 'a' }
+    // Save edits while staying pending (including domain & canonical_subject)
+    wrapper.vm.reviewForm = {
+      title: '修订草稿',
+      when_text: '修订场景',
+      body: '修订正文',
+      domain: '交易',
+      canonical_subject: '订单',
+      target: 'a'
+    }
     await flushPromises()
     await wrapper.vm.savePending()
     expect(api.updateExperience).toHaveBeenCalledWith('e1', {
       title: '修订草稿',
       when_text: '修订场景',
       body: '修订正文',
+      domain: '交易',
+      canonical_subject: '订单',
       scope: 'agent',
       agent_id: 'a'
     })
 
-    // Approve into active
-    wrapper.vm.reviewForm = { title: '修订标题', when_text: '修订条件', body: '修订内容', target: 'global' }
+    // Approve into active (clearing domain/subject sends null)
+    wrapper.vm.reviewForm = {
+      title: '修订标题',
+      when_text: '修订条件',
+      body: '修订内容',
+      domain: '   ',
+      canonical_subject: '',
+      target: 'global'
+    }
     await flushPromises()
     await wrapper.vm.approve()
     expect(api.updateExperience).toHaveBeenLastCalledWith('e1', {
       title: '修订标题',
       when_text: '修订条件',
       body: '修订内容',
+      domain: null,
+      canonical_subject: null,
       scope: 'global',
       agent_id: null,
       status: 'active'
@@ -188,6 +223,123 @@ describe('Knowledge management page', () => {
     expect(api.updateExperience).toHaveBeenLastCalledWith('e1', { status: 'disabled' })
     await wrapper.vm.changeStatus({ ...digestCandidate, status: 'disabled' }, 'active')
     expect(api.updateExperience).toHaveBeenLastCalledWith('e1', { status: 'active' })
+  })
+
+  it('shows operation badge, target entry, evidence/verified_by, and operation-specific approve actions for add/update/deprecate proposals', async () => {
+    const addProposal = {
+      ...digestCandidate,
+      experience_id: 'p_add',
+      operation: 'add',
+      domain: '交易',
+      canonical_subject: '订单',
+      verified_by: 'tool',
+      meta: { verified_by: 'tool', evidence: 'SHOW CREATE TABLE 实测确认' }
+    }
+    const updateProposal = {
+      ...digestCandidate,
+      experience_id: 'p_upd',
+      operation: 'update',
+      title: '新版 GMV 口径',
+      when_text: '计算电商 GMV 时',
+      body: '排除测试单与取消单，不扣退款。',
+      domain: '交易',
+      canonical_subject: 'GMV',
+      verified_by: 'user',
+      meta: { verified_by: 'user', evidence: '用户明确确认不扣退款' },
+      target_experience_id: 't_gmv',
+      target_item: {
+        experience_id: 't_gmv',
+        title: '旧版 GMV 口径',
+        when_text: '统计 GMV 时',
+        body: '旧口径正文：包含全部订单。',
+        scope: 'agent',
+        agent_id: 'a',
+        status: 'active',
+        domain: '交易',
+        canonical_subject: 'GMV'
+      }
+    }
+    const deprecateProposal = {
+      ...digestCandidate,
+      experience_id: 'p_dep',
+      operation: 'deprecate',
+      title: '废弃旧表口径',
+      when_text: '旧表已下线',
+      body: 'dws_old_order 表已废弃，请停止使用。',
+      verified_by: 'authoritative_doc',
+      meta: { verified_by: 'authoritative_doc', evidence: '数仓下线公告确认' },
+      target_experience_id: 't_old',
+      target_item: {
+        experience_id: 't_old',
+        title: '旧表查询规则',
+        when_text: '查询历史订单时',
+        body: '查 dws_old_order 表。',
+        scope: 'agent',
+        agent_id: 'a',
+        status: 'active',
+        domain: '交易',
+        canonical_subject: '订单'
+      }
+    }
+    api.listExperiences.mockResolvedValue(response([addProposal, updateProposal, deprecateProposal]))
+
+    const wrapper = await mountPage({ status: 'pending' })
+    const queueText = wrapper.find('.review-queue').text()
+    expect(queueText).toContain('新增')
+    expect(queueText).toContain('更新')
+    expect(queueText).toContain('停用')
+
+    // 1. Add proposal
+    expect(wrapper.find('.review-editor').text()).toContain('新增')
+    expect(wrapper.find('.review-editor').text()).toContain('工具实测')
+    expect(wrapper.find('.review-editor').text()).toContain('SHOW CREATE TABLE 实测确认')
+    expect(wrapper.find('.review-actions-right').text()).toContain('通过并生效')
+    expect(wrapper.vm.reviewForm.domain).toBe('交易')
+    expect(wrapper.vm.reviewForm.canonical_subject).toBe('订单')
+
+    // 2. Update proposal shows current target alongside proposed form and approves with 通过并更新
+    wrapper.vm.selectCandidate(updateProposal)
+    await flushPromises()
+    const updText = wrapper.find('.review-editor').text()
+    expect(updText).toContain('更新')
+    expect(updText).toContain('当前生效条目（将被更新）')
+    expect(updText).toContain('旧版 GMV 口径')
+    expect(updText).toContain('旧口径正文：包含全部订单。')
+    expect(updText).toContain('用户确认')
+    expect(updText).toContain('用户明确确认不扣退款')
+    expect(wrapper.find('.review-actions-right').text()).toContain('通过并更新')
+    expect(wrapper.find('.review-actions-right').text()).toContain('保存修改')
+    await wrapper.vm.approve()
+    expect(api.updateExperience).toHaveBeenLastCalledWith('p_upd', {
+      title: '新版 GMV 口径',
+      when_text: '计算电商 GMV 时',
+      body: '排除测试单与取消单，不扣退款。',
+      domain: '交易',
+      canonical_subject: 'GMV',
+      scope: 'agent',
+      agent_id: 'a',
+      status: 'active'
+    })
+
+    // 3. Deprecate proposal shows target + reason, hides 保存修改, and retires target via 通过并停用目标
+    wrapper.vm.selectCandidate(deprecateProposal)
+    await flushPromises()
+    const depText = wrapper.find('.review-editor').text()
+    expect(depText).toContain('停用')
+    expect(depText).toContain('目标条目（将被停用）')
+    expect(depText).toContain('旧表查询规则')
+    expect(depText).toContain('查 dws_old_order 表。')
+    expect(depText).toContain('停用原因')
+    expect(depText).toContain('dws_old_order 表已废弃，请停止使用。')
+    expect(depText).toContain('权威文档')
+    expect(depText).toContain('数仓下线公告确认')
+    expect(wrapper.find('.review-actions-right').text()).not.toContain('保存修改')
+    expect(wrapper.find('.review-actions-right').text()).toContain('通过并停用目标')
+    await wrapper.vm.approve()
+    expect(api.updateExperience).toHaveBeenLastCalledWith('p_dep', {
+      review_decision: 'retired',
+      status: 'disabled'
+    })
   })
 
   it('hides ExperienceSources for manual entries and shows it for digest entries in drawer', async () => {
@@ -313,7 +465,7 @@ describe('Knowledge management page', () => {
     expect(wrapper.text()).toContain('总结会话本身不可再总结')
   })
 
-  it('exports digest evaluation JSON from the knowledge page', async () => {
+  it('opens a date-range picker for evaluation export and passes selected from/to', async () => {
     const createObjectURL = vi.fn(() => 'blob:eval-export')
     const revokeObjectURL = vi.fn()
     const origCreate = URL.createObjectURL
@@ -323,12 +475,27 @@ describe('Knowledge management page', () => {
     const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
     try {
       const wrapper = await mountPage({ agent_id: 'a' })
+      // Clicking 导出评估 opens the picker dialog with default range instead of exporting immediately.
+      const exportBtn = wrapper.findAll('.head-actions button').find(btn => btn.text().includes('导出评估'))
+      expect(exportBtn).toBeTruthy()
+      await exportBtn.trigger('click')
+      await flushPromises()
+      expect(wrapper.vm.exportDialogOpen).toBe(true)
+      expect(wrapper.vm.exportDateRange).toHaveLength(2)
+      expect(wrapper.vm.exportDateRange[0]).toMatch(/^\d{4}-\d{2}-\d{2}$/)
+      expect(wrapper.vm.exportDateRange[1]).toMatch(/^\d{4}-\d{2}-\d{2}$/)
+      expect(api.exportExperienceDigestRuns).not.toHaveBeenCalled()
+
+      // Choose custom range and confirm export.
+      wrapper.vm.exportDateRange = ['2026-11-01', '2026-11-15']
+      await flushPromises()
       await wrapper.vm.exportDigestRuns()
-      expect(api.exportExperienceDigestRuns).toHaveBeenCalledWith(expect.objectContaining({
-        from: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
-        to: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
+      expect(api.exportExperienceDigestRuns).toHaveBeenCalledWith({
+        from: '2026-11-01',
+        to: '2026-11-15',
         agent_id: 'a'
-      }))
+      })
+      expect(wrapper.vm.exportDialogOpen).toBe(false)
       expect(createObjectURL).toHaveBeenCalledTimes(1)
       expect(clickSpy).toHaveBeenCalledTimes(1)
       expect(revokeObjectURL).toHaveBeenCalledWith('blob:eval-export')

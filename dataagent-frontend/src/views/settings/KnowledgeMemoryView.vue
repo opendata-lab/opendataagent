@@ -6,7 +6,7 @@
         <p class="muted">管理员添加的知识立即生效；每日总结提炼的候选需审核后生效。</p>
       </div>
       <div class="head-actions">
-        <el-button :loading="exporting" :disabled="exporting" @click="exportDigestRuns">导出评估</el-button>
+        <el-button :disabled="exporting" @click="openExportDialog">导出评估</el-button>
         <el-button @click="openManualDigestDialog">手动总结</el-button>
         <el-button type="primary" @click="openDrawer(null, true)">新增知识</el-button>
       </div>
@@ -40,17 +40,81 @@
             :aria-current="selectedId === item.experience_id ? 'true' : undefined"
             @click="selectCandidate(item)"
           >
-            <strong>{{ item.title }}</strong>
+            <div class="queue-item-head">
+              <el-tag size="small" :type="operationMeta(item.operation).tagType">
+                {{ operationMeta(item.operation).label }}
+              </el-tag>
+              <strong>{{ item.title }}</strong>
+            </div>
             <span>{{ scopeName(item) }} · {{ formatDate(item.created_at) }}</span>
           </button>
         </aside>
-        <div v-if="selected" class="review-editor" :key="selectedId">
+        <div v-if="selected" class="review-editor" :class="{ 'is-compare': selectedOperation === 'update' }" :key="selectedId">
+          <div class="proposal-head">
+            <el-tag :type="selectedOpMeta.tagType">{{ selectedOpMeta.label }}</el-tag>
+            <el-tag v-if="selectedVerifiedBy" type="info" effect="plain">
+              验证来源：{{ formatVerifiedBy(selectedVerifiedBy) }}
+            </el-tag>
+          </div>
+          <div v-if="selectedOperation === 'update'" class="proposal-compare">
+            <section class="target-entry-card" aria-label="目标条目">
+              <h3>当前生效条目（将被更新）</h3>
+              <template v-if="selected.target_item">
+                <div class="target-title">{{ selected.target_item.title }}</div>
+                <p v-if="selected.target_item.domain || selected.target_item.canonical_subject" class="target-taxonomy muted">
+                  {{ [selected.target_item.domain, selected.target_item.canonical_subject].filter(Boolean).join(' / ') }}
+                </p>
+                <div class="target-label">适用场景</div>
+                <p class="target-text">{{ selected.target_item.when_text || '尚未填写' }}</p>
+                <div class="target-label">内容</div>
+                <p class="target-text">{{ selected.target_item.body }}</p>
+              </template>
+              <el-alert v-else type="warning" :closable="false" title="未找到目标条目，可能已被删除" />
+            </section>
+            <section class="proposal-form-pane" aria-label="提案新内容">
+              <h3>提案新内容</h3>
+              <ExperienceFields
+                ref="reviewFields"
+                v-model="reviewForm"
+                :agents="agents"
+                :source="selected.source || 'digest'"
+              />
+            </section>
+          </div>
+          <div v-else-if="selectedOperation === 'deprecate'" class="proposal-deprecate">
+            <section class="target-entry-card is-deprecate" aria-label="目标条目">
+              <h3>目标条目（将被停用）</h3>
+              <template v-if="selected.target_item">
+                <div class="target-title">{{ selected.target_item.title }}</div>
+                <p v-if="selected.target_item.domain || selected.target_item.canonical_subject" class="target-taxonomy muted">
+                  {{ [selected.target_item.domain, selected.target_item.canonical_subject].filter(Boolean).join(' / ') }}
+                </p>
+                <div class="target-label">适用场景</div>
+                <p class="target-text">{{ selected.target_item.when_text || '尚未填写' }}</p>
+                <div class="target-label">内容</div>
+                <p class="target-text">{{ selected.target_item.body }}</p>
+              </template>
+              <el-alert v-else type="warning" :closable="false" title="未找到目标条目，可能已被删除" />
+            </section>
+            <section class="deprecate-reason-card" aria-label="停用原因">
+              <h3>停用原因</h3>
+              <div class="target-title">{{ selected.title }}</div>
+              <p v-if="selected.when_text" class="target-taxonomy muted">{{ selected.when_text }}</p>
+              <p class="target-text">{{ selected.body }}</p>
+            </section>
+          </div>
           <ExperienceFields
+            v-else
             ref="reviewFields"
             v-model="reviewForm"
             :agents="agents"
             :source="selected.source || 'digest'"
           />
+          <section v-if="selectedEvidence || selectedVerifiedBy" class="proposal-evidence" aria-label="验证证据">
+            <h3>验证依据</h3>
+            <p v-if="selectedVerifiedBy" class="muted">验证来源：{{ formatVerifiedBy(selectedVerifiedBy) }}</p>
+            <p v-if="selectedEvidence" class="target-text">{{ selectedEvidence }}</p>
+          </section>
           <ExperienceSources :item="selected" :digest-agent-id="digestAgentId" />
           <div class="review-actions">
             <div>
@@ -58,8 +122,14 @@
               <el-button link type="danger" :disabled="acting" @click="remove(selected)">删除</el-button>
             </div>
             <div class="review-actions-right">
-              <el-button :disabled="acting" @click="savePending">保存修改</el-button>
-              <el-button type="primary" :loading="acting" @click="approve">通过并生效</el-button>
+              <el-button v-if="selectedOperation !== 'deprecate'" :disabled="acting" @click="savePending">保存修改</el-button>
+              <el-button
+                :type="selectedOperation === 'deprecate' ? 'danger' : 'primary'"
+                :loading="acting"
+                @click="approve"
+              >
+                {{ selectedOpMeta.approveLabel }}
+              </el-button>
             </div>
           </div>
         </div>
@@ -218,6 +288,38 @@
         </el-button>
       </template>
     </el-dialog>
+    <el-dialog
+      v-model="exportDialogOpen"
+      title="导出评估"
+      width="420px"
+      destroy-on-close
+    >
+      <el-form label-position="top" @submit.prevent>
+        <el-form-item label="日期范围">
+          <el-date-picker
+            v-model="exportDateRange"
+            type="daterange"
+            value-format="YYYY-MM-DD"
+            range-separator="至"
+            start-placeholder="开始日期"
+            end-placeholder="结束日期"
+            :clearable="false"
+            style="width: 100%"
+          />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="exportDialogOpen = false">取消</el-button>
+        <el-button
+          type="primary"
+          :loading="exporting"
+          :disabled="exporting || !canSubmitExport"
+          @click="exportDigestRuns"
+        >
+          导出 JSON
+        </el-button>
+      </template>
+    </el-dialog>
   </section>
 </template>
 <script setup>
@@ -242,6 +344,25 @@ import {
 import { pendingKnowledgeCount, refreshPendingKnowledgeCount } from '@/composables/experienceCounts'
 
 const ALL_ASSISTANTS_VALUE = '__all__'
+const OPERATION_META = Object.freeze({
+  add: { label: '新增', tagType: 'success', approveLabel: '通过并生效' },
+  update: { label: '更新', tagType: 'warning', approveLabel: '通过并更新' },
+  deprecate: { label: '停用', tagType: 'danger', approveLabel: '通过并停用目标' }
+})
+const VERIFIED_BY_LABELS = Object.freeze({
+  tool: '工具实测',
+  user: '用户确认',
+  authoritative_doc: '权威文档',
+  both: '工具与用户确认'
+})
+
+function operationMeta(op) {
+  return OPERATION_META[op] || OPERATION_META.add
+}
+
+function formatVerifiedBy(value) {
+  return VERIFIED_BY_LABELS[value] || value || ''
+}
 
 const route = useRoute()
 const router = useRouter()
@@ -279,9 +400,25 @@ const digestAgentTarget = ref('')
 const digestTopicsInput = ref('')
 const digestSubmitting = ref(false)
 const digestResult = ref(null)
+const exportDialogOpen = ref(false)
+const exportDateRange = ref([])
 const exporting = ref(false)
 
 const selected = computed(() => items.value.find(item => item.experience_id === selectedId.value))
+const selectedOperation = computed(() => {
+  const op = selected.value?.operation
+  return op && OPERATION_META[op] ? op : 'add'
+})
+const selectedOpMeta = computed(() => operationMeta(selectedOperation.value))
+const selectedVerifiedBy = computed(() => selected.value?.verified_by || selected.value?.meta?.verified_by || '')
+const selectedEvidence = computed(() => String(selected.value?.meta?.evidence || '').trim())
+const canSubmitExport = computed(() => (
+  Array.isArray(exportDateRange.value)
+  && exportDateRange.value.length === 2
+  && Boolean(exportDateRange.value[0])
+  && Boolean(exportDateRange.value[1])
+  && exportDateRange.value[0] <= exportDateRange.value[1]
+))
 const digestSelectableAgents = computed(() => {
   const excluded = digestAgentId.value || DIGEST_AGENT_ID
   return agents.value.filter(a => a.agent_id && a.agent_id !== excluded)
@@ -360,11 +497,21 @@ async function submitManualDigest() {
   }
 }
 
+function openExportDialog() {
+  const { from, to } = defaultExportDateRange()
+  exportDateRange.value = [from, to]
+  exportDialogOpen.value = true
+}
+
 async function exportDigestRuns() {
   if (exporting.value) return
+  const fallback = defaultExportDateRange()
+  const [from, to] = Array.isArray(exportDateRange.value) && exportDateRange.value.length === 2
+    ? exportDateRange.value
+    : [fallback.from, fallback.to]
+  if (!from || !to || from > to) return
   exporting.value = true
   try {
-    const { from, to } = defaultExportDateRange()
     const params = { from, to }
     if (target.value && target.value !== 'global') {
       params.agent_id = target.value
@@ -379,6 +526,7 @@ async function exportDigestRuns() {
     link.click()
     link.remove()
     URL.revokeObjectURL(url)
+    exportDialogOpen.value = false
     ElMessage.success('已导出评估数据')
   } catch (error) {
     if (!error?.__odwNotified) ElMessage.error(error?.message || '导出失败，请重试')
@@ -451,13 +599,16 @@ async function changeStatus(item, nextStatus, fields = {}) {
   try {
     await dataagentApi.updateExperience(item.experience_id, { ...fields, status: nextStatus })
     drawerOpen.value = false
-    ElMessage.success(
-      nextStatus === 'active'
-        ? '已生效，下一次任务开始使用'
+    const successMessage = fields.review_decision === 'retired'
+      ? '已停用目标知识'
+      : nextStatus === 'active'
+        ? item.operation === 'update' && item.status === 'pending'
+          ? '已更新目标知识，下一次任务开始使用'
+          : '已生效，下一次任务开始使用'
         : item.status === 'pending'
-          ? '已忽略，可在已停用中恢复'
+          ? '已忽略'
           : '已停用'
-    )
+    ElMessage.success(successMessage)
     await reloadAfterAction()
   } catch (error) {
     if (!error?.__odwNotified) ElMessage.error(error?.message || '操作失败，请重试')
@@ -467,7 +618,7 @@ async function changeStatus(item, nextStatus, fields = {}) {
 }
 
 async function savePending() {
-  if (acting.value || !selected.value || !await reviewFields.value.validate()) return
+  if (acting.value || !selected.value || selectedOperation.value === 'deprecate' || !await reviewFields.value?.validate()) return
   acting.value = true
   try {
     await dataagentApi.updateExperience(selected.value.experience_id, entryPayload(reviewForm.value))
@@ -481,7 +632,12 @@ async function savePending() {
 }
 
 async function approve() {
-  if (!selected.value || !await reviewFields.value.validate()) return
+  if (!selected.value) return
+  if (selectedOperation.value === 'deprecate') {
+    await changeStatus(selected.value, 'disabled', { review_decision: 'retired' })
+    return
+  }
+  if (!await reviewFields.value?.validate()) return
   await changeStatus(selected.value, 'active', entryPayload(reviewForm.value))
 }
 
@@ -566,11 +722,26 @@ h1 { font-size: 18px; line-height: 1.4; margin: 0 0 4px; font-weight: 600; }
 .review-queue button:hover { background: #f4f7fb; }
 .review-queue button[aria-current] { background: #eff6ff; }
 .review-queue strong { display: block; font-size: 13px; line-height: 1.6; font-weight: 500; overflow-wrap: anywhere; }
-.review-queue span { display: block; color: #64748b; font-size: 12px; margin-top: 5px; }
+.review-queue button > span { display: block; color: #64748b; font-size: 12px; margin-top: 5px; }
+.queue-item-head { display: flex; align-items: flex-start; gap: 6px; }
+.queue-item-head .el-tag { flex-shrink: 0; margin-top: 2px; }
 .review-editor { padding: 24px; max-width: 820px; min-width: 0; }
+.review-editor.is-compare { max-width: 1120px; }
+.proposal-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+.proposal-compare { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 20px; align-items: start; }
+.proposal-deprecate { display: grid; gap: 16px; }
+.target-entry-card, .deprecate-reason-card, .proposal-evidence { border: 1px solid #e2e8f0; border-radius: 6px; background: #f8fafc; padding: 14px 16px; }
+.target-entry-card.is-deprecate { border-color: #fecaca; background: #fef2f2; }
+.proposal-evidence { margin-top: 16px; }
+.target-entry-card h3, .deprecate-reason-card h3, .proposal-form-pane h3, .proposal-evidence h3 { margin: 0 0 10px; font-size: 13px; font-weight: 600; color: #334155; }
+.target-title { font-size: 14px; font-weight: 600; color: #0f172a; margin-bottom: 6px; overflow-wrap: anywhere; }
+.target-taxonomy { margin: 0 0 8px; font-size: 12px; }
+.target-label { font-size: 12px; font-weight: 500; color: #64748b; margin-top: 10px; }
+.target-text { margin: 4px 0 0; font-size: 13px; line-height: 1.65; color: #1f2d3d; white-space: pre-wrap; overflow-wrap: anywhere; }
 .review-actions { display: flex; gap: 12px; flex-wrap: wrap; justify-content: space-between; border-top: 1px solid #eef2f8; padding-top: 16px; margin-top: 24px; }
 .review-actions-right { display: flex; gap: 8px; }
 .el-pagination { margin-top: 16px; justify-content: flex-end; }
 button:focus-visible { outline: 2px solid #2563eb; outline-offset: -2px; }
+@media (max-width: 1100px) { .proposal-compare { grid-template-columns: 1fr; } }
 @media (max-width: 850px) { .review-layout { grid-template-columns: 1fr; } .review-queue { border-right: 0; max-height: 240px; overflow: auto; border-bottom: 1px solid #dbe3ef; } .review-editor { padding: 16px; } .filters .el-input { width: 100%; } }
 </style>

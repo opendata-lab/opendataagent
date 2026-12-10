@@ -19,6 +19,8 @@
       <dl>
         <dt>来源</dt><dd>{{ sourceLabel }}</dd>
         <dt>作用于</dt><dd>{{ scopeName }}</dd>
+        <template v-if="item.domain"><dt>业务域</dt><dd>{{ item.domain }}</dd></template>
+        <template v-if="item.canonical_subject"><dt>业务对象</dt><dd>{{ item.canonical_subject }}</dd></template>
         <dt>最近修改</dt><dd>{{ item.updated_by }} · {{ formatTime(item.updated_at) }}</dd>
       </dl>
     </template>
