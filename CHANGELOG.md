@@ -4,7 +4,7 @@
 
 ## [Unreleased]
 
-对话组件包 `@opendataagent/agent-conversation` 与应用同版本发布（0.6.1）。
+对话组件包 `@opendataagent/agent-conversation` 与应用同版本发布（0.6.2）。
 
 ### Added
 
