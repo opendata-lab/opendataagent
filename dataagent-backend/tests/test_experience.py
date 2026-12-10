@@ -2169,3 +2169,29 @@ def test_entries_from_before_history_get_a_baseline_on_first_change(mem_db):
     assert versions[1]["body"] == "升级前的正文"
     assert experience.delete_experience(e["experience_id"])
     assert _versions(e["experience_id"]) == []
+
+
+def test_whole_batch_drops_are_logged(mem_db, monkeypatch, tmp_path, caplog):
+    # No candidates file, an unexpected JSON shape, and more than MAX_CANDIDATES each leave a reason in the log.
+    from core import topic_files
+
+    out = tmp_path / "candidates.json"
+    monkeypatch.setattr(topic_files, "safe_workspace_file", lambda tid, rel: out)
+    monkeypatch.setattr(
+        experience,
+        "get_topic_task_store",
+        lambda: SimpleNamespace(
+            get_topic=lambda tid: {"topic_id": tid, "agent_id": experience.DIGEST_AGENT_ID, "digest_target_agent_id": AGENT}
+        ),
+    )
+    with caplog.at_level("WARNING", logger="core.experience"):
+        assert experience.collect_candidates("t_missing", "k1") == 0
+        out.write_text(json.dumps({"items": []}), encoding="utf-8")
+        assert experience.collect_candidates("t_shape", "k2") == 0
+        many = [_sample_candidate(claim_key=f"claim_{i}", body=f"正文 {i}") for i in range(experience.MAX_CANDIDATES + 2)]
+        out.write_text(json.dumps(many, ensure_ascii=False), encoding="utf-8")
+        assert experience.collect_candidates("t_many", "k3") == experience.MAX_CANDIDATES
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("no_candidates_file" in m and "t_missing" in m for m in messages)
+    assert any("unexpected_shape" in m and "payload=dict" in m and "'items'" in m for m in messages)
+    assert any("over_limit" in m and f"candidates={experience.MAX_CANDIDATES + 2}" in m for m in messages)

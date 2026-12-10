@@ -2251,7 +2251,10 @@ def collect_candidates(topic_id: str, task_id: str) -> int:
         return 0
     try:
         path = safe_workspace_file(topic_id, CANDIDATES_FILE)
-        payload = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+        if not path.exists():
+            logger.warning("experience.digest.no_candidates_file topic_id=%s task_id=%s file=%s", topic_id, task_id, CANDIDATES_FILE)
+            return 0
+        payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         logger.warning("experience.digest.unreadable topic_id=%s task_id=%s", topic_id, task_id, exc_info=True)
         return 0
@@ -2261,7 +2264,18 @@ def collect_candidates(topic_id: str, task_id: str) -> int:
         logger.warning("experience.digest.missing_target_agent topic_id=%s task_id=%s", topic_id, task_id)
         return 0
 
-    raw_items = items if isinstance(items, list) else []
+    if not isinstance(items, list):
+        logger.warning(
+            "experience.digest.unexpected_shape topic_id=%s task_id=%s payload=%s keys=%s (want a list or {\"candidates\": [...]})",
+            topic_id, task_id, type(payload).__name__, sorted(payload)[:10] if isinstance(payload, dict) else None,
+        )
+        return 0
+    raw_items = items
+    if len(raw_items) > MAX_CANDIDATES:
+        logger.warning(
+            "experience.digest.over_limit topic_id=%s task_id=%s candidates=%s kept_first=%s",
+            topic_id, task_id, len(raw_items), MAX_CANDIDATES,
+        )
     pending_keys, active_keys = _existing_dedup_keys(target_agent)
     stored = 0
     def skip(index: int, reason: str) -> None:
