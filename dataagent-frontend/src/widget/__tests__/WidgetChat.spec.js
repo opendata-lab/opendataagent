@@ -1431,4 +1431,129 @@ describe('WidgetChat unified conversation', () => {
     expect(convText(wrapper)).toContain('演示提问')
     expect(warn).toHaveBeenCalled()
   })
+
+  describe('inline history sidebar breakpoint behavior', () => {
+    const stubContainerWidth = (initialWidth) => {
+      let currentWidth = initialWidth
+      let callback = null
+      vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(() => ({
+        width: currentWidth, height: 600, top: 0, left: 0, right: currentWidth, bottom: 600, x: 0, y: 0, toJSON: () => ({})
+      }))
+      const OrigResizeObserver = globalThis.ResizeObserver
+      globalThis.ResizeObserver = class {
+        constructor(cb) { callback = cb }
+        observe() {}
+        disconnect() { callback = null }
+      }
+      return {
+        resize: async (nextWidth) => {
+          currentWidth = nextWidth
+          callback?.([{ borderBoxSize: [{ inlineSize: nextWidth }], contentRect: { width: nextWidth } }])
+          await nextTick()
+        },
+        restore: () => { globalThis.ResizeObserver = OrigResizeObserver }
+      }
+    }
+
+    it('starts collapsed in narrow inline (440px and 600px) and collapses after selecting topic, clicking mask, or starting a new conversation', async () => {
+      const obs = stubContainerWidth(440)
+      try {
+        const { wrapper, state } = mountChat({ config: { displayMode: 'inline' } })
+        await settle(false)
+
+        expect(wrapper.find('.query-workbench').classes()).toContain('is-narrow-inline')
+        expect(wrapper.find('.query-sidebar').exists()).toBe(false)
+        expect(wrapper.find('.query-sidebar-backdrop').exists()).toBe(false)
+        expect(convEl(wrapper)).toBeTruthy()
+        const toggle = wrapper.get('[data-testid="inline-history-toggle"]')
+        expect(toggle.attributes('aria-expanded')).toBe('false')
+
+        await toggle.trigger('click')
+        expect(wrapper.find('.query-sidebar').exists()).toBe(true)
+        expect(wrapper.find('.query-sidebar-backdrop').exists()).toBe(true)
+        expect(toggle.attributes('aria-expanded')).toBe('true')
+        expect(state.track).toHaveBeenCalledWith('history_open')
+        expect(wrapper.emitted('event')).toContainEqual([{ name: 'history:open' }])
+
+        await wrapper.get('[data-testid="history-topic-topic-2"]').trigger('click')
+        await settle(false)
+        expect(state.topicId).toBe('topic-2')
+        expect(wrapper.find('.query-sidebar').exists()).toBe(false)
+        expect(wrapper.find('.query-sidebar-backdrop').exists()).toBe(false)
+
+        await toggle.trigger('click')
+        await wrapper.get('.query-sidebar-backdrop').trigger('click')
+        expect(state.topicId).toBe('topic-2')
+        expect(wrapper.find('.query-sidebar').exists()).toBe(false)
+
+        await toggle.trigger('click')
+        await wrapper.get('[data-testid="new-conversation"]').trigger('click')
+        await settle(false)
+        expect(state.topicId).toBeNull()
+        expect(wrapper.find('.query-sidebar').exists()).toBe(false)
+
+        await obs.resize(600)
+        const boundary = mountChat({ config: { displayMode: 'inline' } })
+        await settle(false)
+        expect(boundary.wrapper.find('.query-sidebar').exists()).toBe(false)
+        expect(boundary.wrapper.find('[data-testid="inline-history-toggle"]').exists()).toBe(true)
+      } finally { obs.restore() }
+    })
+
+    it('hides the narrow inline history toggle and sidebar when login is required', async () => {
+      const obs = stubContainerWidth(440)
+      try {
+        const { wrapper } = mountChat({
+          config: { displayMode: 'inline', userId: '', headers: { 'X-DataAgent-Client': 'widget', 'X-DataAgent-Website-Id': 'demo' } }
+        })
+        await flushPromises()
+        expect(wrapper.find('[data-testid="widget-login-required"]').exists()).toBe(true)
+        expect(wrapper.find('[data-testid="inline-history-toggle"]').exists()).toBe(false)
+        expect(wrapper.find('.query-sidebar').exists()).toBe(false)
+      } finally { obs.restore() }
+    })
+
+    it('keeps wide inline (>600px) sidebar always visible and transitions dynamically across 600px', async () => {
+      const obs = stubContainerWidth(800)
+      try {
+        const { wrapper, state } = mountChat({ config: { displayMode: 'inline' } })
+        await settle(false)
+        expect(wrapper.find('.query-sidebar').exists()).toBe(true)
+        expect(wrapper.find('[data-testid="inline-history-toggle"]').exists()).toBe(false)
+
+        await wrapper.get('[data-testid="history-topic-topic-2"]').trigger('click')
+        await settle(false)
+        expect(state.topicId).toBe('topic-2')
+        expect(wrapper.find('.query-sidebar').exists()).toBe(true)
+
+        await obs.resize(440)
+        expect(wrapper.find('.query-sidebar').exists()).toBe(false)
+        expect(wrapper.find('[data-testid="inline-history-toggle"]').exists()).toBe(true)
+
+        await obs.resize(800)
+        expect(wrapper.find('.query-sidebar').exists()).toBe(true)
+        expect(wrapper.find('[data-testid="inline-history-toggle"]').exists()).toBe(false)
+      } finally { obs.restore() }
+    })
+
+    it('keeps floating panel history drawer unchanged and never renders the inline history toggle', async () => {
+      const obs = stubContainerWidth(440)
+      try {
+        const { wrapper, state } = mountChat({ config: { displayMode: 'floating' } })
+        await settle(false)
+        expect(wrapper.find('[data-testid="inline-history-toggle"]').exists()).toBe(false)
+        expect(wrapper.find('.query-sidebar').exists()).toBe(false)
+
+        state.historyOpen = true
+        await nextTick()
+        expect(wrapper.find('.query-sidebar').exists()).toBe(true)
+        expect(wrapper.find('.query-sidebar-backdrop').exists()).toBe(true)
+        expect(wrapper.find('[data-testid="inline-history-toggle"]').exists()).toBe(false)
+
+        await wrapper.get('.query-sidebar-backdrop').trigger('click')
+        expect(state.historyOpen).toBe(false)
+        expect(wrapper.find('.query-sidebar').exists()).toBe(false)
+      } finally { obs.restore() }
+    })
+  })
 })

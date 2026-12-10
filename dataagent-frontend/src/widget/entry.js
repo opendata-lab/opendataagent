@@ -622,7 +622,6 @@ export function installWidget(scriptOrConfig = resolveCurrentScript()) {
   mountParent.appendChild(host)
   const disposeHostSizing = bindInlineHostSizing(host, mountParent, config)
 
-  const parentWidth = mountParent?.getBoundingClientRect?.()?.width || 0
   const tracker = createWidgetTracker({
     apiBaseUrl: config.apiBaseUrl ?? '',
     headers: config.headers || {}
@@ -634,7 +633,7 @@ export function installWidget(scriptOrConfig = resolveCurrentScript()) {
     topicId: null,
     panelMode: normalizePanelMode(config.panelMode),
     isOpen: config.displayMode === 'inline',
-    historyOpen: config.displayMode === 'inline' && parentWidth >= 600 && !initialLoginRequired,
+    historyOpen: false,
     loginRequired: initialLoginRequired,
     isBusy: false,
     outboundMessage: '',
