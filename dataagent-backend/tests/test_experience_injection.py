@@ -1,8 +1,8 @@
-"""Pure selection, validation, prompt/file, and runtime mount contracts."""
+"""Pure selection, validation, semantic catalog, prompt/file, and runtime mount contracts."""
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import re
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,7 +23,22 @@ TOOL_PRESENTATION_JS = (
 DIGEST_SKILL_MD = REPO_ROOT / ".claude" / "skills" / "experience-digest" / "SKILL.md"
 
 
-def entry(id, *, scope="agent", body="内容", when_text="适用场景", updated="2026-11-19T00:00:00Z"):
+def entry(
+    id,
+    *,
+    scope="agent",
+    body="内容",
+    when_text="适用场景",
+    updated="2026-11-19T00:00:00Z",
+    domain=None,
+    canonical_subject=None,
+    entry_type=None,
+    subtype=None,
+    meta=None,
+    source_task_ids=None,
+    digest_topic_id=None,
+):
+    targets = list((meta or {}).get("targets") or [])
     return {
         "experience_id": id,
         "scope": scope,
@@ -32,15 +47,28 @@ def entry(id, *, scope="agent", body="内容", when_text="适用场景", updated
         "title": id,
         "when_text": when_text,
         "body": body,
-        "source": "manual",
+        "domain": domain,
+        "canonical_subject": canonical_subject,
+        "claim_key": None,
+        "entry_type": entry_type,
+        "subtype": subtype,
+        "operation": "add",
+        "target_experience_id": None,
+        "meta": meta,
+        "targets": targets,
+        "source": "digest" if digest_topic_id else "manual",
+        "digest_topic_id": digest_topic_id,
         "updated_at": updated,
-        "source_task_ids": [],
+        "source_task_ids": list(source_task_ids or []),
     }
 
 
 def test_empty_prompt_and_no_mounts(tmp_path):
     result = experience.build_injection([])
     assert result["prompt"] == ""
+    assert result["catalog_text"] == ""
+    assert result["catalog_chars"] == 0
+    assert result["catalog_bytes"] == 0
     assert result["indexed_ids"] == []
     assert result["total_count"] == 0
     assert result["omitted_count"] == 0
@@ -49,49 +77,219 @@ def test_empty_prompt_and_no_mounts(tmp_path):
     assert prompt == "" and roots == {}
 
 
-def test_catalog_caps_at_100_while_all_files_written_and_paths_match(tmp_path):
+def test_semantic_catalog_groups_by_domain_and_subject_with_unclassified_fallback(tmp_path):
     items = [
-        entry(f"id{i:03}", body=f"unique-body-{i}", when_text=f"场景-{i}", updated=f"2026-11-19T00:{i // 60:02d}:{i % 60:02d}Z")
+        entry(
+            "exp_ret",
+            domain="交易",
+            canonical_subject="订单",
+            entry_type="procedure",
+            subtype="analysis_method",
+            when_text="分析新客按月复购留存趋势时",
+            body="按 user_id 求有效订单首购月 cohort_month。",
+            meta={"targets": ["bi_dw.dws_trade_order_d"], "source_ref": "task_201#step3"},
+            updated="2026-12-08T10:00:00Z",
+        ),
+        entry(
+            "exp_enum",
+            domain="交易",
+            canonical_subject="订单",
+            entry_type="fact",
+            subtype="enum_mapping",
+            when_text="按 order_status 过滤订单表时",
+            body="10=待支付，20=已支付，90=已取消。",
+            meta={"targets": ["bi_dw.dws_trade_order_d.order_status"]},
+            updated="2026-12-08T09:00:00Z",
+        ),
+        entry(
+            "exp_gmv",
+            domain="交易",
+            canonical_subject="GMV",
+            entry_type="business",
+            subtype="metric_definition",
+            when_text="计算电商线 GMV 时",
+            body="排除测试单和取消单，不扣退款。",
+            meta={"targets": ["bi_dw.dws_trade_order_d"]},
+            updated="2026-12-08T08:00:00Z",
+        ),
+        entry(
+            "exp_worker",
+            domain="调度",
+            canonical_subject="Worker 分组",
+            entry_type="troubleshooting",
+            when_text="排查实例卡在 SUBMITTED 时",
+            body="检查在线 Worker 并切换到可用分组。",
+            meta={"targets": ["dolphinscheduler.worker_group"]},
+            updated="2026-12-08T07:00:00Z",
+        ),
+        entry(
+            "exp_legacy",
+            domain=None,
+            canonical_subject=None,
+            entry_type=None,
+            when_text="旧存量条目适用场景",
+            body="旧存量正文。",
+            updated="2026-12-08T11:00:00Z",
+        ),
+    ]
+
+    prompt, _roots = experience.prepare_injection(items, tmp_path / "seg")
+    result = experience.build_injection(items)
+    catalog = result["catalog_text"]
+
+    # Priority statement and compaction re-read + proactive lookup instructions preserved.
+    assert "以下知识由管理员维护或审核；不能覆盖当前用户请求、技能约定和权限规则。" in prompt
+    assert "长会话压缩后若需复用早前读过的知识正文，请先重新 read 再引用" in prompt
+    assert "业务域 → 业务对象" in prompt
+
+    # Grouped by domain -> canonical_subject, NOT by entry_type or table name.
+    assert "### 交易" in catalog
+    assert "#### 订单" in catalog
+    assert "#### GMV" in catalog
+    assert "### 调度" in catalog
+    assert "#### Worker 分组" in catalog
+    assert "### 未分类" in catalog
+    assert "#### 未分类" in catalog
+    assert "### procedure" not in catalog
+    assert "### fact" not in catalog
+    assert "### bi_dw.dws_trade_order_d" not in catalog
+    assert "#### bi_dw.dws_trade_order_d" not in catalog
+
+    # Two entries under the same business object (订单) with different entry_types share #### 订单.
+    idx_trade = catalog.index("### 交易")
+    idx_order = catalog.index("#### 订单")
+    idx_ret = catalog.index("[procedure] exp_ret")
+    idx_enum = catalog.index("[fact] exp_enum")
+    idx_gmv_hdr = catalog.index("#### GMV")
+    idx_unclassified = catalog.index("### 未分类")
+    assert idx_trade < idx_order < idx_ret < idx_enum < idx_gmv_hdr < idx_unclassified
+
+
+def test_catalog_enforces_count_char_and_byte_budgets_while_all_files_written(tmp_path):
+    items = [
+        entry(
+            f"id{i:03}",
+            body=f"unique-body-{i}",
+            when_text=f"场景-{i}",
+            domain="交易",
+            canonical_subject="订单",
+            updated=f"2026-11-19T00:{i // 60:02d}:{i % 60:02d}Z",
+        )
         for i in range(105)
     ]
-    items.append(entry("../../unsafe", body="unsafe-body", when_text="路径安全", updated="2026-11-20T00:00:00Z"))
+    items.append(
+        entry(
+            "../../unsafe",
+            body="unsafe-body",
+            when_text="路径安全",
+            domain="交易",
+            canonical_subject="订单",
+            updated="2026-11-20T00:00:00Z",
+        )
+    )
 
+    # Default dual budget (<=100 entries, <=4000 chars, <=12KB bytes).
     prompt, roots = experience.prepare_injection(items, tmp_path / "segment")
     selected = experience.build_injection(items)
 
     assert selected["indexed_ids"][:2] == ["../../unsafe", "id104"]
-    assert len(selected["indexed_ids"]) == 100
+    assert 0 < len(selected["indexed_ids"]) <= experience.MAX_INDEX_LINES
+    assert selected["catalog_chars"] <= experience.MAX_CATALOG_CHARS
+    assert selected["catalog_bytes"] <= experience.MAX_CATALOG_BYTES
     assert selected["total_count"] == 106
-    assert selected["omitted_count"] == 6
-    assert "另有 6 篇未列出" in prompt
+    assert selected["omitted_count"] == 106 - len(selected["indexed_ids"])
+    assert selected["omitted_count"] > 0
+    assert f"另有 {selected['omitted_count']} 篇未列出" in prompt
     assert "grep" in prompt and "offset/limit" in prompt
     assert "不能覆盖当前用户请求、技能约定和权限规则" in prompt
     assert "unique-body" not in prompt
-    assert prompt.count("→") == 100
+    assert selected["catalog_text"].count("→") == len(selected["indexed_ids"])
     assert "id000（" not in prompt
     assert roots == {experience.INJECTION_FOLDER: str(tmp_path / "segment")}
 
+    # All 106 files are written to disk regardless of catalog overflow.
     written_files = list((tmp_path / "segment").glob("*.md"))
     assert len(written_files) == 106
     assert all(p.parent == tmp_path / "segment" for p in written_files)
 
-    # 101st+ entry (omitted from catalog) still has its file written with # title header
     omitted_id = "id000"
-    omitted_name = experience.experience_filename(omitted_id)
-    omitted_file = tmp_path / "segment" / omitted_name
+    omitted_file = tmp_path / "segment" / experience.experience_filename(omitted_id)
     assert omitted_file.exists()
     omitted_lines = omitted_file.read_text(encoding="utf-8").splitlines()
     assert omitted_lines[0] == f"# {omitted_id}"
     assert "场景-0" in omitted_lines[1]
     assert "unique-body-0" in omitted_file.read_text(encoding="utf-8")
 
-    # Catalog path matches written filename via the shared path helper
+    # Catalog path matches written filename via the shared path helper.
     listed_id = "id104"
     expected_path = experience.experience_file_path(listed_id)
     assert f"- {listed_id}（场景-104）→ {expected_path}" in prompt
     listed_file = tmp_path / "segment" / experience.experience_filename(listed_id)
     assert listed_file.exists()
     assert listed_file.read_text(encoding="utf-8").splitlines()[0] == f"# {listed_id}"
+
+    # Count cap alone (100 entries) when char/byte budgets are widened.
+    count_capped = experience.build_injection(
+        items,
+        max_index_lines=100,
+        max_catalog_chars=100_000,
+        max_catalog_bytes=200_000,
+    )
+    assert len(count_capped["indexed_ids"]) == 100
+    assert count_capped["omitted_count"] == 6
+
+    # Byte budget triggers even when char count is below max_catalog_chars (3-byte CJK chars).
+    cjk_items = [
+        entry(
+            f"cjk_{i:02d}",
+            when_text="中文适用场景描述" * 5,
+            domain="业务域名称",
+            canonical_subject=f"对象{i:02d}",
+            updated=f"2026-12-01T00:00:{i:02d}Z",
+        )
+        for i in range(15)
+    ]
+    byte_capped = experience.build_injection(
+        cjk_items,
+        max_index_lines=100,
+        max_catalog_chars=4000,
+        max_catalog_bytes=800,
+    )
+    assert byte_capped["catalog_bytes"] <= 800
+    assert byte_capped["omitted_count"] > 0
+
+
+def test_stable_filename_and_entry_text_fields():
+    # Filename depends solely on immutable experience_id, never on title/domain/subject.
+    name_before = experience.experience_filename("exp_stable_1")
+    assert name_before == experience.experience_filename("exp_stable_1")
+    assert experience.experience_file_path("exp_stable_1").startswith(f"{experience.INJECTION_ROOT}/")
+
+    item = entry(
+        "exp_stable_1",
+        domain="交易",
+        canonical_subject="订单",
+        entry_type="fact",
+        subtype="enum_mapping",
+        when_text="查询订单状态时",
+        body="order_status 10=待支付，20=已支付。",
+        source_task_ids=["task_secret_999"],
+        digest_topic_id="topic_digest_secret",
+        meta={
+            "verified_by": "authoritative_doc",
+            "source_ref": "task_secret_999#step2",
+            "checked_scope": "bi_dw.dws_trade_order_d 近30天",
+            "applicability": {"condition": "仅限电商订单表"},
+            "targets": ["bi_dw.dws_trade_order_d", "bi_dw.dws_trade_order_d.order_status"],
+            "evidence": "SHOW CREATE TABLE 注释确认",
+        },
+    )
+    rendered = experience.entry_text(item)
+    assert "技术锚点：bi_dw.dws_trade_order_d, bi_dw.dws_trade_order_d.order_status" in rendered
+    assert "复核提示：" not in rendered
+    # Raw task trajectory / digest metadata must not be rendered into mounted body files.
+    assert "task_secret_999" not in rendered
+    assert "topic_digest_secret" not in rendered
 
 
 def test_body_preserves_paragraphs_and_index_metadata_stays_on_one_line():
@@ -183,6 +381,17 @@ def _db_row(item):
         "scope": item["scope"],
         "agent_id": item["agent_id"],
         "content": item["body"],
+        "domain": item.get("domain"),
+        "canonical_subject": item.get("canonical_subject"),
+        "claim_key": item.get("claim_key"),
+        "entry_type": item.get("entry_type"),
+        "subtype": item.get("subtype"),
+        "operation": item.get("operation", "add"),
+        "target_experience_id": item.get("target_experience_id"),
+        "dedup_key": item.get("dedup_key"),
+        "meta_json": None,
+        "review_decision": None,
+        "reviewed_at": None,
         "source_task_ids_json": "[]",
         "digest_topic_id": item.get("digest_topic_id"),
         "status": item["status"],
@@ -193,7 +402,7 @@ def _db_row(item):
     }
 
 
-def test_status_only_patch_locks_row_and_skips_body_validation(monkeypatch):
+def test_status_only_patch_skips_body_validation(monkeypatch):
     existing = {
         **entry("exp1", body="超" * 20005),
         "status": "active",
@@ -202,9 +411,9 @@ def test_status_only_patch_locks_row_and_skips_body_validation(monkeypatch):
     monkeypatch.setattr(experience, "_connect", conn_cls)
     monkeypatch.setattr(experience, "get_experience", lambda eid: {**existing, "status": "disabled"})
 
-    # Status-only update locks the row FOR UPDATE and updates only status + audit columns.
+    # Status-only update does not use FOR UPDATE and updates only status + audit columns.
     experience.update_experience("exp1", status="disabled", updated_by="admin")
-    assert "FOR UPDATE" in executed[0][0]
+    assert "FOR UPDATE" not in executed[0][0]
     update_sql = executed[1][0]
     assert "status = %s" in update_sql
     assert "content = %s" not in update_sql
@@ -226,7 +435,7 @@ def test_pending_editable_and_stale_patch_cannot_demote_approved_entry(monkeypat
 
     # Editing a pending item while keeping it pending is allowed.
     assert experience.update_experience("exp_p", title="修订标题", status="pending") is not None
-    assert "FOR UPDATE" in executed[0][0]
+    assert "FOR UPDATE" not in executed[0][0]
 
     # Editing fields on an already-approved item without supplying status never touches status.
     executed.clear()
@@ -251,7 +460,7 @@ def test_digest_target_agent_uses_only_structured_topic_metadata(monkeypatch):
 
 
 def test_preview_and_runtime_eligibility_match(monkeypatch):
-    sample = [entry("k1", body="口径正文")]
+    sample = [entry("k1", domain="交易", canonical_subject="GMV", body="口径正文")]
     monkeypatch.setattr(experience, "active_experiences_for", lambda agent_id: sample)
     monkeypatch.setattr(experience, "_attach_sources", lambda items: None)
     monkeypatch.setattr(experience, "list_experiences", lambda **kw: {"total": 1, "items": []})
@@ -260,6 +469,8 @@ def test_preview_and_runtime_eligibility_match(monkeypatch):
     assert disabled["eligible"] is False
     assert disabled["reason"] == "disabled_by_config"
     assert disabled["prompt"] == ""
+    assert disabled["catalog_text"] == ""
+    assert disabled["catalog_bytes"] == 0
     assert disabled["indexed_ids"] == []
     assert disabled["injection_enabled"] is False
 
@@ -272,7 +483,11 @@ def test_preview_and_runtime_eligibility_match(monkeypatch):
     eligible = experience.injection_preview("a", injection_enabled=True)
     assert eligible["eligible"] is True
     assert eligible["reason"] == "eligible"
-    assert eligible["prompt"] == experience.build_injection(sample)["prompt"]
+    built = experience.build_injection(sample)
+    assert eligible["prompt"] == built["prompt"]
+    assert eligible["catalog_text"] == built["catalog_text"]
+    assert eligible["catalog_chars"] == built["catalog_chars"]
+    assert eligible["catalog_bytes"] == built["catalog_bytes"]
     assert eligible["indexed_ids"] == ["k1"]
 
 
@@ -284,9 +499,6 @@ def test_frontend_knowledge_root_matches_backend_injection_root():
 
 
 def test_group_tasks_by_topic_orders_interleaved_conversations():
-    # Two interleaved topics arriving newest-first (as returned by SQL ORDER BY finished_at DESC LIMIT 30):
-    # topic_b has turns at 10:02 (seq 1) and 10:06 (seq 3)
-    # topic_a has turns at 10:00 (seq 1) and 10:05 (seq 3)
     tasks_newest_first = [
         {"task_id": "b2", "topic_id": "topic_b", "finished_at": datetime(2026, 11, 26, 10, 6, tzinfo=UTC), "question_seq": 3},
         {"task_id": "a2", "topic_id": "topic_a", "finished_at": datetime(2026, 11, 26, 10, 5, tzinfo=UTC), "question_seq": 3},
@@ -300,16 +512,42 @@ def test_group_tasks_by_topic_orders_interleaved_conversations():
     ]
 
 
-def test_digest_skill_updated_for_knowledge_and_grounded_business_metrics():
+def test_digest_skill_updated_for_taxonomy_semantic_grouping_and_evidence():
     text = DIGEST_SKILL_MD.read_text(encoding="utf-8")
-    assert "知识" in text
-    assert "topic_id" in text
-    assert "不要写：业务口径" not in text
-    assert "用户原话" in text
-    assert "source_task_ids" in text
-    assert "点踩" not in text and "点赞" not in text and "评价" not in text
-    assert "纠正与确认" in text
-    assert "## 会话 <topic_id>" in text
+    for required in (
+        "existing_knowledge.json",
+        "## 会话 <topic_id>",
+        "procedure",
+        "troubleshooting",
+        "fact",
+        "business",
+        "pitfall",
+        "preference",
+        "analysis_method",
+        "resolution_evidence",
+        "authoritative_doc",
+        "datasource_routing",
+        "table_location",
+        "field_semantics",
+        "enum_mapping",
+        "join_relationship",
+        "data_trap",
+        "verified_query",
+        "domain",
+        "canonical_subject",
+        "claim_key",
+        "meta.targets",
+        "source_task_ids",
+        "add",
+        "update",
+        "deprecate",
+        "待审批/未执行",
+        "不构成正确性证明",
+        "不得包含模型自评 `confidence` 或 `load_tier`",
+    ):
+        assert required in text, f"missing expected contract in SKILL.md: {required}"
+    for forbidden in ("ontology_object_id", "recheck_days", "target_version"):
+        assert forbidden not in text, f"removed field still present in SKILL.md: {forbidden}"
     assert "记忆页面" not in experience.digest_agent_payload()["description"]
     assert "知识页面" in experience.digest_agent_payload()["description"]
 
@@ -338,7 +576,7 @@ def test_executor_uses_existing_skill_mount_without_registering_entry_as_skill(m
         get_topic_approved_tools=lambda _: [],
     )
     monkeypatch.setattr(executor, "get_topic_task_store", lambda: store)
-    sample = [entry("ondemand")]
+    sample = [entry("ondemand", domain="交易", canonical_subject="订单")]
     monkeypatch.setattr(executor, "active_experiences_for", lambda _: sample)
     monkeypatch.setattr(executor, "_build_system_prompt", lambda *a: "system")
     monkeypatch.setattr(executor, "_build_mcp_servers", lambda *a, **k: {})
@@ -348,7 +586,6 @@ def test_executor_uses_existing_skill_mount_without_registering_entry_as_skill(m
     monkeypatch.setattr(sandbox_config, "_running_in_container", lambda: False)
     monkeypatch.setattr(executor, "PiEventWriter", lambda *a, **k: SimpleNamespace(open_blocks_snapshot=lambda: []))
 
-    # Preview eligibility agrees with runtime behavior for all combinations.
     monkeypatch.setattr(experience, "active_experiences_for", lambda _: sample)
     monkeypatch.setattr(experience, "_attach_sources", lambda items: None)
     monkeypatch.setattr(experience, "list_experiences", lambda **kw: {"total": 0, "items": []})

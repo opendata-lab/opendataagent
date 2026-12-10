@@ -5,7 +5,11 @@
         <h1>知识</h1>
         <p class="muted">管理员添加的知识立即生效；每日总结提炼的候选需审核后生效。</p>
       </div>
-      <el-button type="primary" @click="openDrawer(null, true)">新增知识</el-button>
+      <div class="head-actions">
+        <el-button :disabled="exporting" @click="openExportDialog">导出评估</el-button>
+        <el-button @click="openManualDigestDialog">手动总结</el-button>
+        <el-button type="primary" @click="openDrawer(null, true)">新增知识</el-button>
+      </div>
     </header>
     <p v-if="flagsLoaded" class="deployment-note">
       注入{{ injectionEnabled ? '已开启' : '未开启' }} · 每日总结{{ digestEnabled ? '已开启' : '未开启' }}
@@ -36,17 +40,81 @@
             :aria-current="selectedId === item.experience_id ? 'true' : undefined"
             @click="selectCandidate(item)"
           >
-            <strong>{{ item.title }}</strong>
+            <div class="queue-item-head">
+              <el-tag size="small" :type="operationMeta(item.operation).tagType">
+                {{ operationMeta(item.operation).label }}
+              </el-tag>
+              <strong>{{ item.title }}</strong>
+            </div>
             <span>{{ scopeName(item) }} · {{ formatDate(item.created_at) }}</span>
           </button>
         </aside>
-        <div v-if="selected" class="review-editor" :key="selectedId">
+        <div v-if="selected" class="review-editor" :class="{ 'is-compare': selectedOperation === 'update' }" :key="selectedId">
+          <div class="proposal-head">
+            <el-tag :type="selectedOpMeta.tagType">{{ selectedOpMeta.label }}</el-tag>
+            <el-tag v-if="selectedVerifiedBy" type="info" effect="plain">
+              验证来源：{{ formatVerifiedBy(selectedVerifiedBy) }}
+            </el-tag>
+          </div>
+          <div v-if="selectedOperation === 'update'" class="proposal-compare">
+            <section class="target-entry-card" aria-label="目标条目">
+              <h3>当前生效条目（将被更新）</h3>
+              <template v-if="selected.target_item">
+                <div class="target-title">{{ selected.target_item.title }}</div>
+                <p v-if="selected.target_item.domain || selected.target_item.canonical_subject" class="target-taxonomy muted">
+                  {{ [selected.target_item.domain, selected.target_item.canonical_subject].filter(Boolean).join(' / ') }}
+                </p>
+                <div class="target-label">适用场景</div>
+                <p class="target-text">{{ selected.target_item.when_text || '尚未填写' }}</p>
+                <div class="target-label">内容</div>
+                <p class="target-text">{{ selected.target_item.body }}</p>
+              </template>
+              <el-alert v-else type="warning" :closable="false" title="未找到目标条目，可能已被删除" />
+            </section>
+            <section class="proposal-form-pane" aria-label="提案新内容">
+              <h3>提案新内容</h3>
+              <ExperienceFields
+                ref="reviewFields"
+                v-model="reviewForm"
+                :agents="agents"
+                :source="selected.source || 'digest'"
+              />
+            </section>
+          </div>
+          <div v-else-if="selectedOperation === 'deprecate'" class="proposal-deprecate">
+            <section class="target-entry-card is-deprecate" aria-label="目标条目">
+              <h3>目标条目（将被停用）</h3>
+              <template v-if="selected.target_item">
+                <div class="target-title">{{ selected.target_item.title }}</div>
+                <p v-if="selected.target_item.domain || selected.target_item.canonical_subject" class="target-taxonomy muted">
+                  {{ [selected.target_item.domain, selected.target_item.canonical_subject].filter(Boolean).join(' / ') }}
+                </p>
+                <div class="target-label">适用场景</div>
+                <p class="target-text">{{ selected.target_item.when_text || '尚未填写' }}</p>
+                <div class="target-label">内容</div>
+                <p class="target-text">{{ selected.target_item.body }}</p>
+              </template>
+              <el-alert v-else type="warning" :closable="false" title="未找到目标条目，可能已被删除" />
+            </section>
+            <section class="deprecate-reason-card" aria-label="停用原因">
+              <h3>停用原因</h3>
+              <div class="target-title">{{ selected.title }}</div>
+              <p v-if="selected.when_text" class="target-taxonomy muted">{{ selected.when_text }}</p>
+              <p class="target-text">{{ selected.body }}</p>
+            </section>
+          </div>
           <ExperienceFields
+            v-else
             ref="reviewFields"
             v-model="reviewForm"
             :agents="agents"
             :source="selected.source || 'digest'"
           />
+          <section v-if="selectedEvidence || selectedVerifiedBy" class="proposal-evidence" aria-label="验证证据">
+            <h3>验证依据</h3>
+            <p v-if="selectedVerifiedBy" class="muted">验证来源：{{ formatVerifiedBy(selectedVerifiedBy) }}</p>
+            <p v-if="selectedEvidence" class="target-text">{{ selectedEvidence }}</p>
+          </section>
           <ExperienceSources :item="selected" :digest-agent-id="digestAgentId" />
           <div class="review-actions">
             <div>
@@ -54,8 +122,14 @@
               <el-button link type="danger" :disabled="acting" @click="remove(selected)">删除</el-button>
             </div>
             <div class="review-actions-right">
-              <el-button :disabled="acting" @click="savePending">保存修改</el-button>
-              <el-button type="primary" :loading="acting" @click="approve">通过并生效</el-button>
+              <el-button v-if="selectedOperation !== 'deprecate'" :disabled="acting" @click="savePending">保存修改</el-button>
+              <el-button
+                :type="selectedOperation === 'deprecate' ? 'danger' : 'primary'"
+                :loading="acting"
+                @click="approve"
+              >
+                {{ selectedOpMeta.approveLabel }}
+              </el-button>
             </div>
           </div>
         </div>
@@ -129,11 +203,128 @@
       @delete="remove"
       @change="({ item, changes }) => changeStatus(item, changes.status, changes)"
     />
+    <el-dialog
+      v-model="digestDialogOpen"
+      title="手动总结"
+      width="540px"
+      destroy-on-close
+    >
+      <el-form label-position="top" @submit.prevent>
+        <el-form-item label="总结方式">
+          <el-radio-group v-model="digestMode">
+            <el-radio-button label="day">按日期</el-radio-button>
+            <el-radio-button label="topics">按会话 ID</el-radio-button>
+          </el-radio-group>
+        </el-form-item>
+        <template v-if="digestMode === 'day'">
+          <el-form-item label="业务日期">
+            <el-date-picker
+              v-model="digestDay"
+              type="date"
+              value-format="YYYY-MM-DD"
+              :clearable="false"
+              :disabled-date="isFutureCalendarDate"
+              placeholder="选择日期"
+            />
+          </el-form-item>
+          <el-form-item label="目标助手">
+            <el-select v-model="digestAgentTarget" filterable placeholder="选择助手" style="width: 100%">
+              <el-option
+                v-for="agent in digestSelectableAgents"
+                :key="agent.agent_id"
+                :label="agent.name"
+                :value="agent.agent_id"
+              />
+              <el-option label="全部助手" :value="ALL_ASSISTANTS_VALUE" />
+            </el-select>
+          </el-form-item>
+        </template>
+        <template v-else>
+          <el-form-item label="会话 ID 列表">
+            <el-input
+              v-model="digestTopicsInput"
+              type="textarea"
+              :rows="4"
+              placeholder="粘贴会话 ID，支持换行、空格或逗号分隔"
+            />
+            <div class="digest-hint">
+              已识别 {{ parsedDigestTopicIds.length }} 条（自动去重）
+            </div>
+          </el-form-item>
+        </template>
+      </el-form>
+      <div v-if="digestResult" class="digest-result">
+        <div v-if="digestResult.runs.length" class="digest-result-group">
+          <h4>已发起总结（{{ digestResult.runs.length }}）</h4>
+          <ul>
+            <li v-for="run in digestResult.runs" :key="run.topic_id">
+              <span>{{ agentName(run.agent_id) }} · 共 {{ run.source_task_count }} 个任务</span>
+              <el-link type="primary" @click="openDigestRun(run)">查看总结会话</el-link>
+            </li>
+          </ul>
+        </div>
+        <div v-if="digestResult.skipped.length" class="digest-result-group">
+          <h4>已跳过（{{ digestResult.skipped.length }}）</h4>
+          <ul>
+            <li v-for="(skip, idx) in digestResult.skipped" :key="`${skip.topic_id || skip.agent_id || idx}-${skip.reason}`">
+              <span>{{ skip.topic_id || agentName(skip.agent_id) }}</span>
+              <span class="muted">{{ formatSkipReason(skip.reason) }}</span>
+            </li>
+          </ul>
+        </div>
+        <p v-if="!digestResult.runs.length && !digestResult.skipped.length" class="muted">
+          没有符合条件的已完成任务。
+        </p>
+      </div>
+      <template #footer>
+        <el-button @click="digestDialogOpen = false">关闭</el-button>
+        <el-button
+          type="primary"
+          :loading="digestSubmitting"
+          :disabled="digestSubmitting || !canSubmitManualDigest"
+          @click="submitManualDigest"
+        >
+          开始总结
+        </el-button>
+      </template>
+    </el-dialog>
+    <el-dialog
+      v-model="exportDialogOpen"
+      title="导出评估"
+      width="420px"
+      destroy-on-close
+    >
+      <el-form label-position="top" @submit.prevent>
+        <el-form-item label="日期范围">
+          <el-date-picker
+            v-model="exportDateRange"
+            type="daterange"
+            value-format="YYYY-MM-DD"
+            range-separator="至"
+            start-placeholder="开始日期"
+            end-placeholder="结束日期"
+            :clearable="false"
+            style="width: 100%"
+          />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="exportDialogOpen = false">取消</el-button>
+        <el-button
+          type="primary"
+          :loading="exporting"
+          :disabled="exporting || !canSubmitExport"
+          @click="exportDigestRuns"
+        >
+          导出 JSON
+        </el-button>
+      </template>
+    </el-dialog>
   </section>
 </template>
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { MoreFilled } from '@element-plus/icons-vue'
 import { dataagentApi } from '@/api/dataagent'
@@ -142,9 +333,39 @@ import ExperienceSources from '@/components/experience/ExperienceSources.vue'
 import { formatDate as formatCalendarDate } from '@/utils/time'
 import ExperienceDrawer from '@/components/experience/ExperienceDrawer.vue'
 import { entryForm, entryPayload } from '@/components/experience/entryForm'
+import {
+  DIGEST_AGENT_ID,
+  defaultExportDateRange,
+  defaultYesterdayDate,
+  digestConversationLocation,
+  formatSkipReason,
+  parseTopicIdsInput
+} from '@/components/experience/digestRuns'
 import { pendingKnowledgeCount, refreshPendingKnowledgeCount } from '@/composables/experienceCounts'
 
+const ALL_ASSISTANTS_VALUE = '__all__'
+const OPERATION_META = Object.freeze({
+  add: { label: '新增', tagType: 'success', approveLabel: '通过并生效' },
+  update: { label: '更新', tagType: 'warning', approveLabel: '通过并更新' },
+  deprecate: { label: '停用', tagType: 'danger', approveLabel: '通过并停用目标' }
+})
+const VERIFIED_BY_LABELS = Object.freeze({
+  tool: '工具实测',
+  user: '用户确认',
+  authoritative_doc: '权威文档',
+  both: '工具与用户确认'
+})
+
+function operationMeta(op) {
+  return OPERATION_META[op] || OPERATION_META.add
+}
+
+function formatVerifiedBy(value) {
+  return VERIFIED_BY_LABELS[value] || value || ''
+}
+
 const route = useRoute()
+const router = useRouter()
 const initialStatus = ['active', 'pending', 'disabled'].includes(String(route.query.status || ''))
   ? String(route.query.status)
   : 'active'
@@ -172,14 +393,147 @@ const drawerOpen = ref(false)
 const drawerItem = ref(null)
 const drawerEditing = ref(false)
 
+const digestDialogOpen = ref(false)
+const digestMode = ref('day')
+const digestDay = ref(defaultYesterdayDate())
+const digestAgentTarget = ref('')
+const digestTopicsInput = ref('')
+const digestSubmitting = ref(false)
+const digestResult = ref(null)
+const exportDialogOpen = ref(false)
+const exportDateRange = ref([])
+const exporting = ref(false)
+
 const selected = computed(() => items.value.find(item => item.experience_id === selectedId.value))
+const selectedOperation = computed(() => {
+  const op = selected.value?.operation
+  return op && OPERATION_META[op] ? op : 'add'
+})
+const selectedOpMeta = computed(() => operationMeta(selectedOperation.value))
+const selectedVerifiedBy = computed(() => selected.value?.verified_by || selected.value?.meta?.verified_by || '')
+const selectedEvidence = computed(() => String(selected.value?.meta?.evidence || '').trim())
+const canSubmitExport = computed(() => (
+  Array.isArray(exportDateRange.value)
+  && exportDateRange.value.length === 2
+  && Boolean(exportDateRange.value[0])
+  && Boolean(exportDateRange.value[1])
+  && exportDateRange.value[0] <= exportDateRange.value[1]
+))
+const digestSelectableAgents = computed(() => {
+  const excluded = digestAgentId.value || DIGEST_AGENT_ID
+  return agents.value.filter(a => a.agent_id && a.agent_id !== excluded)
+})
+const parsedDigestTopicIds = computed(() => parseTopicIdsInput(digestTopicsInput.value))
+const canSubmitManualDigest = computed(() => {
+  if (digestMode.value === 'day') {
+    return Boolean(digestDay.value && digestAgentTarget.value)
+  }
+  return parsedDigestTopicIds.value.length > 0
+})
 let sequence = 0
 let timer
 
+const agentName = id => agents.value.find(a => a.agent_id === id)?.name || id || '未知助手'
 const scopeName = item => item.scope === 'global'
   ? '全局'
-  : agents.value.find(a => a.agent_id === item.agent_id)?.name || item.agent_id
+  : agentName(item.agent_id)
 const formatDate = value => formatCalendarDate(value, { format: 'MM-DD', fallback: '' })
+
+function isFutureCalendarDate(dateObj) {
+  const today = new Date()
+  const endOfToday = new Date(today.getFullYear(), today.getMonth(), today.getDate(), 23, 59, 59, 999)
+  return dateObj.getTime() > endOfToday.getTime()
+}
+
+function defaultDigestAgentSelection() {
+  const list = digestSelectableAgents.value
+  if (target.value && target.value !== 'global' && list.some(a => a.agent_id === target.value)) {
+    return target.value
+  }
+  return list[0]?.agent_id || ALL_ASSISTANTS_VALUE
+}
+
+function openManualDigestDialog() {
+  digestMode.value = 'day'
+  digestDay.value = defaultYesterdayDate()
+  digestAgentTarget.value = defaultDigestAgentSelection()
+  digestTopicsInput.value = ''
+  digestResult.value = null
+  digestDialogOpen.value = true
+}
+
+function openDigestRun(run) {
+  const targetAgent = digestResult.value?.digest_agent_id || digestAgentId.value || DIGEST_AGENT_ID
+  digestDialogOpen.value = false
+  router.push(digestConversationLocation(run.topic_id, targetAgent))
+}
+
+async function submitManualDigest() {
+  if (digestSubmitting.value || !canSubmitManualDigest.value) return
+  digestSubmitting.value = true
+  try {
+    const payload = digestMode.value === 'day'
+      ? (digestAgentTarget.value === ALL_ASSISTANTS_VALUE
+        ? { day: digestDay.value }
+        : { day: digestDay.value, agent_id: digestAgentTarget.value })
+      : { topic_ids: parsedDigestTopicIds.value }
+    const res = await dataagentApi.createExperienceDigestRuns(payload)
+    digestResult.value = {
+      runs: Array.isArray(res?.runs) ? res.runs : [],
+      skipped: Array.isArray(res?.skipped) ? res.skipped : [],
+      digest_agent_id: res?.digest_agent_id || digestAgentId.value || DIGEST_AGENT_ID
+    }
+    if (digestResult.value.runs.length) {
+      ElMessage.success(`已发起 ${digestResult.value.runs.length} 个总结任务`)
+    } else if (digestResult.value.skipped.length) {
+      ElMessage.warning(formatSkipReason(digestResult.value.skipped[0].reason))
+    } else {
+      ElMessage.warning('没有符合条件的已完成任务')
+    }
+  } catch (error) {
+    if (!error?.__odwNotified) ElMessage.error(error?.message || '发起总结失败，请重试')
+  } finally {
+    digestSubmitting.value = false
+  }
+}
+
+function openExportDialog() {
+  const { from, to } = defaultExportDateRange()
+  exportDateRange.value = [from, to]
+  exportDialogOpen.value = true
+}
+
+async function exportDigestRuns() {
+  if (exporting.value) return
+  const fallback = defaultExportDateRange()
+  const [from, to] = Array.isArray(exportDateRange.value) && exportDateRange.value.length === 2
+    ? exportDateRange.value
+    : [fallback.from, fallback.to]
+  if (!from || !to || from > to) return
+  exporting.value = true
+  try {
+    const params = { from, to }
+    if (target.value && target.value !== 'global') {
+      params.agent_id = target.value
+    }
+    const payload = await dataagentApi.exportExperienceDigestRuns(params)
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `digest-runs-eval-${from}_${to}.json`
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    URL.revokeObjectURL(url)
+    exportDialogOpen.value = false
+    ElMessage.success('已导出评估数据')
+  } catch (error) {
+    if (!error?.__odwNotified) ElMessage.error(error?.message || '导出失败，请重试')
+  } finally {
+    exporting.value = false
+  }
+}
 
 function selectCandidate(item) {
   selectedId.value = item.experience_id
@@ -245,13 +599,16 @@ async function changeStatus(item, nextStatus, fields = {}) {
   try {
     await dataagentApi.updateExperience(item.experience_id, { ...fields, status: nextStatus })
     drawerOpen.value = false
-    ElMessage.success(
-      nextStatus === 'active'
-        ? '已生效，下一次任务开始使用'
+    const successMessage = fields.review_decision === 'retired'
+      ? '已停用目标知识'
+      : nextStatus === 'active'
+        ? item.operation === 'update' && item.status === 'pending'
+          ? '已更新目标知识，下一次任务开始使用'
+          : '已生效，下一次任务开始使用'
         : item.status === 'pending'
-          ? '已忽略，可在已停用中恢复'
+          ? '已忽略'
           : '已停用'
-    )
+    ElMessage.success(successMessage)
     await reloadAfterAction()
   } catch (error) {
     if (!error?.__odwNotified) ElMessage.error(error?.message || '操作失败，请重试')
@@ -261,7 +618,7 @@ async function changeStatus(item, nextStatus, fields = {}) {
 }
 
 async function savePending() {
-  if (acting.value || !selected.value || !await reviewFields.value.validate()) return
+  if (acting.value || !selected.value || selectedOperation.value === 'deprecate' || !await reviewFields.value?.validate()) return
   acting.value = true
   try {
     await dataagentApi.updateExperience(selected.value.experience_id, entryPayload(reviewForm.value))
@@ -275,7 +632,12 @@ async function savePending() {
 }
 
 async function approve() {
-  if (!selected.value || !await reviewFields.value.validate()) return
+  if (!selected.value) return
+  if (selectedOperation.value === 'deprecate') {
+    await changeStatus(selected.value, 'disabled', { review_decision: 'retired' })
+    return
+  }
+  if (!await reviewFields.value?.validate()) return
   await changeStatus(selected.value, 'active', entryPayload(reviewForm.value))
 }
 
@@ -331,6 +693,13 @@ onBeforeUnmount(() => {
 <style scoped>
 .library-view { color: #1f2d3d; }
 .library-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; padding: 0 0 12px; }
+.head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.digest-hint { margin-top: 6px; font-size: 12px; color: #64748b; }
+.digest-result { margin-top: 16px; padding-top: 12px; border-top: 1px solid #eef2f8; }
+.digest-result-group + .digest-result-group { margin-top: 12px; }
+.digest-result h4 { margin: 0 0 8px; font-size: 13px; font-weight: 600; color: #1f2d3d; }
+.digest-result ul { list-style: none; padding: 0; margin: 0; }
+.digest-result li { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 6px 0; border-bottom: 1px solid #f1f5f9; font-size: 13px; }
 h1 { font-size: 18px; line-height: 1.4; margin: 0 0 4px; font-weight: 600; }
 .library-head p { margin: 0; font-size: 13px; color: #6b7280; }
 .muted, .deployment-note { color: #64748b; }
@@ -353,11 +722,26 @@ h1 { font-size: 18px; line-height: 1.4; margin: 0 0 4px; font-weight: 600; }
 .review-queue button:hover { background: #f4f7fb; }
 .review-queue button[aria-current] { background: #eff6ff; }
 .review-queue strong { display: block; font-size: 13px; line-height: 1.6; font-weight: 500; overflow-wrap: anywhere; }
-.review-queue span { display: block; color: #64748b; font-size: 12px; margin-top: 5px; }
+.review-queue button > span { display: block; color: #64748b; font-size: 12px; margin-top: 5px; }
+.queue-item-head { display: flex; align-items: flex-start; gap: 6px; }
+.queue-item-head .el-tag { flex-shrink: 0; margin-top: 2px; }
 .review-editor { padding: 24px; max-width: 820px; min-width: 0; }
+.review-editor.is-compare { max-width: 1120px; }
+.proposal-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+.proposal-compare { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 20px; align-items: start; }
+.proposal-deprecate { display: grid; gap: 16px; }
+.target-entry-card, .deprecate-reason-card, .proposal-evidence { border: 1px solid #e2e8f0; border-radius: 6px; background: #f8fafc; padding: 14px 16px; }
+.target-entry-card.is-deprecate { border-color: #fecaca; background: #fef2f2; }
+.proposal-evidence { margin-top: 16px; }
+.target-entry-card h3, .deprecate-reason-card h3, .proposal-form-pane h3, .proposal-evidence h3 { margin: 0 0 10px; font-size: 13px; font-weight: 600; color: #334155; }
+.target-title { font-size: 14px; font-weight: 600; color: #0f172a; margin-bottom: 6px; overflow-wrap: anywhere; }
+.target-taxonomy { margin: 0 0 8px; font-size: 12px; }
+.target-label { font-size: 12px; font-weight: 500; color: #64748b; margin-top: 10px; }
+.target-text { margin: 4px 0 0; font-size: 13px; line-height: 1.65; color: #1f2d3d; white-space: pre-wrap; overflow-wrap: anywhere; }
 .review-actions { display: flex; gap: 12px; flex-wrap: wrap; justify-content: space-between; border-top: 1px solid #eef2f8; padding-top: 16px; margin-top: 24px; }
 .review-actions-right { display: flex; gap: 8px; }
 .el-pagination { margin-top: 16px; justify-content: flex-end; }
 button:focus-visible { outline: 2px solid #2563eb; outline-offset: -2px; }
+@media (max-width: 1100px) { .proposal-compare { grid-template-columns: 1fr; } }
 @media (max-width: 850px) { .review-layout { grid-template-columns: 1fr; } .review-queue { border-right: 0; max-height: 240px; overflow: auto; border-bottom: 1px solid #dbe3ef; } .review-editor { padding: 16px; } .filters .el-input { width: 100%; } }
 </style>

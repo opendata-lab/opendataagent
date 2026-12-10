@@ -11,12 +11,20 @@
       <el-input
         v-model="modelValue.body"
         type="textarea"
-        :rows="bodyLimit > 500 ? 12 : 6"
+        :rows="bodyLimit > 1200 ? 12 : 6"
         :maxlength="bodyLimit"
         show-word-limit
         placeholder="具体做法、业务口径或参考文档，支持粘贴长文。不要写具体数值或客户名。"
       />
     </el-form-item>
+    <div class="field-row">
+      <el-form-item label="业务域" :error="errors.domain">
+        <el-input v-model="modelValue.domain" maxlength="64" show-word-limit placeholder="如：交易、调度（选填）" />
+      </el-form-item>
+      <el-form-item label="业务对象" :error="errors.canonical_subject">
+        <el-input v-model="modelValue.canonical_subject" maxlength="80" show-word-limit placeholder="如：订单、GMV（选填）" />
+      </el-form-item>
+    </div>
     <el-form-item label="作用于" required :error="errors.target">
       <el-select v-model="modelValue.target" style="width: 100%" filterable>
         <el-option label="全局（所有助手）" value="global" />
@@ -34,7 +42,7 @@ const props = defineProps({
   source: { type: String, default: 'manual' }
 })
 
-const bodyLimit = computed(() => (props.source === 'digest' ? 500 : 20000))
+const bodyLimit = computed(() => (props.source === 'digest' ? 1200 : 20000))
 const errors = reactive({})
 const submitted = ref(false)
 
@@ -44,6 +52,10 @@ function validate() {
     const value = String(props.modelValue[field] || '').trim()
     errors[field] = !value ? '请填写此项' : Array.from(value).length > limit ? `最多 ${limit} 字` : ''
   }
+  for (const [field, limit] of Object.entries({ domain: 64, canonical_subject: 80 })) {
+    const value = String(props.modelValue[field] || '').trim()
+    errors[field] = value && Array.from(value).length > limit ? `最多 ${limit} 字` : ''
+  }
   return Object.values(errors).every(error => !error)
 }
 
@@ -52,4 +64,6 @@ defineExpose({ validate, bodyLimit })
 </script>
 <style scoped>
 .hint { color: #64748b; font-size: 12px; line-height: 1.5; margin-top: 5px; }
+.field-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 640px) { .field-row { grid-template-columns: 1fr; } }
 </style>

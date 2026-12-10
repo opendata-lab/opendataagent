@@ -479,7 +479,8 @@ def test_create_topic_writes_user_id(monkeypatch):
     sql, params = conn.executed[0]
     assert "user_id, external_user_id" in sql
     assert "digest_target_agent_id" in sql
-    assert params[-4:] == [42, "", 0, None]
+    assert "digest_context_json" in sql
+    assert params[-5:] == [42, "", 0, None, None]
 
 
 # ---------------------------------------------------------------------------
