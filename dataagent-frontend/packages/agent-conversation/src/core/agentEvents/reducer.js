@@ -72,7 +72,7 @@ export function reducePiEvent(state, record) {
 
   switch (type) {
     case AgentEventType.CONTEXT_COMPACTION_STARTED: {
-      state.compactionText = '正在压缩较早的对话…'
+      state.compactionText = '正在压缩会话…'
       for (const block of state.blocks) {
         if (block.status === 'streaming') block.status = 'done'
       }
