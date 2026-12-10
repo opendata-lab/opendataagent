@@ -8,7 +8,7 @@
 
 ### Added
 
-- 对话组件与运行时新增自动压缩进行中提示：长会话触发上下文压缩期间，运行中状态行显示「正在压缩较早的对话…」，压缩完成、恢复输出或运行结束后自动清除。运行时新增 `context.compaction_started` 与 `context.compaction_completed` 中性事件并同步事件契约（见[设计](docs/design/2026-12-09-context-compaction-small-window-design.md)）。
+- 对话组件与运行时新增自动压缩进行中提示：长会话触发上下文压缩期间，运行中状态行显示「正在压缩会话…」，压缩完成、恢复输出或运行结束后自动清除。运行时新增 `context.compaction_started` 与 `context.compaction_completed` 中性事件并同步事件契约（见[设计](docs/design/2026-12-09-context-compaction-small-window-design.md)）。
 - 知识修改历史：生效知识每次变化（新建、编辑、通过更新提案、停用/启用、恢复）都保存完整版本，知识抽屉底部「修改历史」可查看任一版本并恢复；升级前已有的知识在第一次变化时先保存原内容。新增迁移 `20261210_000051`（只新增一张表）。
 - 知识总结提质（[#124](https://github.com/opendata-lab/opendataagent/pull/124)，见[设计](docs/design/2026-12-09-knowledge-digest-design.md)）：
   - **总结输入**：总结读取完成和报错的任务，以及当天收到点赞或点踩的早先任务。保留失败调用与修复它的那次调用的对应关系，同一工具、同一脚本的重试才标为修复。同时带上已有知识的快照，避免重复。

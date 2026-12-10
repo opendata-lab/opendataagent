@@ -151,7 +151,7 @@ describe('answer text', () => {
 
     await el.sendMessage('继续分析')
     await waitFrame()
-    expect(el.shadowRoot.querySelector('.dac-activity').textContent).toContain('正在压缩较早的对话…')
+    expect(el.shadowRoot.querySelector('.dac-activity').textContent).toContain('正在压缩会话…')
 
     advance?.()
     await waitFrame()

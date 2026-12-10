@@ -151,7 +151,7 @@ describe('Pi agent event reducer', () => {
       piEvent(AgentEventType.CONTENT_DELTA, { turn_id: 'turn-1', content_id: 'c-0', kind: 'answer', delta: 'part' }),
       piEvent(AgentEventType.CONTEXT_COMPACTION_STARTED, { reason: 'threshold' }),
     ])
-    expect(compacting.compactionText).toBe('正在压缩较早的对话…')
+    expect(compacting.compactionText).toBe('正在压缩会话…')
     expect(compacting.status).toBe('streaming')
     expect(compacting.blocks.every(block => block.status === 'done')).toBe(true)
 
