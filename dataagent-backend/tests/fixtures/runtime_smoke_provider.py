@@ -20,8 +20,13 @@ async def complete(request:Request):
     matches=re.findall(r'SMOKE:([A-Z_]+)',transcript)
     scenario=matches[-1] if matches else 'LIVENESS'
     tools=[m for m in messages if m.get('role')=='tool']
+    declared_tools=[tool['function']['name'] for tool in payload.get('tools',[])]
     calls=[]; answer='smoke-ok'
     def call(name,**args): calls.append({'id':f'call-{len(tools)}-{len(calls)}','type':'function','function':{'name':name,'arguments':json.dumps(args)}})
+    def mcp_tool(bare:str)->str:
+        matches=[name for name in declared_tools if name.endswith(f'__{bare}')]
+        assert len(matches)==1,(bare,declared_tools)
+        return matches[0]
     if scenario=='TOOLS':
         if not tools:
             call('write',path='sample.txt',content='alpha\nbeta\n')
@@ -34,10 +39,11 @@ async def complete(request:Request):
             call('bash',command=f'python -c \'from pathlib import Path; p=Path("{file}"); Path("output").mkdir(exist_ok=True); Path("output/count.txt").write_text(str(len(p.read_text()))); print(len(p.read_text()))\'')
         else: answer='tools-ok'
     elif scenario=='SANDBOX_ALLOWLIST':
-        tool_names={tool['function']['name'] for tool in payload['tools']}
+        tool_names=set(declared_tools)
         sandbox_names={'bash','read','write','edit','ls','find','grep'}
         assert tool_names & sandbox_names == {'read','ls','grep'}, tool_names
-        assert {'AskUserQuestion','smoke_read_large'} <= tool_names, tool_names
+        assert 'AskUserQuestion' in tool_names, tool_names
+        mcp_tool('smoke_read_large')
         if not tools: call('read',path='/opt/skills/chart-visualization/SKILL.md')
         else:
             assert 'name: chart-visualization' in json.dumps(tools,ensure_ascii=False), tools
@@ -57,7 +63,7 @@ async def complete(request:Request):
             call('write',path='approved.txt',content='approved')
         else: answer='plan-ok'
     elif scenario=='MCP_READ':
-        if not tools: call('smoke_read_large')
+        if not tools: call(mcp_tool('smoke_read_large'))
         elif len(tools)==1:
             file=re.search(r'/mnt/results/res_[a-z0-9]+\.json',json.dumps(tools[-1]))[0]
             call('bash',command=f'python -c \'import json; from pathlib import Path; d=json.loads(Path("{file}").read_text()); Path("output").mkdir(exist_ok=True); Path("output/rows.txt").write_text(str(len(d["rows"]))); print(len(d["rows"]))\'')
@@ -66,8 +72,8 @@ async def complete(request:Request):
         else: answer='mcp-read-ok'
     elif scenario in {'MCP_WRITE','MCP_DENY','MCP_UNKNOWN','MCP_ERROR'}:
         if not tools:
-            if scenario=='MCP_ERROR': call('smoke_write_rejected')
-            else: call('smoke_write_record',value=scenario,hold=scenario=='MCP_UNKNOWN')
+            if scenario=='MCP_ERROR': call(mcp_tool('smoke_write_rejected'))
+            else: call(mcp_tool('smoke_write_record'),value=scenario,hold=scenario=='MCP_UNKNOWN')
         else: answer='write-error-reported' if scenario=='MCP_ERROR' and 'MCP_TOOL_ERROR' in transcript else 'write-resumed-ok'
     elif scenario in {'BASH_TIMEOUT','CANCEL_BASH','CRASH_BASH'}:
         if not tools: call('bash',command='sleep 20 & wait')
