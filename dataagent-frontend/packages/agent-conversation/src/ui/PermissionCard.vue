@@ -6,8 +6,9 @@
       <span class="v2-perm-badge">{{ riskLabel }}</span>
       <span class="v2-perm-title"><strong>{{ toolLabel }}</strong> 需要你确认</span>
     </div>
-    <div v-if="block.summary && block.summary !== toolLabel && block.summary !== bareTool" class="v2-perm-summary">{{ block.summary }}</div>
+    <div v-if="block.summary && block.summary !== toolLabel && block.summary !== bareTool && block.summary !== block.tool_name" class="v2-perm-summary">{{ block.summary }}</div>
     <!-- The title comes from the MCP server, so the real name stays visible on the approval gate. -->
+    <div v-if="mcpServer" class="v2-perm-server">服务：<code>{{ mcpServer }}</code></div>
     <div class="v2-perm-tool">工具：<template v-if="block.tool_title">{{ block.tool_title }}（<code>{{ bareTool }}</code>）</template><code v-else>{{ bareTool }}</code></div>
     <details v-if="hasPreview" class="v2-perm-preview">
       <summary>参数详情</summary>
@@ -51,6 +52,7 @@
 <script setup>
 import { computed, nextTick, ref, watch } from 'vue'
 
+import { parseMcpToolName } from '../core/toolPresentation.js'
 import PlanCard from './PlanCard.vue'
 
 const props = defineProps({
@@ -69,10 +71,9 @@ watch(() => props.block._submitFailed, (failed) => {
 })
 
 const isPending = computed(() => (props.block.decision || 'pending') === 'pending')
-const bareTool = computed(() => {
-  const name = String(props.block.tool_name || '')
-  return name.startsWith('mcp__') ? name.split('__').pop() : name
-})
+const parsedMcp = computed(() => parseMcpToolName(props.block.tool_name))
+const mcpServer = computed(() => parsedMcp.value?.server || '')
+const bareTool = computed(() => parsedMcp.value?.tool || String(props.block.tool_name || ''))
 const toolLabel = computed(() => String(props.block.tool_title || '') || bareTool.value)
 const isPlan = computed(() => props.block.risk_level === 'plan')
 const isDestructive = computed(() => Boolean(props.block.destructive))
@@ -165,8 +166,8 @@ function confirmDeny() {
 .v2-perm-title strong { font-weight: 600; }
 .v2-perm-summary { font-size: 13px; color: #555; margin: 4px 0; white-space: pre-wrap; }
 
-.v2-perm-tool { font-size: 12px; color: #777; margin: 4px 0; }
-.v2-perm-tool code { background: #eef1f6; padding: 1px 5px; border-radius: 4px; }
+.v2-perm-server, .v2-perm-tool { font-size: 12px; color: #777; margin: 4px 0; }
+.v2-perm-server code, .v2-perm-tool code { background: #eef1f6; padding: 1px 5px; border-radius: 4px; }
 .v2-perm-preview { margin: 6px 0; }
 .v2-perm-preview pre {
   max-height: 200px;

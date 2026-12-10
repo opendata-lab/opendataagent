@@ -77,6 +77,8 @@ export interface ToolStartedPayload extends Record<string, unknown> {
 
 export interface McpServerConfig {
   name: string;
+  /** Registry display name used as `<server>` in `mcp__<server>__<tool>`. */
+  label?: string;
   type?: string;
   url?: string;
   headers?: Record<string, string>;
@@ -129,6 +131,7 @@ export interface CellInitPayload {
     payload: {
       tool_call_id?: string;
       tool_name: string;
+      mcp_tool_name?: string;
       server_name?: string;
       server_identity?: string;
       arguments: Record<string, unknown>;

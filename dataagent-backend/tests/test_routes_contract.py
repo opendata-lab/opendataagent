@@ -1098,11 +1098,12 @@ def test_permission_decision_remember_session_and_destructive_guard(monkeypatch)
             data={
                 "request_id": "req-create",
                 "tool_call_id": "call-1",
-                "tool_name": "create_table",
+                "tool_name": "mcp__odw_portal__create_table",
                 "risk_level": "high",
                 "destructive": False,
                 "payload_preview": {
-                    "tool_name": "create_table",
+                    "tool_name": "mcp__odw_portal__create_table",
+                    "mcp_tool_name": "create_table",
                     "server_identity": "srvhash-abc",
                     "annotations": {"readOnlyHint": False},
                 },

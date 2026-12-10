@@ -20,6 +20,7 @@ import { EventNormalizer, unwrapToolResult } from "./event-normalizer.js";
 
 
 import { connectMcpServers, McpToolError, type McpBridgeResult } from "../mcp/mcp-client.js";
+import { redact } from "../observability/redaction.js";
 import { logDiagnostic } from "../protocol/channel.js";
 import { saveResult } from "../context/result-files.js";
 import {
@@ -193,7 +194,6 @@ export class Cell {
       const reservedNames = new Set(["bash", "read", "write", "edit", "ls", "find", "grep", "AskUserQuestion", "ExitPlanMode"]);
       for (const tool of mcpBridge.tools as any[]) {
         if (reservedNames.has(tool.name)) throw new Error("MCP_TOOL_NAME_COLLISION");
-        reservedNames.add(tool.name);
         if (tool.mcpTitle) toolTitles.set(tool.name, tool.mcpTitle);
       }
       const interactionTools: ToolDefinition[] = [
@@ -365,7 +365,8 @@ export class Cell {
           const destructive = hints?.destructiveHint === true;
           const write = isMcp && (hints?.readOnlyHint !== true || destructive);
           const mode = planApproved ? "acceptEdits" : init.permission_mode ?? "default";
-          const toolKey = mcpTool?.mcpServerIdentity ? `${mcpTool.mcpServerIdentity}:${toolName}` : "";
+          const mcpToolName = mcpTool?.mcpToolName;
+          const toolKey = mcpTool?.mcpServerIdentity && mcpToolName ? `${mcpTool.mcpServerIdentity}:${mcpToolName}` : "";
           const sessionApproved = !destructive && Boolean(toolKey && approvedTools.has(toolKey));
           const needsApproval = write && !sessionApproved && mode !== "bypassPermissions" && (mode !== "acceptEdits" || destructive);
           const reason =
@@ -391,7 +392,9 @@ export class Cell {
             normalizer.markAwaitingApproval(toolCallId);
             park("permission", toolCallId, {
               tool_call_id: toolCallId,
-              tool_name: toolName, arguments: args, annotations: hints, plan_approved: planApproved,
+              tool_name: toolName,
+              mcp_tool_name: mcpToolName,
+              arguments: args, annotations: hints, plan_approved: planApproved,
               ...(toolTitles.get(toolName) ? { tool_title: toolTitles.get(toolName) } : {}),
               server_name: mcpTool?.mcpServerName,
               server_identity: mcpTool?.mcpServerIdentity,
@@ -493,13 +496,20 @@ export class Cell {
         let result = operation.operation_result;
         if (operation.operation_status !== "done") {
           if (!onOperationResult) throw new Error("Operation result persistence unavailable");
-          const tool: any = mcpBridge.tools.find((tool: any) => tool.name === operation.payload.tool_name &&
-            tool.mcpServerName === operation.payload.server_name && tool.mcpServerIdentity === operation.payload.server_identity);
+          const expectedMcpToolName = operation.payload.mcp_tool_name;
+          const tool: any = expectedMcpToolName
+            ? mcpBridge.tools.find(
+                (t: any) =>
+                  t.mcpToolName === expectedMcpToolName &&
+                  t.mcpServerIdentity === operation.payload.server_identity &&
+                  (operation.payload.server_name === undefined || t.mcpServerName === operation.payload.server_name)
+              )
+            : undefined;
           if (!tool) throw new Error("Approved MCP tool is no longer available");
           // Already counted when the call parked for approval in the previous segment.
           const turn_id = normalizer.turnId;
           const toolCallId = String(operation.payload.tool_call_id || operation.request_id);
-          emit(normalizer.toolStarted(toolCallId, tool.name, operation.payload.arguments));
+          emit(normalizer.toolStarted(toolCallId, tool.name, redact(operation.payload.arguments ?? {})));
           try {
             result = await tool.execute(toolCallId, operation.payload.arguments, this.cancellation.signal);
           } catch (error) {

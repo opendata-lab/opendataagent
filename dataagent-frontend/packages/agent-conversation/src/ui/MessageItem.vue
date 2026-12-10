@@ -234,7 +234,7 @@ const errorOf = (message) => {
 // These tools surface as their own cards (question / plan); a raw tool row
 // beside the card would only repeat it.
 const CARD_TOOLS = new Set(['AskUserQuestion', 'ExitPlanMode'])
-const isCardToolBlock = (block) => CARD_TOOLS.has(String(block?.name || '').split('__').pop())
+const isCardToolBlock = (block) => CARD_TOOLS.has(String(block?.name || ''))
 
 const isBlockActivelyProgressing = (block) => {
   if (!block) return false

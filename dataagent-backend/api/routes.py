@@ -558,7 +558,7 @@ def _record_permission_decision(task_id: str, payload: PermissionDecisionRequest
             annotations = preview.get("annotations") if isinstance(preview.get("annotations"), dict) else {}
             destructive = bool(current.get("destructive")) or annotations.get("destructiveHint") is True
             server_identity = str(preview.get("server_identity") or "").strip()
-            tool_name = str(preview.get("tool_name") or current.get("tool_name") or "").strip()
+            tool_name = str(preview.get("mcp_tool_name") or preview.get("tool_name") or current.get("tool_name") or "").strip()
             if not is_plan and not destructive and server_identity and tool_name:
                 effective_remember = "session"
                 remember_tool_key = f"{server_identity}:{tool_name}"

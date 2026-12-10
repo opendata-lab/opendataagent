@@ -127,6 +127,13 @@ export const formatSkillBootstrapLabel = (skillName) => {
   return value ? `加载技能（${value}）` : '加载技能'
 }
 
+export const parseMcpToolName = (rawName) => {
+  const name = String(rawName || '').trim()
+  const match = name.match(/^mcp__(.+?)__(.+)$/i)
+  if (!match) return null
+  return { server: match[1], tool: match[2] }
+}
+
 export const describeToolAction = (tool = {}) => {
   const name = String(tool?.name || tool?.toolName || '').trim()
   const lowerName = name.toLowerCase()
@@ -194,14 +201,14 @@ export const describeToolAction = (tool = {}) => {
   }
   const special = SPECIAL_TOOLS[lowerName]
   const title = kind === 'tool' && !special ? firstFilled(tool?.tool_title) : ''
+  const mcp = kind === 'tool' && !special ? parseMcpToolName(name) : null
   const iconKind = (kind === 'knowledge_read' || kind === 'knowledge_search')
     ? 'knowledge'
-    : (kind !== 'tool' ? kind : (special?.icon || iconKindFromName(name)))
+    : (kind !== 'tool' ? kind : (special?.icon || iconKindFromName(mcp ? mcp.tool : name)))
 
-  // Render MCP tool names (mcp__<server>__<tool>) as "<server> / <tool>"
-  // instead of the raw double-underscore identifier.
-  const mcpMatch = name.match(/^mcp__(.+?)__(.+)$/i)
-  const displayName = mcpMatch ? `${mcpMatch[1]} / ${mcpMatch[2]}` : name
+  // Render MCP tool names (mcp__<server>__<tool>) as "MCP · <server> / <title or tool>"
+  // so MCP calls stand out from generic tools and always identify their service.
+  const mcpLabel = mcp ? `MCP · ${mcp.server} / ${title || mcp.tool}` : ''
 
   const labelMap = {
     shell: '执行命令',
@@ -212,7 +219,7 @@ export const describeToolAction = (tool = {}) => {
     skill: '执行技能',
     knowledge_read: '查阅知识',
     knowledge_search: '搜索知识',
-    tool: special?.label || title || (displayName ? `执行工具：${displayName}` : '执行工具')
+    tool: special?.label || mcpLabel || title || (name ? `执行工具：${name}` : '执行工具')
   }
 
   let detail = ''
@@ -241,6 +248,9 @@ export const describeToolAction = (tool = {}) => {
     iconKind,
     label: labelMap[kind],
     title,
+    isMcp: Boolean(mcp),
+    mcpServer: mcp?.server || '',
+    mcpTool: mcp?.tool || '',
     detail,
     preview: detail,
     input,
