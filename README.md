@@ -159,7 +159,7 @@ npm --prefix dataagent-frontend run dev
 
 ## 贡献
 
-欢迎提交 Issue 和 PR，开始前请阅读 [贡献指南](CONTRIBUTING.md)。版本变更见 [CHANGELOG](CHANGELOG.md)，已确认的后续工作见 [docs/TODO.md](docs/TODO.md)。
+欢迎提交 Issue 和 PR，开始前请阅读 [贡献指南](CONTRIBUTING.md)。版本变更见 [CHANGELOG](CHANGELOG.md)，已确认的后续工作见 [Issues](https://github.com/opendata-lab/opendataagent/issues)。
 
 ## 许可证
 

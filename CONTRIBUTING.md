@@ -16,7 +16,7 @@
 3. 改了接口、契约或部署行为，同一个 PR 里更新相关文档。
 4. 本地跑通与改动相关的测试（见下）。CI 会跑后端、Pi 运行时与前端的全部测试。
 5. 提交信息用 [Conventional Commits](https://www.conventionalcommits.org/)，如 `fix(widget): ...`、`feat(runtime): ...`。
-6. 发现但不在本次修复的问题，记入 [docs/TODO.md](docs/TODO.md)。
+6. 发现但不在本次修复的问题，提交 [Issue](https://github.com/opendata-lab/opendataagent/issues)。
 
 ## 本地验证
 
