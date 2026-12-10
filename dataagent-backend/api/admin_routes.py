@@ -737,7 +737,6 @@ async def submit_agent_preview(
             agent_id=agent_id,
             provider_id=request.provider_id,
             model=request.model,
-            debug=True,
         )
         await anyio.to_thread.run_sync(
             agent_drafts.register_preview,

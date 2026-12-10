@@ -1,8 +1,10 @@
 """Saved changes may publish without a preview; revision checks still apply."""
+import inspect
 import json
 import pytest
 from fastapi.testclient import TestClient
 from api import admin_routes
+from core import task_submission_service
 from core.agent_draft_service import DraftConflict, check_revision, configuration, encode, publishable
 from core.agent_profile_service import build_agent_snapshot, default_agent_payload
 from main import app
@@ -93,3 +95,51 @@ def test_preview_submission_cannot_target_a_formal_chat(monkeypatch):
         headers=bearer_headers(admin.id),
     )
     assert response.status_code == 404
+
+
+def test_preview_submission_succeeds_and_matches_submit_message_task_signature(monkeypatch):
+    from tests.account_test_helpers import bearer_headers, install_fake_accounts
+
+    _, admin, _ = install_fake_accounts()
+    monkeypatch.setattr(admin_routes.agent_drafts, 'get', lambda _: {'revision': 1})
+
+    class Store:
+        def get_topic(self, topic_id, context=None):
+            return {'topic_id': topic_id, 'agent_id': 'a', 'is_agent_preview': True}
+
+    monkeypatch.setattr(admin_routes, 'get_topic_task_store', lambda: Store())
+    monkeypatch.setattr(admin_routes.agent_drafts, 'reserve_preview', lambda agent_id, rev, topic: 'tok_1')
+
+    registered = []
+    monkeypatch.setattr(
+        admin_routes.agent_drafts,
+        'register_preview',
+        lambda agent_id, rev, task_id, token: registered.append((agent_id, rev, task_id, token)),
+    )
+
+    submit_sig = inspect.signature(task_submission_service.submit_message_task)
+    submit_calls = []
+
+    async def fake_submit_message_task(*args, **kwargs):
+        bound = submit_sig.bind(*args, **kwargs)
+        submit_calls.append(dict(bound.arguments))
+        return {'task_id': 'task_preview_1', 'topic_id': bound.arguments['topic_id'], 'task_status': 'waiting'}
+
+    monkeypatch.setattr(admin_routes, 'submit_message_task', fake_submit_message_task)
+
+    response = TestClient(app).post(
+        '/api/v1/dataagent/agents/a/preview-tasks',
+        json={'expected_revision': 1, 'topic_id': 'preview_1', 'message_content': 'hello preview'},
+        headers=bearer_headers(admin.id),
+    )
+    assert response.status_code == 200
+    assert response.json()['task_id'] == 'task_preview_1'
+    assert submit_calls == [{
+        'topic_id': 'preview_1',
+        'message_type': 'text',
+        'message_content': 'hello preview',
+        'agent_id': 'a',
+        'provider_id': None,
+        'model': None,
+    }]
+    assert registered == [('a', 1, 'task_preview_1', 'tok_1')]
