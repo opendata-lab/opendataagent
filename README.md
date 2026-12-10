@@ -68,7 +68,7 @@ scripts/start.sh
 
 ### 离线部署
 
-每个 [Release](https://github.com/opendata-lab/opendataagent/releases) 附带离线部署包 `oda-deployment-<版本>.tar.xz`（`latest` 跟随 main 分支）：
+每个 [Release](https://github.com/opendata-lab/opendataagent/releases) 附带离线部署包 `oda-deployment-<版本>.tar.xz`（`nightly` 预发布跟随 `main` 分支）：
 
 ```bash
 tar -xJf oda-deployment-<版本>.tar.xz && cd oda-deployment
@@ -76,6 +76,13 @@ scripts/load-package-and-start.sh --package .
 ```
 
 自行打包、运行配置、登录、被宿主内嵌时的反向代理，以及从 OpenDataWorks 内置部署迁移旧数据，见 [部署指南](deploy/README.md)。
+
+### 发布渠道
+
+| 渠道 | 触发方式 | GitHub Release | Docker Hub 镜像标签 | 说明 |
+| --- | --- | --- | --- | --- |
+| 稳定版 (`vX.Y.Z`) | 推送 `v*` 标签 | 正式发布，带 `Latest` 标记 | `X.Y.Z`、`X.Y`、`latest` | 面向正式部署用户，`docker pull` 无 tag 默认拉取最新稳定版 |
+| 每日/开发预发布 (`nightly`) | 推送到 `main` 分支 | `nightly` 预发布（Pre-release），不抢占 `Latest` | `main` | 面向测试人员，离线包基于 `:main` 镜像打包 |
 
 ## 嵌入到你的系统
 

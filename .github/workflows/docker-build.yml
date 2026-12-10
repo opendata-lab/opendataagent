@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        default: latest
+        default: ''
 env:
   REGISTRY: docker.io
 # Only supersede PR checks; do not interrupt an active image/release publication.
@@ -74,12 +74,14 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ secrets.DOCKER_USERNAME }}/${{ matrix.service.image }}
+          flavor: |
+            latest=auto
           tags: |
             type=ref,event=branch
             type=ref,event=pr
             type=semver,pattern={{version}}
-            type=raw,value=latest,enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-            type=raw,value=${{ github.event.inputs.version }},enable=${{ github.event_name == 'workflow_dispatch' && github.event.inputs.version != '' && (github.event.inputs.version != 'latest' || github.ref == 'refs/heads/main') }}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=${{ github.event.inputs.version }},enable=${{ github.event_name == 'workflow_dispatch' && github.event.inputs.version != '' && github.event.inputs.version != 'latest' }}
 
       - name: Login to Docker Hub
         if: github.event_name != 'pull_request'
@@ -150,28 +152,30 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          prerelease: false
+          make_latest: 'true'
           body_path: release_body.md
           files: |
             oda-deployment-${{ env.VERSION }}.tar.xz
             oda-deployment-${{ env.VERSION }}.tar.xz.sha256
 
-  create-latest-release:
+  create-nightly-release:
     needs: build-and-push
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     concurrency:
-      group: create-latest-release
+      group: create-nightly-release
       cancel-in-progress: true
     permissions:
       contents: write
     env:
-      RELEASE_TAG: latest
-      IMAGE_TAG: latest
+      RELEASE_TAG: nightly
+      IMAGE_TAG: main
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Create latest offline deployment package
+      - name: Create nightly offline deployment package
         run: |
           scripts/create-offline-package.sh \
             --namespace "${{ secrets.DOCKER_USERNAME }}" \
@@ -180,11 +184,13 @@ jobs:
             --platform linux/amd64
           sha256sum "oda-deployment-${RELEASE_TAG}.tar.xz" > "oda-deployment-${RELEASE_TAG}.tar.xz.sha256"
 
-      - name: Create latest release body
+      - name: Create nightly release body
         run: |
           NS="${{ secrets.DOCKER_USERNAME }}"
           {
             echo "## DataAgent ${RELEASE_TAG}"
+            echo ""
+            echo "基于 \`main\` 分支自动构建的预发布版本（pre-release），仅供测试使用；正式环境请使用最新稳定版 \`vX.Y.Z\`。"
             echo ""
             echo "Source commit: \`${{ github.sha }}\`"
             echo ""
@@ -198,9 +204,9 @@ jobs:
             echo "docker pull ${NS}/oda-backend:${IMAGE_TAG}"
             echo "docker pull ${NS}/oda-sandbox:${IMAGE_TAG}"
             echo '```'
-          } > latest_release_body.md
+          } > nightly_release_body.md
 
-      - name: Reset latest release and tag
+      - name: Reset nightly release and tag
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -211,13 +217,15 @@ jobs:
           fi
           gh api -X DELETE "repos/${REPO}/git/refs/tags/${RELEASE_TAG}" >/dev/null 2>&1 || true
 
-      - name: Create latest release
+      - name: Create nightly release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          name: DataAgent latest
+          name: DataAgent nightly
           target_commitish: ${{ github.sha }}
-          body_path: latest_release_body.md
+          prerelease: true
+          make_latest: 'false'
+          body_path: nightly_release_body.md
           files: |
             oda-deployment-${{ env.RELEASE_TAG }}.tar.xz
             oda-deployment-${{ env.RELEASE_TAG }}.tar.xz.sha256
