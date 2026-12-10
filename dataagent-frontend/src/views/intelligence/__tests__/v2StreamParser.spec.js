@@ -19,6 +19,7 @@ describe('createChatState', () => {
       usage: null,
       errorText: null,
       retryText: '',
+      compactionText: '',
     })
   })
 })

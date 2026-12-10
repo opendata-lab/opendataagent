@@ -422,7 +422,31 @@ export class Cell {
       this.agent = agent;
       this.session = sdk.session;
       let modelRetries = 0;
+      let compacting = false;
       sdk.session.subscribe((event) => {
+        if (event.type === "compaction_start") {
+          if (event.reason === "threshold" || event.reason === "overflow") {
+            compacting = true;
+            emit(sm.createEvent("context.compaction_started", { reason: event.reason }));
+          }
+          return;
+        }
+        if (event.type === "compaction_end") {
+          const ok = Boolean(event.result) && !event.aborted && !event.errorMessage;
+          if (!ok) {
+            logDiagnostic(
+              `context compaction failed (${event.reason}): ${event.errorMessage ?? (event.aborted ? "aborted" : "no result")}`,
+              { level: "WARN" }
+            );
+          }
+          if (!compacting) {
+            if (ok) logDiagnostic(`unmatched compaction_end (${event.reason})`, { level: "WARN" });
+            return;
+          }
+          compacting = false;
+          emit(sm.createEvent("context.compaction_completed", { reason: event.reason, ok }));
+          return;
+        }
         if (event.type === "auto_retry_end" && event.success) modelRetries = 0;
         if (event.type !== "auto_retry_start") return;
         modelRetries = event.attempt;

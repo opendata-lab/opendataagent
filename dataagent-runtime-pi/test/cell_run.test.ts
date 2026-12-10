@@ -965,3 +965,135 @@ test("unconfigured model context window falls back to governance max_context_tok
   await runCell(init, capture);
   assert.deepEqual(windows, [64_000, 128_000]);
 });
+
+function longHistory(turns = 6, chunkChars = 10_000) {
+  // ~30k estimated tokens: above keepRecentTokens (20k) so prepareCompaction has
+  // entries to summarize, yet below the 65536 - 16384 = 49152 pre-prompt threshold.
+  const history: Array<{ role: string; content: string }> = [];
+  for (let i = 0; i < turns; i += 1) {
+    history.push({ role: "user", content: `turn-${i}-q ` + "x".repeat(chunkChars) });
+    history.push({ role: "assistant", content: `turn-${i}-a ` + "y".repeat(chunkChars) });
+  }
+  return history;
+}
+
+test("emits context.compaction_started then context.compaction_completed when threshold compaction runs", async (t) => {
+  const root = workspace(); t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let calls = 0;
+  const factory = () => ({
+    model: resolveModel("faux", "faux-1", "/v1/messages", undefined, 65_536),
+    streamFn: (() => {
+      calls += 1;
+      const stream = createAssistantMessageEventStream();
+      const isSummaryCall = calls > 1;
+      const text = isSummaryCall ? "## Goal\nCompacted summary" : "answer";
+      const usage = isSummaryCall
+        ? { input: 1000, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 1100, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }
+        : { input: 55_000, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 55_100, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+      queueMicrotask(() => {
+        const message = {
+          role: "assistant" as const,
+          content: [{ type: "text" as const, text }],
+          api: "faux" as const,
+          provider: "faux",
+          model: "faux-1",
+          usage,
+          stopReason: "stop" as const,
+          timestamp: Date.now(),
+        };
+        stream.push({ type: "start", partial: message as never });
+        stream.push({ type: "done", reason: "stop", message: message as never });
+        stream.end();
+      });
+      return stream;
+    }) as never,
+  });
+
+  const init = initPayload(root, {
+    history: longHistory(),
+    prompt: "next question",
+    model: { provider_id: "faux", api_format: "/v1/messages", model_id: "faux-1", context_window: 65_536 },
+  });
+  const { events, result } = await runCell(init, factory as never);
+
+  assert.equal(result.terminal_status, "success", result.error);
+  assert.equal(calls, 2, "expected answer call plus compaction summary call");
+  const compactionEvents = events.filter((e) => e.type.startsWith("context.compaction_"));
+  assert.deepEqual(
+    compactionEvents.map((e) => [e.type, e.payload]),
+    [
+      ["context.compaction_started", { reason: "threshold" }],
+      ["context.compaction_completed", { reason: "threshold", ok: true }],
+    ]
+  );
+});
+
+test("does not forward an unmatched compaction_end when overflow recovery fails twice", async (t) => {
+  const root = workspace(); t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let calls = 0;
+  const factory = () => ({
+    model: resolveModel("faux", "faux-1", "/v1/messages", undefined, 65_536),
+    streamFn: (() => {
+      calls += 1;
+      const stream = createAssistantMessageEventStream();
+      // Call 1: overflow error -> Pi starts overflow compaction (compaction_start + summary call + compaction_end)
+      // Call 2: compaction summary call -> succeeds
+      // Call 3: retried prompt still overflows -> Pi emits unmatched compaction_end without compaction_start
+      const isSummaryCall = calls === 2;
+      queueMicrotask(() => {
+        if (isSummaryCall) {
+          const message = {
+            role: "assistant" as const,
+            content: [{ type: "text" as const, text: "## Goal\nCompacted summary" }],
+            api: "faux" as const,
+            provider: "faux",
+            model: "faux-1",
+            usage: { input: 1000, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 1100, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+            stopReason: "stop" as const,
+            timestamp: Date.now(),
+          };
+          stream.push({ type: "start", partial: message as never });
+          stream.push({ type: "done", reason: "stop", message: message as never });
+          stream.end();
+        } else {
+          const errorMessage = "prompt is too long: 70000 tokens > 65536 maximum";
+          const message = {
+            role: "assistant" as const,
+            content: [],
+            api: "faux" as const,
+            provider: "faux",
+            model: "faux-1",
+            usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+            stopReason: "error" as const,
+            errorMessage,
+            // Must be strictly newer than the compaction entry's millisecond timestamp,
+            // or Pi treats the retry error as pre-compaction and skips line 2445.
+            timestamp: Date.now() + calls * 1000,
+          };
+          stream.push({ type: "start", partial: message as never });
+          stream.push({ type: "error", reason: "error", error: message as never });
+          stream.end();
+        }
+      });
+      return stream;
+    }) as never,
+  });
+
+  const init = initPayload(root, {
+    history: longHistory(),
+    prompt: "overflowing question",
+    model: { provider_id: "faux", api_format: "/v1/messages", model_id: "faux-1", context_window: 65_536 },
+  });
+  const { events, result } = await runCell(init, factory as never);
+
+  assert.equal(result.terminal_status, "failed");
+  assert.equal(calls, 3, "expected initial overflow, compaction summary, and second overflow");
+  const compactionEvents = events.filter((e) => e.type.startsWith("context.compaction_"));
+  assert.deepEqual(
+    compactionEvents.map((e) => [e.type, e.payload]),
+    [
+      ["context.compaction_started", { reason: "overflow" }],
+      ["context.compaction_completed", { reason: "overflow", ok: true }],
+    ]
+  );
+});
