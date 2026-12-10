@@ -33,6 +33,7 @@
 
 ### Fixed
 
+- 知识总结：整批候选被丢弃的三种情况也会记日志——模型没写候选文件（`experience.digest.no_candidates_file`）、文件既不是数组也不是带 `candidates` 的对象（`experience.digest.unexpected_shape`，附顶层字段名）、候选超过 10 条只保留前 10 条（`experience.digest.over_limit`）。
 - 知识目录：业务域和业务对象为可选字段，未填写的知识（包括 0.6.0 之前的全部存量知识）直接列在目录开头，不再归到「未分类」分组；知识全文中也不再写「业务域：未分类」。（[#126](https://github.com/opendata-lab/opendataagent/pull/126)）
 - 知识总结：模型没填业务域、业务对象或 `claim_key` 的候选不再被丢弃，照常进入待审核（这三项都缺时不参与去重）；候选因任何原因被跳过时都会记日志并写明原因。（[#128](https://github.com/opendata-lab/opendataagent/pull/128)）
 - 窄宽度下输入框底栏保持一行：左右两组不再折行，选择器先省略文字；底栏宽度不足 320px 时权限模式只显示盾牌图标（颜色区分模式，悬停看全称）。权限模式收起时显示短名（Accept / Plan / Bypass），列表里仍是全称和说明。修复 0.5.0 中 Widget 选择「Bypass permissions」后「+」与权限模式折成两行的问题。对话组件包与应用同版本发布（0.5.1）。
