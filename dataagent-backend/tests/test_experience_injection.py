@@ -148,8 +148,8 @@ def test_semantic_catalog_groups_by_domain_and_subject_with_unclassified_fallbac
     assert "#### GMV" in catalog
     assert "### 调度" in catalog
     assert "#### Worker 分组" in catalog
-    assert "### 未分类" in catalog
-    assert "#### 未分类" in catalog
+    # domain / canonical_subject are optional: entries without them are listed ungrouped, no 「未分类」 heading.
+    assert "未分类" not in catalog
     assert "### procedure" not in catalog
     assert "### fact" not in catalog
     assert "### bi_dw.dws_trade_order_d" not in catalog
@@ -161,8 +161,9 @@ def test_semantic_catalog_groups_by_domain_and_subject_with_unclassified_fallbac
     idx_ret = catalog.index("[procedure] exp_ret")
     idx_enum = catalog.index("[fact] exp_enum")
     idx_gmv_hdr = catalog.index("#### GMV")
-    idx_unclassified = catalog.index("### 未分类")
-    assert idx_trade < idx_order < idx_ret < idx_enum < idx_gmv_hdr < idx_unclassified
+    idx_legacy = catalog.index("exp_legacy")
+    # Ungrouped entries come first, before any heading, so they don't read as part of a group.
+    assert idx_legacy < idx_trade < idx_order < idx_ret < idx_enum < idx_gmv_hdr
 
 
 def test_catalog_enforces_count_char_and_byte_budgets_while_all_files_written(tmp_path):
