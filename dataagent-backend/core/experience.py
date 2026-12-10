@@ -682,6 +682,8 @@ def create_experience(
                     updated_by,
                 ),
             )
+            if status != "pending":
+                _snapshot_version(cur, experience_id, "created", uid=user_id, updated_by=updated_by)
         conn.commit()
     finally:
         conn.close()
@@ -706,6 +708,47 @@ def _merge_source_task_ids(existing: list[str], incoming: list[str]) -> list[str
             seen.add(val)
             merged.append(val)
     return merged[:20]
+
+
+_VERSION_COLUMNS = (
+    "title", "when_text", "content", "status", "scope", "agent_id",
+    "domain", "canonical_subject", "claim_key", "entry_type", "subtype", "meta_json",
+)
+_RESTORED_COLUMNS = (
+    "title", "when_text", "content", "domain", "canonical_subject", "claim_key", "entry_type", "subtype", "meta_json",
+)
+
+
+def _snapshot_version(
+    cur,
+    experience_id: str,
+    source: str,
+    *,
+    source_ref: str | None = None,
+    uid: int | None = None,
+    updated_by: str = "",
+) -> None:
+    """Append the entry's current row to its history as the next version."""
+    cols = ", ".join(_VERSION_COLUMNS)
+    cur.execute(
+        f"""
+        INSERT INTO da_agent_experience_version
+            (experience_id, version_no, source, source_ref, user_id, updated_by, {cols})
+        SELECT e.experience_id,
+               (SELECT COALESCE(MAX(v.version_no), 0) + 1 FROM da_agent_experience_version v
+                WHERE v.experience_id = e.experience_id),
+               %s, %s, %s, %s, {", ".join("e." + c for c in _VERSION_COLUMNS)}
+        FROM da_agent_experience e WHERE e.experience_id = %s
+        """,
+        (source, source_ref, uid, updated_by, experience_id),
+    )
+
+
+def _ensure_baseline(cur, experience_id: str) -> None:
+    """Entries from before version history get their pre-change state saved as version 1."""
+    cur.execute("SELECT 1 FROM da_agent_experience_version WHERE experience_id = %s LIMIT 1", (experience_id,))
+    if not cur.fetchone():
+        _snapshot_version(cur, experience_id, "baseline")
 
 
 _PATCH_ALLOWED_FIELDS = frozenset({
@@ -796,6 +839,7 @@ def _approve_update_proposal(
     updated_by: str,
 ) -> None:
     target = _load_active_target(cur, current, fields["scope"], fields["agent_id"])
+    _ensure_baseline(cur, target["experience_id"])
     cleaned_when = _clean_text(
         changes["when_text"] if "when_text" in changes else current["when_text"],
         "when_text",
@@ -839,6 +883,10 @@ def _approve_update_proposal(
             target["experience_id"],
         ),
     )
+    _snapshot_version(
+        cur, target["experience_id"], "proposal_applied",
+        source_ref=current["experience_id"], uid=uid, updated_by=updated_by,
+    )
     # Keep the proposal row with its final applied fields for evaluation export.
     cur.execute(
         """
@@ -879,6 +927,7 @@ def _approve_deprecate_proposal(
     updated_by: str,
 ) -> None:
     target = _load_active_target(cur, current, fields["scope"], fields["agent_id"])
+    _ensure_baseline(cur, target["experience_id"])
     now_dt = utc_now()
 
     cur.execute(
@@ -888,6 +937,10 @@ def _approve_deprecate_proposal(
         WHERE experience_id = %s
         """,
         (uid, updated_by, target["experience_id"]),
+    )
+    _snapshot_version(
+        cur, target["experience_id"], "disabled",
+        source_ref=current["experience_id"], uid=uid, updated_by=updated_by,
     )
     cur.execute(
         """
@@ -926,6 +979,9 @@ def _edit_experience(
 ) -> None:
     updates: list[str] = []
     params: list[Any] = []
+    live = current["status"] != "pending"
+    if live:
+        _ensure_baseline(cur, current["experience_id"])
 
     if "status" in changes:
         updates.append("status = %s")
@@ -977,6 +1033,15 @@ def _edit_experience(
         f"UPDATE da_agent_experience SET {', '.join(updates)} WHERE experience_id = %s",
         params,
     )
+    if approving_add:
+        source = "approved"
+    elif not live:
+        return  # editing a pending proposal: proposals have no history
+    elif set(changes) == {"status"}:
+        source = "enabled" if next_status == "active" else "disabled"
+    else:
+        source = "edited"
+    _snapshot_version(cur, current["experience_id"], source, uid=uid, updated_by=updated_by)
 
 
 def update_experience(
@@ -1047,10 +1112,107 @@ def delete_experience(experience_id: str) -> bool:
         with conn.cursor() as cur:
             cur.execute("DELETE FROM da_agent_experience WHERE experience_id = %s", (experience_id,))
             deleted = cur.rowcount > 0
+            cur.execute("DELETE FROM da_agent_experience_version WHERE experience_id = %s", (experience_id,))
         conn.commit()
         return deleted
     finally:
         conn.close()
+
+
+def list_experience_versions(experience_id: str) -> list[dict[str, Any]]:
+    """Newest first; each version holds the entry's full content at that point."""
+    conn = _connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT v.*, u.display_name AS user_display_name, u.username AS user_username
+                FROM da_agent_experience_version v
+                LEFT JOIN da_user u ON u.id = v.user_id
+                WHERE v.experience_id = %s
+                ORDER BY v.version_no DESC
+                """,
+                (experience_id,),
+            )
+            rows = cur.fetchall() or []
+    finally:
+        conn.close()
+    versions = []
+    for row in rows:
+        meta = _safe_json_load(row.get("meta_json"))
+        versions.append({
+            "version_no": int(row["version_no"]),
+            "source": row["source"],
+            "source_ref": row.get("source_ref"),
+            "updated_by": (
+                str(row.get("user_display_name") or "").strip()
+                or str(row.get("user_username") or "").strip()
+                or str(row.get("updated_by") or "")
+            ),
+            "created_at": _safe_rfc3339(row.get("created_at")),
+            "title": row["title"],
+            "when_text": row["when_text"],
+            "body": row["content"],
+            "status": row["status"],
+            "domain": row.get("domain"),
+            "canonical_subject": row.get("canonical_subject"),
+            "claim_key": row.get("claim_key"),
+            "entry_type": row.get("entry_type"),
+            "subtype": row.get("subtype"),
+            "meta": meta if isinstance(meta, dict) else {},
+        })
+    return versions
+
+
+def restore_experience_version(
+    experience_id: str,
+    version_no: int,
+    *,
+    user_id: int | None = None,
+    updated_by: str = "",
+) -> dict[str, Any] | None:
+    """Bring back a version's content and classification; status and scope stay as they are."""
+    uid = int(user_id) if user_id is not None else None
+    conn = _connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM da_agent_experience WHERE experience_id = %s", (experience_id,))
+            row = cur.fetchone()
+            if not row:
+                return None
+            current = _row_to_item(row)
+            if current["status"] == "pending" or _is_archived_proposal_item(current):
+                raise ValueError("only live knowledge entries have versions to restore")
+            cur.execute(
+                "SELECT * FROM da_agent_experience_version WHERE experience_id = %s AND version_no = %s",
+                (experience_id, int(version_no)),
+            )
+            version = cur.fetchone()
+            if not version:
+                raise ValueError(f"version {version_no} does not exist")
+            _ensure_baseline(cur, experience_id)
+            dedup_key = compute_dedup_key(
+                current["scope"], current["agent_id"], version.get("canonical_subject"), version.get("claim_key")
+            )
+            assignments = ", ".join(f"{c} = %s" for c in _RESTORED_COLUMNS)
+            cur.execute(
+                f"""
+                UPDATE da_agent_experience
+                SET {assignments}, dedup_key = %s, user_id = %s, updated_by = %s, updated_at = CURRENT_TIMESTAMP
+                WHERE experience_id = %s
+                """,
+                (*(version.get(c) for c in _RESTORED_COLUMNS), dedup_key, uid, updated_by, experience_id),
+            )
+            _snapshot_version(
+                cur, experience_id, "restored", source_ref=str(int(version_no)), uid=uid, updated_by=updated_by,
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    return get_experience(experience_id)
 
 
 def active_experiences_for(agent_id: str) -> list[dict[str, Any]]:

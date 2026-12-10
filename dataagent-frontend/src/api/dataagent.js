@@ -215,6 +215,16 @@ export const dataagentApi = {
     return dataagentRequest.delete(`/v1/nl2sql-admin/experiences/${encodeURIComponent(experienceId)}`)
   },
 
+  listExperienceVersions(experienceId) {
+    return dataagentRequest.get(`/v1/nl2sql-admin/experiences/${encodeURIComponent(experienceId)}/versions`)
+  },
+
+  restoreExperienceVersion(experienceId, versionNo) {
+    return dataagentRequest.post(
+      `/v1/nl2sql-admin/experiences/${encodeURIComponent(experienceId)}/versions/${encodeURIComponent(versionNo)}/restore`
+    )
+  },
+
   getExperienceInjectionPreview(agentId) {
     return dataagentRequest.get('/v1/nl2sql-admin/experiences/injection-preview', { params: { agent_id: agentId } })
   },

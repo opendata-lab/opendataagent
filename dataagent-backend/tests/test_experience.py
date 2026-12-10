@@ -249,6 +249,29 @@ def mem_db(monkeypatch):
             created_at TEXT DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT DEFAULT CURRENT_TIMESTAMP
         );
+        CREATE TABLE da_agent_experience_version (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            experience_id TEXT NOT NULL,
+            version_no INTEGER NOT NULL,
+            source TEXT NOT NULL,
+            source_ref TEXT,
+            title TEXT NOT NULL,
+            when_text TEXT NOT NULL,
+            content TEXT NOT NULL,
+            status TEXT NOT NULL,
+            scope TEXT NOT NULL,
+            agent_id TEXT,
+            domain TEXT,
+            canonical_subject TEXT,
+            claim_key TEXT,
+            entry_type TEXT,
+            subtype TEXT,
+            meta_json TEXT,
+            user_id INTEGER,
+            updated_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (experience_id, version_no)
+        );
         """
     )
     raw.commit()
@@ -2080,3 +2103,69 @@ def test_candidates_without_domain_subject_or_claim_key_are_stored_and_skips_are
     assert len(stored) == 1 and stored[0]["domain"] is None and stored[0]["canonical_subject"] is None
     assert stored[0]["dedup_key"] is None
     assert any("candidate_skipped" in r.getMessage() and "no source_task_ids" in r.getMessage() for r in caplog.records)
+
+
+
+# ---- Version history (use cases 1–3 of the 2026-12-10 修改历史 addendum) ----
+
+def _versions(experience_id):
+    return experience.list_experience_versions(experience_id)
+
+
+def test_anchor1_create_then_two_edits_gives_three_full_versions(mem_db):
+    e = experience.create_experience(
+        title="订单口径", when_text="算订单数时", body="v1 正文", scope="agent", agent_id=AGENT,
+    )
+    experience.update_experience(e["experience_id"], body="v2 正文")
+    experience.update_experience(e["experience_id"], title="订单口径（修订）", body="v3 正文")
+    versions = _versions(e["experience_id"])
+    assert [v["version_no"] for v in versions] == [3, 2, 1]
+    assert [v["source"] for v in versions] == ["edited", "edited", "created"]
+    assert [v["body"] for v in versions] == ["v3 正文", "v2 正文", "v1 正文"]
+    assert versions[0]["title"] == "订单口径（修订）" and versions[2]["title"] == "订单口径"
+
+
+def test_anchor2_approved_update_keeps_the_replaced_content(mem_db):
+    target = experience.create_experience(
+        title="旧标题", when_text="场景", body="旧正文", scope="agent", agent_id=AGENT,
+    )
+    proposal = experience.create_experience(
+        title="新标题", when_text="场景", body="新正文", scope="agent", agent_id=AGENT, status="pending",
+        digest_topic_id="topic_digest", operation="update", target_experience_id=target["experience_id"],
+    )
+    assert _versions(proposal["experience_id"]) == []  # pending proposals have no history
+    experience.update_experience(proposal["experience_id"], status="active")
+    versions = _versions(target["experience_id"])
+    assert [(v["version_no"], v["source"]) for v in versions] == [(2, "proposal_applied"), (1, "created")]
+    assert versions[0]["source_ref"] == proposal["experience_id"]
+    assert versions[0]["body"] == "新正文" and versions[1]["body"] == "旧正文"
+
+
+def test_anchor3_restore_brings_back_an_old_version_and_records_it(mem_db):
+    e = experience.create_experience(
+        title="标题", when_text="场景", body="v1", scope="agent", agent_id=AGENT, domain="交易", canonical_subject="订单",
+    )
+    experience.update_experience(e["experience_id"], body="v2", domain="调度")
+    restored = experience.restore_experience_version(e["experience_id"], 1)
+    assert restored["body"] == "v1" and restored["domain"] == "交易" and restored["status"] == "active"
+    versions = _versions(e["experience_id"])
+    assert (versions[0]["version_no"], versions[0]["source"], versions[0]["source_ref"]) == (3, "restored", "1")
+    with pytest.raises(ValueError):
+        experience.restore_experience_version(e["experience_id"], 99)
+
+
+def test_entries_from_before_history_get_a_baseline_on_first_change(mem_db):
+    e = experience.create_experience(
+        title="旧条目", when_text="场景", body="升级前的正文", scope="agent", agent_id=AGENT,
+    )
+    mem_db.execute("DELETE FROM da_agent_experience_version")  # as if created before 0.6.1
+    mem_db.commit()
+    experience.update_experience(e["experience_id"], status="disabled")
+    versions = _versions(e["experience_id"])
+    assert [(v["version_no"], v["source"], v["status"]) for v in versions] == [
+        (2, "disabled", "disabled"),
+        (1, "baseline", "active"),
+    ]
+    assert versions[1]["body"] == "升级前的正文"
+    assert experience.delete_experience(e["experience_id"])
+    assert _versions(e["experience_id"]) == []

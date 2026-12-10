@@ -82,6 +82,7 @@ from models.schemas import (
     ExperienceCreateRequest,
     ExperiencePage,
     ExperienceUpdateRequest,
+    ExperienceVersion,
     McpServerCreateRequest,
     McpServerDetectionResponse,
     McpServerListResponse,
@@ -472,6 +473,36 @@ def admin_update_experience(
     if updated is None:
         raise HTTPException(status_code=404, detail="experience not found")
     return updated
+
+
+@settings_router.get(
+    "/experiences/{experience_id}/versions",
+    response_model=list[ExperienceVersion],
+    dependencies=[Depends(require_admin)],
+)
+def admin_list_experience_versions(experience_id: str):
+    if experience.get_experience(experience_id) is None:
+        raise HTTPException(status_code=404, detail="experience not found")
+    return experience.list_experience_versions(experience_id)
+
+
+@settings_router.post(
+    "/experiences/{experience_id}/versions/{version_no}/restore",
+    response_model=Experience,
+    dependencies=[Depends(require_admin)],
+)
+def admin_restore_experience_version(
+    experience_id: str,
+    version_no: int,
+    user_id: int = Depends(current_user_id),
+):
+    try:
+        restored = experience.restore_experience_version(experience_id, version_no, user_id=user_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if restored is None:
+        raise HTTPException(status_code=404, detail="experience not found")
+    return restored
 
 
 # ---- Admin Topics Audit ----------------------------------------------------

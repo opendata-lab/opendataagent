@@ -18,8 +18,11 @@
 | 4 | 管理员审核：通过、驳回、修改；更新提案改到已有知识 | 通过一条 `update` 提案 → 目标知识内容变为新内容，原始提案保留；驳回 → 目标不变 |
 | 5 | 新会话能用上知识 | 审核通过一条「交易 → 订单」知识 → 新会话系统提示词的目录在「交易 / 订单」下列出它，agent 可按目录 `read` 正文；主站、Widget、OntoFoundry 正常展示该读取 |
 | 6 | 导出评估结果给 Claude | 知识页「导出评估」 → 选日期范围 → JSON 中每条提案有原始提案、最终内容与审核结论 |
+| 7 | 查看某条知识的修改历史（2026-12-10 追加） | 新建一条知识后编辑两次 → 历史有 3 个版本，每版内容完整，标明来源（新建/编辑/通过更新提案/停用/恢复） |
+| 8 | 通过「更新」提案后，被替换的旧内容可查 | 通过一条更新提案 → 目标知识历史多一版，来源写明提案 ID，上一版内容完整 |
+| 9 | 恢复到某个历史版本 | 历史中选 v1 点「恢复」 → 当前内容等于 v1，历史再多一条「恢复到历史版本 v1」 |
 
-- **非目标**：多人并发审核、独立审核日志表、自动脱敏处理、手动总结条数/助手数上限、总结工件过期清理策略。
+- **非目标**：多人并发审核、独立审核日志表、自动脱敏处理、手动总结条数/助手数上限、总结工件过期清理策略；修改历史不做并发控制、不记待审核提案、不做逐行差异高亮、不做历史清理。
 
 ## 问题
 
@@ -197,6 +200,7 @@
 
 ## 接口与存储变化
 
+- **修改历史**（迁移 `20261210_000051`，仅新增表 `da_agent_experience_version`）：生效或已停用的知识每次变化（新建、审核通过、编辑、通过更新提案、停用/启用、恢复）后，把整行内容存为下一个版本（`version_no` 递增，`source` 与 `source_ref` 记录来源）；0.6.1 之前的条目在第一次变化前先存一份「升级前的内容」作为 v1。待审核提案不记历史；删除知识时历史一起删除。接口：`GET /api/v1/nl2sql-admin/experiences/{id}/versions`（新到旧）、`POST .../versions/{n}/restore`（恢复标题、适用场景、正文、业务域/对象、类型与 `meta`，状态与作用范围不变，并记一条 `restored`）。前端在知识抽屉底部显示「修改历史」，可展开任一版本并「恢复此版本」。
 - **数据库迁移**（`20261209_000050`，基于 Alembic head `20261203_000049`，全部增量可空/带默认值）：
   - `da_agent_experience` 新增列：`domain VARCHAR(64) NULL`、`canonical_subject VARCHAR(80) NULL`、`claim_key VARCHAR(80) NULL`、`entry_type VARCHAR(32) NULL`、`subtype VARCHAR(32) NULL`、`operation VARCHAR(16) NOT NULL DEFAULT 'add'`、`target_experience_id VARCHAR(64) NULL`、`dedup_key VARCHAR(64) NULL`、`meta_json MEDIUMTEXT NULL`、`review_decision VARCHAR(24) NULL`、`reviewed_at DATETIME NULL`、`original_proposal_json MEDIUMTEXT NULL`；新增索引 `idx_da_agent_experience_domain_subject(status, domain, canonical_subject)`、`idx_da_agent_experience_target(target_experience_id)`、`idx_da_agent_experience_dedup(scope, agent_id, dedup_key)`。
   - `da_agent_topic` 新增列：`digest_context_json MEDIUMTEXT NULL`（记录总结运行 `mode`/`day`/`run_day`/`source_topic_ids`）。

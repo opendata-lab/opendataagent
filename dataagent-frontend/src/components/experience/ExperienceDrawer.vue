@@ -25,6 +25,12 @@
       </dl>
     </template>
     <ExperienceSources v-if="item" :item="item" :digest-agent-id="digestAgentId" />
+    <ExperienceHistory
+      v-if="item && !editing && item.status !== 'pending'"
+      :experience-id="item.experience_id"
+      :readonly="readonly"
+      @restored="onRestored"
+    />
     <template #footer>
       <div class="drawer-actions">
         <template v-if="editing">
@@ -53,6 +59,7 @@ import { dataagentApi } from '@/api/dataagent'
 import { formatDateTime } from '@/utils/time'
 import ExperienceFields from './ExperienceFields.vue'
 import ExperienceSources from './ExperienceSources.vue'
+import ExperienceHistory from './ExperienceHistory.vue'
 import { entryForm, entryPayload } from './entryForm'
 
 const props = defineProps({
@@ -86,6 +93,11 @@ const formatTime = value => formatDateTime(value, '')
 watch(() => [props.modelValue, props.item, props.editing], () => {
   if (props.modelValue) form.value = entryForm(props.item)
 })
+
+function onRestored() {
+  emit('update:modelValue', false)
+  emit('saved')
+}
 
 async function save() {
   if (saving.value || !await fieldsRef.value.validate()) return
