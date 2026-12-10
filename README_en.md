@@ -36,6 +36,18 @@ OpenDataAgent (DataAgent) is a standalone agent platform. Administrators configu
 
 It ships without any built-in data platform. External systems are reached only through MCP servers bound explicitly to an agent, and every call carries the execution identity (user and agent), so the MCP side decides what data is visible. [OpenDataWorks](https://github.com/opendata-lab/opendataworks) is one host integrated this way.
 
+## Screenshots
+
+Chat: the agent reasons, runs SQL, then answers with a chart and a summary; "查看工作过程" expands each step.
+
+![Chat](docs/images/chat.png)
+
+Agent builder: prompt, Skills, MCP, sandbox tools and preview debugging on one page.
+
+![Agent builder](docs/images/agent-builder.png)
+
+Screenshots are from the frontend demo mode (`npm run dev:demo`) with demo data.
+
 ## Features
 
 - **Agent composition**: combine a model, system prompt, MCP servers, skills and run budgets in the admin console, with separate drafts and published versions.
