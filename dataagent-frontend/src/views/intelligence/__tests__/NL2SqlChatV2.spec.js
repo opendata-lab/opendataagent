@@ -100,6 +100,7 @@ vi.mock('element-plus', () => ({
 }))
 
 import NL2SqlChatV2 from '../NL2SqlChatV2.vue'
+import { PERMISSION_MODE_OPTIONS } from '../permissionModes'
 
 const makeTopic = (topicId, title) => ({
   topic_id: topicId,
@@ -907,5 +908,20 @@ describe('NL2SqlChatV2 URL location', () => {
     dropdown.vm.$emit('command', 'digest-topic')
     await flushPromises()
     expect(ElMessage.warning).toHaveBeenCalledWith('没有符合条件的已完成任务')
+  })
+
+  it('renders the shared permission mode options in the same order, labels, and descriptions', async () => {
+    const wrapper = mountChat()
+    await flushPromises()
+    await nextTick()
+    const trigger = conversation(wrapper).shadowRoot.querySelector('[data-control="permission-mode"]')
+    trigger.click()
+    await nextTick()
+    const rendered = [...trigger.closest('.dac-option-picker').querySelectorAll('[role="option"]')].map((el) => ({
+      value: el.getAttribute('data-value'),
+      label: el.querySelector('.dac-option-name')?.textContent,
+      desc: el.querySelector('.dac-option-desc')?.textContent,
+    }))
+    expect(rendered).toEqual(PERMISSION_MODE_OPTIONS.map(({ value, label, desc }) => ({ value, label, desc })))
   })
 })

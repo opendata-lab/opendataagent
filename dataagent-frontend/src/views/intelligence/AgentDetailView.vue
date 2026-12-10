@@ -650,6 +650,7 @@ import { createNl2SqlApiClient, DATAAGENT_CLIENT_HEADERS } from "@/api/nl2sql";
 import { useAuthStore } from "@/stores/auth";
 import { withAgentContext } from "@/router/agentContext";
 import { createNl2SqlTransport } from "./nl2sqlTransport";
+import { PERMISSION_MODE_OPTIONS } from "./permissionModes";
 import Icon from "./AgentWorkbenchIcon.vue";
 import ChatMcpConfigDialog from "./ChatMcpConfigDialog.vue";
 import AgentExperienceCards from "@/components/experience/AgentExperienceCards.vue";
@@ -725,6 +726,7 @@ const previewTopicId = ref(""),
   activeTaskId = ref(""),
   runStatus = ref(""),
   previewRevision = ref(0),
+  previewPermissionMode = ref("default"),
   previewError = ref("");
 const publishDialog = ref(null),
   publishAck = ref(false);
@@ -739,6 +741,9 @@ const previewComposerConfig = computed(() => ({
   providers: previewProviders.value,
   default_provider_id: runtimeConfig.value.default_provider_id,
   default_model: runtimeConfig.value.default_model,
+  defaultContextWindow: runtimeConfig.value.default_context_window,
+  permissionModes: PERMISSION_MODE_OPTIONS,
+  permissionMode: previewPermissionMode.value,
   slashCommands: buildCommands(form.skill_folders),
   uploadBeforeConversation: true,
 }));
@@ -1012,9 +1017,16 @@ async function loadDetail() {
     }
     applyAgent(agent);
     if (canManage.value && agent.preview_topic_id) {
+      const previewTopic = await api.topicApi
+        ?.getTopic?.(agent.preview_topic_id)
+        .catch(() => null);
+      if (generation !== loadGeneration) return;
+      previewPermissionMode.value = previewTopic?.permission_mode || "default";
       previewRevision.value = agent.revision;
       previewTopicId.value = agent.preview_topic_id;
       activeTaskId.value = agent.preview_task_id || "";
+    } else {
+      previewPermissionMode.value = "default";
     }
     if (canManage.value) loadGrantsAndPickers();
   } catch (error) {
@@ -1133,7 +1145,10 @@ function captureRecord(record) {
 function detachPreview(remount = true) {
   previewTopicId.value = "";
   previewRevision.value = 0;
-  if (remount) conversationKey.value++;
+  if (remount) {
+    previewPermissionMode.value = "default";
+    conversationKey.value++;
+  }
   activeTaskId.value = "";
   runStatus.value = "";
   records.value = [];
@@ -1162,6 +1177,7 @@ function previewTransportFactory(topicId) {
           message_content: data.content,
           provider_id: data.provider_id,
           model: data.model,
+          permission_mode: data.permission_mode,
         }),
       streamSdkEvents: (taskId, options) =>
         api.taskApi.streamSdkEvents(taskId, {

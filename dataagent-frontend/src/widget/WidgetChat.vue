@@ -166,6 +166,7 @@ import { createNl2SqlApiClient } from '@/api/nl2sql'
 import { createNl2SqlTransport } from '@/views/intelligence/nl2sqlTransport'
 import { useTopicList } from '@/views/intelligence/useTopicList'
 import { normalizeTopic } from '@/views/intelligence/topicHelpers'
+import { PERMISSION_MODE_OPTIONS } from '@/views/intelligence/permissionModes'
 import { formatRelativeTime } from '@/utils/time'
 import { isWidgetLoginRequired, normalizePermissionMode } from './config'
 import { createWidgetDemoStore, DEMO_PROVIDERS } from './demoTransport'
@@ -195,12 +196,6 @@ const DEFAULT_SUGGESTIONS = [
   '各工作流发布操作类型占比'
 ]
 const TOPIC_STATUS_REFRESH_INTERVAL_MS = 3000
-const PERMISSION_MODE_OPTIONS = [
-  { value: 'default', label: 'Default', desc: '每次写操作前都需确认' },
-  { value: 'acceptEdits', label: 'Accept edits', name: 'Accept', desc: '草稿写自动执行，发布/上线仍确认' },
-  { value: 'plan', label: 'Plan mode', name: 'Plan', desc: '先只读出计划，批准后再执行' },
-  { value: 'bypassPermissions', label: 'Bypass permissions', name: 'Bypass', desc: '全部自动执行，不再确认' },
-]
 const SDK_TO_TOPIC_STATUS = {
   queued: 'waiting',
   running: 'running',

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick, reactive } from 'vue'
 
 import WidgetChat from '../WidgetChat.vue'
+import { PERMISSION_MODE_OPTIONS } from '@/views/intelligence/permissionModes'
 import messageActionsSource from '../../../packages/agent-conversation/src/ui/MessageActions.vue?raw'
 import composerSource from '../../../packages/agent-conversation/src/ui/Composer.vue?raw'
 
@@ -1555,5 +1556,19 @@ describe('WidgetChat unified conversation', () => {
         expect(wrapper.find('.query-sidebar').exists()).toBe(false)
       } finally { obs.restore() }
     })
+  })
+
+  it('renders the shared permission mode options in the same order, labels, and descriptions', async () => {
+    const { wrapper } = mountChat()
+    await settle(false)
+    const trigger = convShadow(wrapper).querySelector('[data-control="permission-mode"]')
+    trigger.click()
+    await nextTick()
+    const rendered = [...trigger.closest('.dac-option-picker').querySelectorAll('[role="option"]')].map((el) => ({
+      value: el.getAttribute('data-value'),
+      label: el.querySelector('.dac-option-name')?.textContent,
+      desc: el.querySelector('.dac-option-desc')?.textContent,
+    }))
+    expect(rendered).toEqual(PERMISSION_MODE_OPTIONS.map(({ value, label, desc }) => ({ value, label, desc })))
   })
 })

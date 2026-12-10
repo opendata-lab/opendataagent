@@ -80,21 +80,27 @@ def test_static_workbench_route_does_not_match_public_agent_route(monkeypatch):
     assert response.json()[0]['published_version'] == 0
 
 
-def test_preview_submission_cannot_target_a_formal_chat(monkeypatch):
+@pytest.mark.parametrize('topic', [
+    {'agent_id': 'a', 'is_agent_preview': False},
+    {'agent_id': 'other', 'is_agent_preview': True},
+])
+def test_preview_submission_cannot_target_a_formal_chat(monkeypatch, topic):
     from tests.account_test_helpers import bearer_headers, install_fake_accounts
 
     _, admin, _ = install_fake_accounts()
     monkeypatch.setattr(admin_routes.agent_drafts, 'get', lambda _: {'revision': 1})
+    updated = []
     class Store:
-        def get_topic(self, _, context=None):
-            return {'agent_id': 'a', 'is_agent_preview': False}
+        def get_topic(self, _, context=None): return topic
+        def update_topic(self, *args, **kwargs): updated.append((args, kwargs))
     monkeypatch.setattr(admin_routes, 'get_topic_task_store', lambda: Store())
     response = TestClient(app).post(
         '/api/v1/dataagent/agents/a/preview-tasks',
-        json={'expected_revision': 1, 'topic_id': 'formal', 'message_content': 'test'},
+        json={'expected_revision': 1, 'topic_id': 'formal', 'message_content': 'test', 'permission_mode': 'bypassPermissions'},
         headers=bearer_headers(admin.id),
     )
     assert response.status_code == 404
+    assert updated == []
 
 
 def test_preview_submission_succeeds_and_matches_submit_message_task_signature(monkeypatch):
@@ -102,21 +108,22 @@ def test_preview_submission_succeeds_and_matches_submit_message_task_signature(m
 
     _, admin, _ = install_fake_accounts()
     monkeypatch.setattr(admin_routes.agent_drafts, 'get', lambda _: {'revision': 1})
+    updated = []
 
     class Store:
         def get_topic(self, topic_id, context=None):
             return {'topic_id': topic_id, 'agent_id': 'a', 'is_agent_preview': True}
+        def update_topic(self, topic_id, **kwargs):
+            updated.append((topic_id, kwargs))
 
     monkeypatch.setattr(admin_routes, 'get_topic_task_store', lambda: Store())
     monkeypatch.setattr(admin_routes.agent_drafts, 'reserve_preview', lambda agent_id, rev, topic: 'tok_1')
-
     registered = []
     monkeypatch.setattr(
         admin_routes.agent_drafts,
         'register_preview',
         lambda agent_id, rev, task_id, token: registered.append((agent_id, rev, task_id, token)),
     )
-
     submit_sig = inspect.signature(task_submission_service.submit_message_task)
     submit_calls = []
 
@@ -134,6 +141,7 @@ def test_preview_submission_succeeds_and_matches_submit_message_task_signature(m
     )
     assert response.status_code == 200
     assert response.json()['task_id'] == 'task_preview_1'
+    assert updated == []
     assert submit_calls == [{
         'topic_id': 'preview_1',
         'message_type': 'text',
@@ -143,3 +151,46 @@ def test_preview_submission_succeeds_and_matches_submit_message_task_signature(m
         'model': None,
     }]
     assert registered == [('a', 1, 'task_preview_1', 'tok_1')]
+
+
+def test_preview_submission_updates_permission_mode_only_after_reserve(monkeypatch):
+    from tests.account_test_helpers import bearer_headers, install_fake_accounts
+
+    _, admin, _ = install_fake_accounts()
+    monkeypatch.setattr(admin_routes.agent_drafts, 'get', lambda _: {'revision': 1})
+    order = []
+
+    class Store:
+        def get_topic(self, topic_id, context=None):
+            return {'topic_id': topic_id, 'agent_id': 'a', 'is_agent_preview': True}
+        def update_topic(self, topic_id, *, permission_mode=None, context=None):
+            order.append(('update', topic_id, permission_mode, context['user_id']))
+
+    monkeypatch.setattr(admin_routes, 'get_topic_task_store', lambda: Store())
+    monkeypatch.setattr(admin_routes.agent_drafts, 'reserve_preview', lambda *_: (order.append('reserve'), 'tok_1')[1])
+    monkeypatch.setattr(admin_routes.agent_drafts, 'register_preview', lambda *_: None)
+
+    async def fake_submit(**kwargs):
+        order.append('submit')
+        return {'task_id': 'task_plan_1', 'topic_id': kwargs['topic_id'], 'task_status': 'waiting'}
+
+    monkeypatch.setattr(admin_routes, 'submit_message_task', fake_submit)
+    headers = bearer_headers(admin.id)
+
+    ok = TestClient(app).post(
+        '/api/v1/dataagent/agents/a/preview-tasks',
+        json={'expected_revision': 1, 'topic_id': 'preview_1', 'message_content': 'hi', 'permission_mode': 'plan'},
+        headers=headers,
+    )
+    assert ok.status_code == 200 and ok.json()['task_id'] == 'task_plan_1'
+    assert order == ['reserve', ('update', 'preview_1', 'plan', admin.id), 'submit']
+
+    order.clear()
+    monkeypatch.setattr(admin_routes.agent_drafts, 'reserve_preview', lambda *_: (_ for _ in ()).throw(DraftConflict('busy')))
+    conflict = TestClient(app).post(
+        '/api/v1/dataagent/agents/a/preview-tasks',
+        json={'expected_revision': 1, 'topic_id': 'preview_1', 'message_content': 'hi', 'permission_mode': 'bypassPermissions'},
+        headers=headers,
+    )
+    assert conflict.status_code == 409
+    assert order == []
