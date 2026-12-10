@@ -68,7 +68,7 @@ After startup, configure a model under Settings, then add MCP servers and bind t
 
 ### Offline deployment
 
-Every [release](https://github.com/opendata-lab/opendataagent/releases) carries an offline package `oda-deployment-<version>.tar.xz` (`latest` follows the main branch):
+Every [release](https://github.com/opendata-lab/opendataagent/releases) carries an offline package `oda-deployment-<version>.tar.xz` (`nightly` pre-release follows the `main` branch):
 
 ```bash
 tar -xJf oda-deployment-<version>.tar.xz && cd oda-deployment
@@ -76,6 +76,13 @@ scripts/load-package-and-start.sh --package .
 ```
 
 See the [deployment guide](deploy/README.md) for building your own package, runtime settings, login, reverse proxying for host embedding, and migrating data from the OpenDataWorks bundled deployment.
+
+### Release channels
+
+| Channel | Trigger | GitHub Release | Docker Hub tags | Notes |
+| --- | --- | --- | --- | --- |
+| Stable (`vX.Y.Z`) | Push `v*` tag | Full release marked `Latest` | `X.Y.Z`, `X.Y`, `latest` | For production; `docker pull` without a tag pulls the newest stable release |
+| Nightly (`nightly`) | Push to `main` | `nightly` pre-release, never `Latest` | `main` | For testing; offline package is built from `:main` images |
 
 ## Embedding
 
