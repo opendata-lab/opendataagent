@@ -2,6 +2,7 @@ schema: spec-driven
 
 context: |
   Write all OpenSpec artifacts in Chinese (simplified). Keep code identifiers, paths and commands as they are.
+  Keep OpenSpec structural keywords (`## ADDED Requirements`, `### Requirement:`, `#### Scenario:`, `WHEN`/`THEN`, `MUST`/`SHALL`) in English; write all prose in Chinese.
   Canonical specs under openspec/specs/ describe current observable behavior; record proposed changes as delta specs under openspec/changes/.
   Follow AGENTS.md for stack, testing and verification commands.
   Size every change for the real use: an intranet deployment with a handful of admins and analysts, not an enterprise multi-tenant system.
@@ -29,4 +30,4 @@ operations:
       - Put screenshots and verification reports in the pull request, not in the repository.
   archive:
     guidance:
-      - Archive only after the pull request is merged, and run openspec validate before and after.
+      - Archive inside the same pull request before marking it ready for review, and run openspec validate before and after (`openspec validate <id> --strict`, then `openspec archive <id> --yes`, then `openspec validate --all --strict`).

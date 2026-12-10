@@ -354,13 +354,15 @@ export const WIDGET_STYLES = `
   grid-template-columns: 220px minmax(0, 1fr);
 }
 
-/* Floating mode: history panel is an overlay drawer so opening/closing it
-   never changes the panel width or squeezes the chat area. */
-.query-workbench.is-floating.is-history-open {
+/* Floating mode and narrow inline mode: history panel is an overlay drawer so
+   opening/closing it never changes the panel width or squeezes the chat area. */
+.query-workbench.is-floating.is-history-open,
+.query-workbench.is-inline.is-narrow-inline.is-history-open {
   grid-template-columns: minmax(0, 1fr);
 }
 
-.query-workbench.is-floating .query-sidebar {
+.query-workbench.is-floating .query-sidebar,
+.query-workbench.is-inline.is-narrow-inline .query-sidebar {
   position: absolute;
   inset: 0 auto 0 0;
   z-index: 12;
@@ -369,12 +371,66 @@ export const WIDGET_STYLES = `
   border-right: 1px solid var(--sidebar-border);
 }
 
-.query-workbench.is-floating .query-sidebar-backdrop {
+.query-workbench.is-floating .query-sidebar-backdrop,
+.query-workbench.is-inline.is-narrow-inline .query-sidebar-backdrop {
   display: block;
 }
 
 .query-workbench .query-sidebar-backdrop {
   display: none;
+}
+
+.query-inline-topbar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--line-soft);
+  background: #ffffff;
+}
+
+.query-inline-history-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #ffffff;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.query-inline-history-btn:hover {
+  background: var(--surface-muted);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  color: var(--accent);
+}
+
+.query-inline-history-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.query-inline-history-icon {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+
+.query-inline-history-btn .odw-badge-dot {
+  position: static;
+  box-shadow: none;
+}
+
+.query-workbench.is-narrow-inline .query-notice-capsule {
+  top: 48px;
 }
 
 .query-main-head-left {

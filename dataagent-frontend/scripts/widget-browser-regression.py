@@ -694,6 +694,10 @@ def run_suite(screenshots_dir: Path | None = None):
           <div id="inline-host" style="width:920px;height:680px;"></div>
           <script src="/widget/dataagent-widget.bundle.js"></script>
         </body></html>""",
+        "/fixture/narrow-inline.html": """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>Narrow Inline Sidebar Regression</title></head><body style="margin:16px;background:#f8fafc;">
+          <div id="narrow-inline-host" style="width:440px;height:680px;"></div>
+          <script src="/widget/dataagent-widget.bundle.js"></script>
+        </body></html>""",
         "/fixture/coexist.html": """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>SDK + Widget Coexist</title></head><body>
           <script type="module">
             import { defineAgentConversation } from '/sdk/index.js';
@@ -1134,6 +1138,78 @@ def run_suite(screenshots_dir: Path | None = None):
             }""")
             assert auth_res["loginGateVisible"] is True and auth_res["loginEventsDelta"] == 1
             report["scenarios"]["mock_401_login_gate"] = {"ok": True, **auth_res}
+            assert not page_errors, f"Unexpected page errors: {page_errors}"
+            page.close()
+
+            # ── 6. Narrow/Wide Inline History Sidebar & Floating Drawer Regression ──
+            state.reset()
+            page = browser.new_page(viewport={"width": 1280, "height": 820})
+            page_errors = []
+            page.on("pageerror", lambda e: page_errors.append(str(e)))
+            page.goto(f"{base}/fixture/narrow-inline.html", wait_until="load")
+            page.evaluate(f"""async () => {{
+              window.__inlineCtrl = window.DataAgentWidget.installWidget({{
+                displayMode: 'inline', containerId: 'narrow-inline-host', websiteId: 'site-auth', userId: 'tester-01',
+                agentId: 'agent-real', projectName: '窄容器内联验证', projectColor: '#2563eb', apiBaseUrl: '{base}'
+              }});
+              await new Promise(r => setTimeout(r, 350));
+            }}""")
+            snap(page, "inline-440-collapsed")
+            narrow_init = page.evaluate("""() => {
+              const s = document.querySelector('#narrow-inline-host [data-odw-widget-root]').shadowRoot;
+              return { sidebar: !!s.querySelector('.query-sidebar'), backdrop: !!s.querySelector('.query-sidebar-backdrop'),
+                toggle: !!s.querySelector('[data-testid="inline-history-toggle"]'),
+                convVisible: (s.querySelector('dataagent-widget-conversation')?.getBoundingClientRect().width || 0) > 300 };
+            }""")
+            assert narrow_init == {"sidebar": False, "backdrop": False, "toggle": True, "convVisible": True}, narrow_init
+
+            page.evaluate("async () => { document.querySelector('#narrow-inline-host [data-odw-widget-root]').shadowRoot.querySelector('[data-testid=\"inline-history-toggle\"]').click(); await new Promise(r => setTimeout(r, 150)); }")
+            snap(page, "inline-440-open")
+            narrow_flow = page.evaluate("""async () => {
+              const wait = (ms) => new Promise(r => setTimeout(r, ms));
+              const hostBox = document.getElementById('narrow-inline-host');
+              const s = hostBox.querySelector('[data-odw-widget-root]').shadowRoot;
+              const openPos = getComputedStyle(s.querySelector('.query-sidebar')).position;
+              const openMask = !!s.querySelector('.query-sidebar-backdrop');
+              s.querySelector('[data-testid="history-topic-topic-rich"]').click(); await wait(250);
+              const collapsedAfterSelect = !s.querySelector('.query-sidebar') && !s.querySelector('.query-sidebar-backdrop');
+              s.querySelector('[data-testid="inline-history-toggle"]').click(); await wait(100);
+              s.querySelector('.query-sidebar-backdrop').click(); await wait(100);
+              const collapsedAfterMask = !s.querySelector('.query-sidebar') && !s.querySelector('.query-sidebar-backdrop');
+              s.querySelector('[data-testid="inline-history-toggle"]').click(); await wait(100);
+              s.querySelector('[data-testid="new-conversation"]').click(); await wait(100);
+              const collapsedAfterNew = !s.querySelector('.query-sidebar');
+              hostBox.style.width = '600px'; await wait(150);
+              const boundary600Narrow = !s.querySelector('.query-sidebar') && !!s.querySelector('[data-testid="inline-history-toggle"]');
+              hostBox.style.width = '800px'; await wait(150);
+              const wideVisible = !!s.querySelector('.query-sidebar') && !s.querySelector('[data-testid="inline-history-toggle"]');
+              const widePos = getComputedStyle(s.querySelector('.query-sidebar')).position;
+              s.querySelector('[data-testid="history-topic-topic-rich"]').click(); await wait(200);
+              const wideStaysOpen = !!s.querySelector('.query-sidebar');
+              hostBox.style.width = '440px'; await wait(150);
+              const shrunkToNarrow = !s.querySelector('.query-sidebar') && !!s.querySelector('[data-testid="inline-history-toggle"]');
+              hostBox.style.width = '800px'; await wait(150);
+              const restoredToWide = !!s.querySelector('.query-sidebar') && !s.querySelector('[data-testid="inline-history-toggle"]');
+              return { openPos, openMask, collapsedAfterSelect, collapsedAfterMask, collapsedAfterNew, boundary600Narrow, wideVisible, widePos, wideStaysOpen, shrunkToNarrow, restoredToWide };
+            }""")
+            assert narrow_flow["openPos"] == "absolute" and narrow_flow["openMask"] and narrow_flow["widePos"] != "absolute", narrow_flow
+            assert all(narrow_flow[k] for k in ("collapsedAfterSelect", "collapsedAfterMask", "collapsedAfterNew", "boundary600Narrow", "wideVisible", "wideStaysOpen", "shrunkToNarrow", "restoredToWide")), narrow_flow
+            snap(page, "inline-800-wide")
+
+            floating_check = page.evaluate(f"""async () => {{
+              window.__inlineCtrl.destroy();
+              const ctrl = window.DataAgentWidget.installWidget({{ displayMode: 'floating', websiteId: 'site-auth', userId: 'tester-01', agentId: 'agent-real', projectName: '悬浮面板验证', apiBaseUrl: '{base}' }});
+              ctrl.open(); await new Promise(r => setTimeout(r, 300));
+              const s = document.querySelector('[data-odw-widget-root]').shadowRoot;
+              const initClosed = !s.querySelector('.query-sidebar') && !s.querySelector('[data-testid="inline-history-toggle"]');
+              s.querySelector('.odw-history-toggle').click(); await new Promise(r => setTimeout(r, 150));
+              const opened = !!s.querySelector('.query-sidebar') && !!s.querySelector('.query-sidebar-backdrop') && !s.querySelector('[data-testid="inline-history-toggle"]');
+              s.querySelector('.query-sidebar-backdrop').click(); await new Promise(r => setTimeout(r, 150));
+              return {{ initClosed, opened, closedByMask: !s.querySelector('.query-sidebar') }};
+            }}""")
+            assert floating_check == {"initClosed": True, "opened": True, "closedByMask": True}, floating_check
+            snap(page, "floating-panel")
+            report["scenarios"]["inline_narrow_wide_and_floating_sidebar"] = {"ok": True, **narrow_init, **narrow_flow, **floating_check}
             assert not page_errors, f"Unexpected page errors: {page_errors}"
             page.close()
 

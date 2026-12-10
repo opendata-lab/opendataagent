@@ -1,9 +1,11 @@
 <template>
   <div
+    ref="workbenchRef"
     class="query-workbench"
     :class="{
       'is-inline': isInline,
       'is-floating': !isInline,
+      'is-narrow-inline': isNarrowInline,
       'is-history-open': historyVisible
     }"
   >
@@ -55,6 +57,27 @@
     </aside>
 
     <main class="query-main">
+      <div v-if="showInlineHistoryBar" class="query-inline-topbar">
+        <button
+          class="query-inline-history-btn"
+          type="button"
+          data-testid="inline-history-toggle"
+          aria-label="历史会话"
+          title="历史会话"
+          :aria-expanded="historyVisible ? 'true' : 'false'"
+          @click="toggleInlineHistory"
+        >
+          <svg class="query-inline-history-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 3v5h5" />
+            <path d="M3.05 13A9 9 0 1 0 6 5.3L3 8" />
+            <path d="M12 7v5l4 2" />
+          </svg>
+          <span>历史会话</span>
+          <span v-if="props.state.unreadNoticeCount > 0" class="odw-badge-dot is-completed" title="有后台会话已完成" />
+          <span v-else-if="props.state.workingCount > 0" class="odw-badge-dot is-working" title="后台任务进行中" />
+        </button>
+      </div>
+
       <transition name="odw-capsule-anim">
         <div
           v-if="activeCapsuleNotice && !loginRequired"
@@ -275,8 +298,29 @@ const {
   listTopicsParams: () => ({ page: 1, page_size: 50, agent_id: agentId.value || undefined }),
 })
 
+const INLINE_NARROW_BREAKPOINT = 600
+const workbenchRef = ref(null)
+const isNarrowInline = ref(false)
+let workbenchResizeObserver = null
+
+const syncNarrowInline = (measuredWidth) => {
+  if (!isInline.value) {
+    isNarrowInline.value = false
+    return
+  }
+  const width = Number.isFinite(measuredWidth)
+    ? measuredWidth
+    : (workbenchRef.value?.getBoundingClientRect?.()?.width || 0)
+  const nextNarrow = width > 0 && width <= INLINE_NARROW_BREAKPOINT
+  if (nextNarrow && !isNarrowInline.value) {
+    props.state.historyOpen = false
+  }
+  isNarrowInline.value = nextNarrow
+}
+
 const currentTopic = activeTopic
-const historyVisible = computed(() => isInline.value || Boolean(props.state.historyOpen))
+const showInlineHistoryBar = computed(() => isInline.value && isNarrowInline.value && !loginRequired.value)
+const historyVisible = computed(() => (isInline.value && !isNarrowInline.value) || Boolean(props.state.historyOpen))
 const hasWorkingTopicRecord = computed(() => topics.value.some((topic) => isTopicWorking(topic)))
 
 watch(topicId, (value) => { props.state.topicId = value || null }, { immediate: true, flush: 'sync' })
@@ -610,6 +654,17 @@ watch(canDeliverPendingOutbound, (ready) => {
 // ---- History drawer, notifications, and background status polling ----------
 const closeHistory = () => {
   props.state.historyOpen = false
+}
+
+const toggleInlineHistory = () => {
+  props.state.historyOpen = !props.state.historyOpen
+  if (props.state.historyOpen) {
+    props.state.track?.('history_open')
+    emit('event', { name: 'history:open' })
+  } else {
+    props.state.track?.('history_close')
+    emit('event', { name: 'history:close' })
+  }
 }
 
 const prevTopicStatusMap = new Map()
@@ -953,6 +1008,18 @@ watch(
 )
 
 onMounted(async () => {
+  if (isInline.value && workbenchRef.value) {
+    syncNarrowInline()
+    if (typeof ResizeObserver === 'function') {
+      workbenchResizeObserver = new ResizeObserver((entries) => {
+        const entry = entries[0]
+        const boxSize = Array.isArray(entry?.borderBoxSize) ? entry.borderBoxSize[0] : entry?.borderBoxSize
+        const width = boxSize?.inlineSize ?? entry?.contentRect?.width
+        syncNarrowInline(width)
+      })
+      workbenchResizeObserver.observe(workbenchRef.value)
+    }
+  }
   if (loginRequired.value) return
   await loadConfig()
   if (unmounted || loginRequired.value) return
@@ -979,6 +1046,8 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   unmounted = true
   sessionEpoch += 1
+  workbenchResizeObserver?.disconnect()
+  workbenchResizeObserver = null
   stopTopicStatusRefresh()
   if (copyNoticeTimer) window.clearTimeout(copyNoticeTimer)
   if (capsuleTimer) window.clearTimeout(capsuleTimer)

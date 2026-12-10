@@ -27,8 +27,7 @@ This repo uses [OpenSpec](https://github.com/Fission-AI/OpenSpec) (CLI `openspec
   3. For each artifact in order (`proposal`, `specs`, `design`, `tasks`): run `openspec instructions <artifact> --change <id>`, write the file it names using its template. `openspec status --change <id>` shows what is left.
   4. Get the proposal and specs reviewed before writing code. If scope drifts during implementation, update the artifacts first.
   5. `openspec instructions apply --change <id>`, implement the tasks, tick them in `tasks.md`.
-  6. `openspec validate <id>` must pass before opening the pull request. The PR lists every scenario as passed or not run.
-  7. After merge: `openspec archive <id>` (merges the delta specs into `openspec/specs/`), `openspec validate --all`, commit in a follow-up PR.
+  6. `openspec validate <id> --strict` must pass before archiving. Before marking the pull request ready for review, archive the change inside the same PR: run `openspec archive <id> --yes` (merges the delta specs into `openspec/specs/` and moves the change to `openspec/changes/archive/YYYY-MM-DD-<id>/`), then `openspec validate --all --strict`. The PR lists every scenario as passed or not run; reviewers review the archived change and updated specs together with the code.
 - Existing `docs/design/` and `docs/plans/` documents are history: read them for background, do not add new ones.
 - Applicability:
   - repository-wide rules apply to the whole repo
