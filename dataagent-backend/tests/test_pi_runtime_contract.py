@@ -332,10 +332,14 @@ async def test_total_timeout_terminates_a_wedged_cell(tmp_path: Path):
         """
     )
 
+    async def commit(*_):
+        pytest.fail("A wedged Cell sent no checkpoint")
+
     outcome = await execute_pi_run(
         _context(tmp_path, total_timeout_seconds=1, idle_timeout_seconds=0),
         writer=writer,
         cell_command=cell,
+        segment_handler=commit,
     )
 
     assert outcome.terminal_status == "failed"
@@ -365,7 +369,45 @@ async def test_idle_timeout_fires_while_the_cell_is_silent(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_cancel_flag_sends_run_cancel_frame(tmp_path: Path):
+@pytest.mark.parametrize(("total", "idle", "code", "cell_terminal"), [
+    (1, 0, "PI_RUN_TIMEOUT", "run.cancelled"),
+    (60, 1, "PI_RUN_IDLE_TIMEOUT", "run.parked"),
+])
+async def test_timeout_commits_cell_entries_without_publishing_cancel_or_card(
+    tmp_path, total, idle, code, cell_terminal,
+):
+    writer = _RecordingWriter()
+    checkpoint = {"header": {"type": "session"}, "entries": [{"id": "u1"}], "leaf_id": "u1"}
+    cell = _stub_cell(f"""
+        read()
+        event(1, "run.started")
+        frame = read()
+        assert frame["type"] == "run.cancel" and frame["payload"]["reason"] == {code!r}, frame
+        send("session.entries", {checkpoint!r})
+        if {cell_terminal!r} == "run.parked":
+            send("run.parked", {{"interaction": {{"request_id": "too-late"}}}})
+        else:
+            event(2, "run.cancelled")
+    """)
+    commits = []
+
+    async def commit(snapshot, request, elapsed, usage):
+        commits.append((snapshot, request))
+
+    outcome = await execute_pi_run(
+        _context(tmp_path, total_timeout_seconds=total, idle_timeout_seconds=idle),
+        writer=writer, cell_command=cell, segment_handler=commit,
+    )
+
+    assert commits == [(checkpoint, None)]
+    assert outcome.terminal_status == "failed"
+    assert outcome.error_code == code
+    assert [event["type"] for event in writer.events] == ["run.started", "run.failed"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["user_cancel", "runner_stop"])
+async def test_cancel_flag_sends_run_cancel_frame(tmp_path: Path, reason: str):
     writer = _RecordingWriter()
     cell = _stub_cell(
         """
@@ -373,20 +415,27 @@ async def test_cancel_flag_sends_run_cancel_frame(tmp_path: Path):
         event(1, "run.started")
         frame = read()
         assert frame["type"] == "run.cancel", frame
+        send("session.entries", {"header":{},"entries":[],"leaf_id":None})
         event(2, "run.cancelled", {"reason": frame["payload"].get("reason")})
         """
     )
 
     async def _cancelled() -> str:
-        return "user_cancel"
+        return reason
+
+    commits = []
+
+    async def commit(snapshot, request, elapsed, usage, *, allow_cancel_requested):
+        commits.append((snapshot, request, allow_cancel_requested))
 
     outcome = await execute_pi_run(
-        _context(tmp_path), writer=writer, cell_command=cell, cancel_reason=_cancelled
+        _context(tmp_path), writer=writer, cell_command=cell, cancel_reason=_cancelled, segment_handler=commit,
     )
 
     assert outcome.terminal_status == "cancelled"
     assert writer.events[-1]["type"] == "run.cancelled"
-    assert writer.events[-1]["payload"]["reason"] == "user_cancel"
+    assert writer.events[-1]["payload"]["reason"] == reason
+    assert commits == ([({"header": {}, "entries": [], "leaf_id": None}, None, True)] if reason == "user_cancel" else [])
 
 
 @pytest.mark.asyncio

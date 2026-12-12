@@ -26,13 +26,13 @@ logger = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = 2
 
-# Grace period between asking the Cell to stop and killing it. One turn of the
-# agent loop is far shorter than this; anything still running is wedged.
+# Grace period for the Cell to stop and return its checkpoint before termination.
 CANCEL_GRACE_SECONDS = 2.0
 # How often the cancel flag is polled while events stream.
 CANCEL_POLL_INTERVAL_SECONDS = 1.0
 
 TERMINAL_EVENT_TYPES = frozenset({"run.completed", "run.failed", "run.cancelled", "run.suspended"})
+_RUN_TIMEOUT_CODES = frozenset({"PI_RUN_TIMEOUT", "PI_RUN_IDLE_TIMEOUT"})
 
 
 class PiRuntimeUnavailable(RuntimeError):
@@ -397,7 +397,8 @@ async def execute_pi_run(
     stderr_task = asyncio.create_task(_drain_stderr(process, ctx.task_id, stderr_diagnostics))
     started = time.monotonic()
     last_activity = started
-    cancel_deadline = None
+    stop_reason = None
+    stop_deadline = None
     next_cancel_check = started
     snapshot = None
     highest_sequence = 0
@@ -411,20 +412,22 @@ async def execute_pi_run(
             now = time.monotonic()
             # Poll on the interval, not per frame: a streaming reply sends many
             # frames per second and each check may reach Redis or MySQL.
-            reason = None
-            if cancel_reason and cancel_deadline is None and now >= next_cancel_check:
-                next_cancel_check = now + CANCEL_POLL_INTERVAL_SECONDS
-                reason = await cancel_reason()
-            if reason:
-                cancel_deadline = now + CANCEL_GRACE_SECONDS
-                await channel.send("run.cancel", {"reason": str(reason)})
-            if cancel_deadline is not None and now >= cancel_deadline:
-                # Raise so the handler below records the terminal run.cancelled event.
+            if stop_deadline is None:
+                if cancel_reason and now >= next_cancel_check:
+                    next_cancel_check = now + CANCEL_POLL_INTERVAL_SECONDS
+                    reason = await cancel_reason()
+                    if reason:
+                        stop_reason = str(reason)
+                if not stop_reason:
+                    if now - started >= ctx.total_timeout_seconds:
+                        stop_reason = "PI_RUN_TIMEOUT"
+                    elif ctx.idle_timeout_seconds > 0 and now - last_activity >= ctx.idle_timeout_seconds:
+                        stop_reason = "PI_RUN_IDLE_TIMEOUT"
+                if stop_reason:
+                    stop_deadline = now + CANCEL_GRACE_SECONDS
+                    await channel.send("run.cancel", {"reason": stop_reason})
+            elif now >= stop_deadline:
                 raise TimeoutError("PI_CANCEL_GRACE_EXPIRED")
-            if now - started >= ctx.total_timeout_seconds:
-                raise TimeoutError("PI_RUN_TIMEOUT")
-            if ctx.idle_timeout_seconds > 0 and now - last_activity >= ctx.idle_timeout_seconds:
-                raise TimeoutError("PI_RUN_IDLE_TIMEOUT")
             try:
                 frame = await asyncio.wait_for(channel.read_frame(), timeout=CANCEL_POLL_INTERVAL_SECONDS)
             except asyncio.TimeoutError:
@@ -441,6 +444,29 @@ async def execute_pi_run(
             last_activity = time.monotonic()
             ftype = frame.get("type")
             payload = frame.get("payload") or {}
+            event_type = payload.get("type") if ftype == "run.event" else None
+            if ftype == "run.parked" or event_type in TERMINAL_EVENT_TYPES:
+                cell_settled = True  # Sent only after Cell.run finally has closed the sandbox.
+                timed_out = stop_reason in _RUN_TIMEOUT_CODES
+                parked = ftype == "run.parked" and not timed_out
+                completed = event_type == "run.completed" and not timed_out
+                if (parked or completed) and (snapshot is None or segment_handler is None):
+                    state = "Parked" if parked else "Completed"
+                    raise ValueError(f"{state} segment has no persistent snapshot")
+                if snapshot is not None and segment_handler is not None:
+                    elapsed = time.monotonic() - started
+                    if event_type == "run.cancelled" and not timed_out:
+                        if stop_reason != "runner_stop":
+                            await segment_handler(snapshot, None, elapsed, usage, allow_cancel_requested=True)
+                    elif timed_out or parked or event_type in {"run.completed", "run.failed"}:
+                        request = payload.get("interaction") if parked else None
+                        await segment_handler(snapshot, request, elapsed, usage)
+                if timed_out:
+                    # A timeout uses the Cell's abort path, but the task still failed.
+                    raise TimeoutError(stop_reason)
+                if parked:
+                    return PiRunOutcome(terminal_status="parked", answer="".join(text for _, text in answer_parts), usage=usage, last_sequence=highest_sequence)
+
             if ftype == "session.entries":
                 if snapshot is not None:
                     raise ValueError("Duplicate session snapshot")
@@ -450,22 +476,9 @@ async def execute_pi_run(
                     raise ValueError("Operation persistence unavailable")
                 await operation_handler(payload)
                 await channel.send("operation.saved", {"request_id": payload["request_id"]})
-            elif ftype == "run.parked":
-                cell_settled = True  # Sent only after Cell.run finally has closed the sandbox.
-                if snapshot is None or segment_handler is None:
-                    raise ValueError("Parked segment has no persistent snapshot")
-                await segment_handler(snapshot, payload.get("interaction"), time.monotonic() - started, usage)
-                return PiRunOutcome(terminal_status="parked", answer="".join(text for _, text in answer_parts), usage=usage, last_sequence=highest_sequence)
             elif ftype == "run.event":
-                event_type = payload.get("type")
                 event_data = payload.get("payload") or {}
                 highest_sequence = max(highest_sequence, int(payload.get("sequence") or 0))
-                if event_type in TERMINAL_EVENT_TYPES:
-                    cell_settled = True
-                if event_type == "run.completed":
-                    if snapshot is None or segment_handler is None:
-                        raise ValueError("Completed segment has no persistent snapshot")
-                    await segment_handler(snapshot, None, time.monotonic() - started, usage)
                 writer.ingest(payload)
                 if event_type == "content.delta" and event_data.get("kind") != "reasoning":
                     answer_parts.append((str(event_data.get("turn_id") or ""), str(event_data.get("delta") or "")))
@@ -489,13 +502,20 @@ async def execute_pi_run(
     except Exception as exc:
         # A cancel that lands between polls makes the segment commit refuse
         # ("no longer running"); that is still the user's cancel, not a failure.
-        if cancel_deadline is None and cancel_reason and await cancel_reason():
-            cancel_deadline = time.monotonic()
+        if stop_reason is None and cancel_reason:
+            reason = await cancel_reason()
+            stop_reason = str(reason) if reason else None
         raw_exc = str(exc)
         detail = ""
-        if cancel_deadline is not None:
+        cancelled = bool(stop_reason and stop_reason not in _RUN_TIMEOUT_CODES)
+        if cancelled:
             code = "task_cancelled"
             message = "任务已取消"
+        elif stop_reason in _RUN_TIMEOUT_CODES:
+            code = detail = stop_reason
+            message = _ERROR_MESSAGES[code]
+            if raw_exc != code:
+                detail = f"{code}: {raw_exc}"
         elif raw_exc == "CELL_LOSS":
             code = "CELL_LOSS"
             # Wait briefly for the exit status and the last stderr lines; a
@@ -520,9 +540,9 @@ async def execute_pi_run(
         run_id = ctx.run_id or ctx.task_id
         writer.ingest({"event_id": f"ev-{run_id}-terminal", "run_id":run_id,
             "task_id":ctx.task_id,"task_attempt_id":run_id,"sequence":highest_sequence+1,
-            "type":"run.cancelled" if cancel_deadline is not None else "run.failed",
+            "type":"run.cancelled" if cancelled else "run.failed",
             "payload":{"error_code":code,"message":message,"detail":detail}})
-        return PiRunOutcome(terminal_status="cancelled" if cancel_deadline is not None else "failed",
+        return PiRunOutcome(terminal_status="cancelled" if cancelled else "failed",
             answer="".join(text for _, text in answer_parts), error_code=code, error_message=message, usage=usage,last_sequence=highest_sequence)
     finally:
         # Exits that skip the terminal event (outer cancellation) still keep the unfinished text.

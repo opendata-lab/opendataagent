@@ -97,6 +97,11 @@ const USER_ERROR_MESSAGES: Record<string, string> = {
   SESSION_SNAPSHOT_TOO_LARGE: "会话内容过大，请新建会话后继续",
 };
 
+function readCheckpoint(manager: SessionManager): CellRunResult["checkpoint"] {
+  const checkpoint = { header: manager.getHeader(), entries: manager.getEntries(), leaf_id: manager.getLeafId() };
+  return Buffer.byteLength(JSON.stringify(checkpoint)) <= 8 * 1024 * 1024 ? checkpoint : undefined;
+}
+
 export class Cell {
   private agent: Agent | null = null;
   private session: AgentSession | null = null;
@@ -151,6 +156,8 @@ export class Cell {
     let planApproved = Boolean(init.plan_approved);
     let parked: CellRunResult["interaction"];
     let sdk: { session: AgentSession; manager: SessionManager } | undefined;
+    let promptStartLeaf: string | null | undefined;
+    let checkpoint: CellRunResult["checkpoint"];
     let sandbox: DockerSandboxManager | undefined;
     let segmentError: string | undefined;
     const park = (kind: string, request_id: string, payload: Record<string, unknown>) => {
@@ -535,20 +542,23 @@ export class Cell {
         } else prompt += "\nApproved operation actual result: " + raw;
       }
       if (this.cancelled) throw new Error("cancelled");
+      promptStartLeaf = sdk.manager.getLeafId();
       await sdk.session.prompt(prompt, { expandPromptTemplates: false });
-      const checkpoint = { header: sdk.manager.getHeader(), entries: sdk.manager.getEntries(), leaf_id: sdk.manager.getLeafId() };
-      if (Buffer.byteLength(JSON.stringify(checkpoint)) > 8 * 1024 * 1024) throw new Error("SESSION_SNAPSHOT_TOO_LARGE");
+      checkpoint = readCheckpoint(sdk.manager);
       // Cancel wins over a card raised in the same segment: the user stopped the task.
       if (this.cancelled || agent.signal?.aborted) {
         emit(sm.createEvent("run.cancelled", { reason: "cancelled by control plane" }));
-        return { terminal_status: "cancelled", last_sequence: sm.lastSequence };
+        return { terminal_status: "cancelled", last_sequence: sm.lastSequence, tool_calls: toolCalls, turns: turnCount,
+          checkpoint: checkpoint?.leaf_id !== promptStartLeaf ? checkpoint : undefined };
       }
+      if (!checkpoint) throw new Error("SESSION_SNAPSHOT_TOO_LARGE");
+      const sessionState = { checkpoint, tool_calls: toolCalls, turns: turnCount };
       if (parked) return { terminal_status: "parked", last_sequence: sm.lastSequence,
-        checkpoint, interaction: parked, tool_calls: toolCalls, turns: turnCount };
+        ...sessionState, interaction: parked };
       if (segmentError) throw new Error(segmentError);
       if (limitDenial) {
         emit(sm.createEvent("run.failed", { error_code: "PI_LIMIT_EXCEEDED", message: limitDenial }));
-        return { terminal_status: "failed", last_sequence: sm.lastSequence, error: limitDenial };
+        return { terminal_status: "failed", last_sequence: sm.lastSequence, ...sessionState, error: limitDenial };
       }
 
       // agent.prompt() resolves rather than rejects when the model stream
@@ -563,7 +573,7 @@ export class Cell {
           ? `模型服务暂时不可用，已自动重试 ${modelRetries} 次仍未成功，请稍后重试；持续出现请联系管理员`
           : "模型服务返回错误，请联系管理员";
         emit(sm.createEvent("run.failed", { error_code: "PI_MODEL_ERROR", message, detail: modelError }));
-        return { terminal_status: "failed", last_sequence: sm.lastSequence, error: message };
+        return { terminal_status: "failed", last_sequence: sm.lastSequence, ...sessionState, error: message };
       }
 
       // A reply cut off at the output ceiling ends the loop like a finished
@@ -573,27 +583,33 @@ export class Cell {
       if (last?.role === "assistant" && last.stopReason === "length") {
         const message = `模型单次回复达到输出上限 ${model.maxTokens} tokens，回复被截断；请在模型配置中调大“最大输出 tokens”`;
         emit(sm.createEvent("run.failed", { error_code: "PI_OUTPUT_TRUNCATED", message }));
-        return { terminal_status: "failed", last_sequence: sm.lastSequence, error: message };
+        return { terminal_status: "failed", last_sequence: sm.lastSequence, ...sessionState, error: message };
       }
 
       emit(sm.createEvent("run.completed", { terminal_status: "success" }));
-      return { terminal_status: "success", last_sequence: sm.lastSequence, checkpoint, tool_calls: toolCalls, turns: turnCount };
+      return { terminal_status: "success", last_sequence: sm.lastSequence, ...sessionState };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const stack = err instanceof Error ? err.stack : message;
       logDiagnostic(`run failed: ${stack}`, { level: "ERROR" });
+      // A setup/operation failure before the prompt must not replace the previous checkpoint.
+      if (sdk && promptStartLeaf !== undefined && sdk.manager.getLeafId() !== promptStartLeaf &&
+          message !== "SESSION_SNAPSHOT_TOO_LARGE") {
+        checkpoint ??= readCheckpoint(sdk.manager);
+      }
+      const sessionState = { checkpoint, tool_calls: toolCalls, turns: turnCount };
       // Cancel surfaces as an abort rejection from the agent loop; it is a
       // cancellation, not a failure, and must not be reported as an error.
       if (this.cancelled) {
         emit(sm.createEvent("run.cancelled", { reason: "cancelled by control plane" }));
-        return { terminal_status: "cancelled", last_sequence: sm.lastSequence };
+        return { terminal_status: "cancelled", last_sequence: sm.lastSequence, ...sessionState };
       }
       // The raw text often starts with an internal code; it becomes error_code,
       // users get a sentence, and the original goes to detail and the logs above.
       const errorCode = LEADING_ERROR_CODE.exec(message)?.[1] ?? "PI_EXECUTION_ERROR";
       emit(sm.createEvent("run.failed", { error_code: errorCode,
         message: USER_ERROR_MESSAGES[errorCode] ?? "后台服务异常，请联系管理员", detail: message }));
-      return { terminal_status: "failed", last_sequence: sm.lastSequence, error: message };
+      return { terminal_status: "failed", last_sequence: sm.lastSequence, ...sessionState, error: message };
     } finally {
       if (activeToolTimer) {
         clearInterval(activeToolTimer);

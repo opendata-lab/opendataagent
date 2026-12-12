@@ -13,9 +13,11 @@ import os from "node:os";
 import path from "node:path";
 import { createAssistantMessageEventStream, getCurrentTools } from "@earendil-works/pi-ai";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
+import type { FileEntry } from "@earendil-works/pi-coding-agent";
 import { Cell } from "../src/kernel/cell.js";
 import { DEFAULT_CONTEXT_WINDOW, resolveModel } from "../src/providers/stream-fn-resolver.js";
 import type { CellInitPayload, NeutralAgentEvent } from "../src/protocol/frames.js";
+import { DockerSandboxManager } from "../src/sandbox/docker-sandbox-manager.js";
 
 const workspaces: string[] = [];
 afterEach(() => {
@@ -266,17 +268,26 @@ test("thinking block completes before answer text starts", async () => {
   assert.equal(contentEvents[textEndIdx].payload.kind, "answer");
 });
 
-test("a model stream failure is reported as failed, not success", async () => {
+test("a model stream failure preserves the user and completed tool messages", async (t) => {
   // Regression guard. agent.prompt() *resolves* when the model stream fails --
   // the failure lands on agent.state.errorMessage instead of rejecting -- so a
   // Cell that only watches for a thrown error reports this run as a success
   // carrying no answer, and a broken turn is persisted as a good one.
   const root = workspace();
+  const toolCall = bashBatchFactory(["echo 42"])();
+  t.mock.method(DockerSandboxManager.prototype, "execute",
+    async (_argv: string[], options: Parameters<DockerSandboxManager["execute"]>[1]) => {
+      await options.onData(Buffer.from("42\n"), "stdout");
+      return 0;
+    });
+  let calls = 0;
+  const streamFn: StreamFn = (...args) => {
+    if (calls++ === 0) return (toolCall.streamFn as StreamFn)(...args);
+    throw new Error("provider exploded");
+  };
   const failing = () => ({
-    model: resolveModel("faux", "faux-1", "/v1/messages"),
-    streamFn: (() => {
-      throw new Error("provider exploded");
-    }) as never,
+    model: toolCall.model,
+    streamFn: streamFn as never,
   });
 
   const { events, result } = await runCell(initPayload(root), failing as never);
@@ -289,6 +300,15 @@ test("a model stream failure is reported as failed, not success", async () => {
   assert.equal(events.filter(event => event.type === "run.retrying").length, 0);
   assert.equal(last.payload.message, "模型服务返回错误，请联系管理员");
   assert.match(String(last.payload.detail), /provider exploded/);
+  assert.ok(result.checkpoint?.leaf_id);
+  const entries = result.checkpoint.entries as FileEntry[];
+  const messages = entries.filter(entry => entry.type === "message").map(entry => entry.message);
+  const user = messages.find(message => message.role === "user");
+  assert.deepEqual(user?.content, [{ type: "text", text: "hi" }]);
+  const tool = messages.find(message => message.role === "toolResult");
+  assert.equal(tool?.isError, false);
+  assert.match(JSON.stringify(tool?.content), /42/);
+  assert.ok(entries.some(entry => entry.type === "message" && entry.message.role === "assistant" && entry.message.stopReason === "error"));
 });
 
 /** Throws a transient provider error for the first `failures` calls, then answers. */
@@ -395,6 +415,10 @@ test("a cancel during the retry wait ends the run without waiting out the delay"
   assert.equal(result.terminal_status, "cancelled");
   assert.ok(Date.now() - cancelledAt < 500, "cancel waited out the 1s backoff");
   assert.equal(events[events.length - 1].type, "run.cancelled");
+  // The supervisor uses this same abort path when the run deadline expires.
+  assert.ok(result.checkpoint?.leaf_id);
+  assert.ok((result.checkpoint.entries as FileEntry[]).some(entry =>
+    entry.type === "message" && entry.message.role === "user"));
 });
 
 test("a reply cut off at the output ceiling is reported as failed, not success", async () => {
@@ -432,6 +456,9 @@ test("a reply cut off at the output ceiling is reported as failed, not success",
   assert.equal(last.type, "run.failed");
   assert.equal(last.payload.error_code, "PI_OUTPUT_TRUNCATED");
   assert.match(String(last.payload.message), /8192/);
+  assert.ok(result.checkpoint?.leaf_id);
+  assert.ok((result.checkpoint.entries as FileEntry[]).some(entry =>
+    entry.type === "message" && entry.message.role === "assistant" && entry.message.stopReason === "length"));
 });
 
 test("the model's configured output ceiling reaches the model factory", async () => {
@@ -494,6 +521,7 @@ test("a thrown setup error is reported as an execution failure", async () => {
   assert.equal(last.payload.error_code, "PI_EXECUTION_ERROR");
   assert.equal(last.payload.message, "后台服务异常，请联系管理员");
   assert.match(String(last.payload.detail), /factory exploded/);
+  assert.equal(result.checkpoint, undefined);
 });
 
 test("a failure that starts with a code keeps it as error_code and reads as a sentence", async () => {
@@ -873,6 +901,19 @@ function bashBatchFactory(commands: string[]) {
     }) as never,
   });
 }
+
+test("a sandbox command timeout preserves the recorded tool result", async (t) => {
+  t.mock.method(DockerSandboxManager.prototype, "execute", async () => {
+    throw new Error("SANDBOX_COMMAND_TIMEOUT");
+  });
+  const { result, events } = await runCell(initPayload(workspace()), bashBatchFactory(["sleep 1"]) as never);
+
+  assert.equal(result.terminal_status, "failed");
+  assert.equal(events.at(-1)?.payload.error_code, "SANDBOX_COMMAND_TIMEOUT");
+  assert.ok(result.checkpoint?.leaf_id);
+  const entries = result.checkpoint.entries as FileEntry[];
+  assert.ok(entries.some(entry => entry.type === "message" && entry.message.role === "toolResult" && entry.message.isError));
+});
 
 for (const timeout of [0.05, 2]) {
   test(`cell.init Bash timeout ${timeout}s reaches the real command`, async (t) => {

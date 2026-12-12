@@ -182,7 +182,7 @@ async def _execute_task_stream(params: TaskExecutionInput, *,
             governance_settings=build_governance_settings(cfg,provider_env),**limits)
         writer = PiEventWriter(store,params.task_id,params.topic_id,initial_turn_index=int(previous_usage.get("turns",0)))
 
-        async def commit(checkpoint,request,elapsed,token_usage):
+        async def commit(checkpoint,request,elapsed,token_usage,*,allow_cancel_requested=False):
             next_state = {"plan_approved":plan_approved,"usage":{
                 "elapsed_seconds":previous_usage.get("elapsed_seconds",0)+elapsed,
                 "turns":previous_usage.get("turns",0)+int(checkpoint.get("turns") or 0),
@@ -215,7 +215,8 @@ async def _execute_task_stream(params: TaskExecutionInput, *,
                     if kind == "plan": next_state["plan_approved"]=False
                 next_state["interaction"]["deadline_at"] = deadline
             await asyncio.to_thread(store.commit_session_segment,task_id=params.task_id,checkpoint=checkpoint,
-                expected_version=int((saved or {}).get("version",0)),state=next_state,card=card,turn_index=writer.turn_index)
+                expected_version=int((saved or {}).get("version",0)),state=next_state,card=card,turn_index=writer.turn_index,
+                allow_cancel_requested=allow_cancel_requested)
 
         async def operation_result(payload):
             await asyncio.to_thread(store.save_confirmed_operation_result,topic_id=params.topic_id,task_id=params.task_id,
