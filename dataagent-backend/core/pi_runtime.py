@@ -150,12 +150,11 @@ def resolve_cell_command(cfg: Any = None) -> list[str]:
     """
     cfg = cfg if cfg is not None else get_settings()
     node_bin = str(getattr(cfg, "dataagent_node_bin", "") or "").strip()
-    node_bin = node_bin or os.environ.get("DATAAGENT_NODE_BIN", "").strip() or shutil.which("node") or ""
+    node_bin = node_bin or shutil.which("node") or ""
     if not node_bin:
         raise PiRuntimeUnavailable("找不到 Node 运行时：请设置 DATAAGENT_NODE_BIN 或将 node 加入 PATH")
 
     pi_dir = str(getattr(cfg, "dataagent_runtime_pi_dir", "") or "").strip()
-    pi_dir = pi_dir or os.environ.get("DATAAGENT_RUNTIME_PI_DIR", "").strip()
     if pi_dir:
         root = Path(pi_dir)
     else:

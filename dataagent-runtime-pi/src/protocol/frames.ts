@@ -100,6 +100,27 @@ export interface GovernanceSettings {
   cache_retention?: "short" | "long" | "off" | "none";
 }
 
+export interface SandboxConfig {
+  runId: string;
+  containerName: string;
+  image: string;
+  cli: "docker";
+  uid: number;
+  gid: number;
+  lifetimeSeconds: number;
+  memory: string;
+  cpus: string;
+  pidsLimit: number;
+  /** Enable Docker networking; false isolates the sandbox. */
+  networkEnabled?: boolean;
+  /** Network mode when networkEnabled is true: 'bridge' (default) or 'host'. */
+  networkMode?: "bridge" | "host";
+  workspaceSource: string;
+  resultsSource: string;
+  skills: Array<{ source: string; folder: string }>;
+  env?: Record<string, string>;
+}
+
 export interface CellInitPayload {
   run_id: string;
   task_id: string;
@@ -118,7 +139,7 @@ export interface CellInitPayload {
     context_window?: number;
   };
   workspace: { project_cwd: string };
-  sandbox: import("../sandbox/docker-sandbox-manager.js").SandboxConfig;
+  sandbox: SandboxConfig;
   results_dir: string;
   session_checkpoint?: { header: unknown; entries: unknown[]; leaf_id: string | null };
   plan_approved?: boolean;

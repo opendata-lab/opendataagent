@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import datetime as dt
 import importlib.util
 import json
 import sys
@@ -305,6 +306,32 @@ def test_three_engines_validate_calendar_month_from_fixed_literal_bounds():
         assert checked["passed"] is True, engine
         assert checked["time_dimension"]["passed"] is True, engine
         assert checked["hard_gates"]["time_dimension"] is True, engine
+
+
+def test_three_engines_use_case_or_deployment_timezone_and_record_utc_start(monkeypatch, tmp_path):
+    instant = dt.datetime(2026, 7, 1, 1, tzinfo=dt.timezone.utc)
+
+    class FrozenDateTime(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return instant.astimezone(tz) if tz is not None else instant.replace(tzinfo=None)
+
+    monkeypatch.setattr(dt, "datetime", FrozenDateTime)
+    expected_time = {"required": True, "field": "created_at", "range": {"kind": "calendar_month"}}
+    sql = "SELECT COUNT(*) FROM runs WHERE created_at >= '2026-06-01' AND created_at < '2026-07-01'"
+
+    for engine, path in RUNNERS.items():
+        module = _load(engine, path)
+        monkeypatch.setenv("DATAAGENT_TIMEZONE", "Asia/Shanghai")
+        assert module._time_rule_check({**expected_time, "timezone": "America/Los_Angeles"}, sql)["passed"], engine
+        assert not module._time_rule_check(expected_time, sql)["passed"], engine
+        monkeypatch.setenv("DATAAGENT_TIMEZONE", "America/Los_Angeles")
+        assert module._time_rule_check(expected_time, sql)["passed"], engine
+
+        output = tmp_path / engine
+        assert module.main(["--dry-run", "--dataset", str(DATASET), "--output-dir", str(output)]) == 0, engine
+        summary = json.loads((output / "summary.json").read_text(encoding="utf-8"))
+        assert summary["started_at"] == "2026-07-01T01:00:00Z", engine
 
 
 def test_business_knowledge_allowed_empty_language_is_not_a_failure_code():

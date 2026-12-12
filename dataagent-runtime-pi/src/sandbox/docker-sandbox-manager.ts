@@ -1,26 +1,6 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
 import { logDiagnostic } from "../protocol/channel.js";
-
-export interface SandboxConfig {
-  runId: string;
-  image: string;
-  cli: "docker";
-  uid: number;
-  gid: number;
-  lifetimeSeconds: number;
-  memory: string;
-  cpus: string;
-  pidsLimit: number;
-  /** Enable Docker's default bridge network; false isolates the sandbox. */
-  networkEnabled?: boolean;
-  /** Network mode when networkEnabled is true: 'bridge' (default) or 'host'. */
-  networkMode?: "bridge" | "host";
-  workspaceSource: string;
-  resultsSource: string;
-  skills: Array<{ source: string; folder: string }>;
-  env?: Record<string, string>;
-}
+import type { SandboxConfig } from "../protocol/frames.js";
 
 type OutputHandler = (data: Buffer, source: "stdout" | "stderr") => void | Promise<void>;
 
@@ -32,7 +12,10 @@ export class DockerSandboxManager {
   private closePromise?: Promise<void>;
 
   constructor(private readonly config: SandboxConfig) {
-    this.containerName = "oda-sandbox-" + createHash("sha256").update(config.runId).digest("hex").slice(0, 24);
+    if (typeof config.containerName !== "string" || !/^oda-sandbox-[0-9a-f]{24}$/.test(config.containerName)) {
+      throw new Error("Invalid sandbox containerName");
+    }
+    this.containerName = config.containerName;
     // Root in the sandbox would own files on the bind-mounted host workspace.
     if (!Number.isInteger(config.uid) || !Number.isInteger(config.gid) || config.uid <= 0 || config.gid <= 0) {
       throw new Error("Invalid sandbox UID/GID");
