@@ -262,6 +262,25 @@ test("seven sandbox tools edit files and consume a complete saved result", { ski
   } finally { await manager.close(); fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test("grep limits output across files", { skip: !image || !image.startsWith("oda-sandbox") }, async () => {
+  const { root, dirs, manager } = fixture();
+  const tools = createSandboxTools(manager, { resultsDir: dirs[1], timeoutMs: 15_000, inlineBytes: 1024 });
+  const grep = tools.find(tool => tool.name === "grep")!;
+  try {
+    fs.writeFileSync(path.join(dirs[0], "a.txt"), "match\n".repeat(3));
+    fs.writeFileSync(path.join(dirs[0], "b.txt"), "match\n".repeat(3));
+
+    const result = await grep.execute("test", { pattern: "match", limit: 4 }, undefined, undefined, {} as never);
+    assert.equal(result.isError, false);
+    const lines = (result.content[0] as { text: string }).text.trimEnd().split("\n");
+    assert.equal(lines.length, 4);
+    assert.equal(new Set(lines.map(line => line.split(":")[0])).size, 2);
+  } finally {
+    await manager.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("read keeps small files clean and references long JSON without copying it", {skip:!image}, async () => {
   const {root,dirs,manager}=fixture();
   const tools=createSandboxTools(manager,{resultsDir:dirs[1],timeoutMs:15000,inlineBytes:1024});

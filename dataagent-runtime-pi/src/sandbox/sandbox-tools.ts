@@ -39,12 +39,15 @@ elif name=='find':
     args=['fd','--glob','--hidden','--max-results',str(max(1,int(p.get('limit',1000)))),'--',p['pattern'],str(target)]
     sys.exit(subprocess.run(args).returncode)
 elif name=='grep':
-    args=['rg','--line-number','--max-count',str(max(1,int(p.get('limit',100))))]
+    limit=max(1,int(p.get('limit',100)))
+    args=['rg','--line-number','--max-count',str(limit)]
     if p.get('ignoreCase'): args+=['--ignore-case']
     if p.get('literal'): args+=['--fixed-strings']
     if p.get('glob'): args+=['--glob',p['glob']]
     if p.get('context'): args+=['--context',str(max(0,int(p['context'])))]
-    result=subprocess.run(args+['--',p['pattern'],str(target)])
+    with subprocess.Popen(args+['--',p['pattern'],str(target)], stdout=subprocess.PIPE) as result:
+        for index,line in enumerate(result.stdout):
+            if index<limit: sys.stdout.buffer.write(line)
     sys.exit(0 if result.returncode==1 else result.returncode)
 `;
 

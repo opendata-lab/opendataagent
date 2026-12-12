@@ -356,12 +356,13 @@ describe('ToolOutputRenderer', () => {
     expect(wrapper.text()).not.toContain('工具调用')
   })
 
-  it('renders MCP tools with the same flat trace style as command/read traces', async () => {
+  it('shows MCP arguments and output when its flat trace is expanded', async () => {
     const wrapper = mountRenderer({
       name: 'mcp__github__get_me',
       status: 'success',
       _callComplete: true,
       _runtimeStarted: true,
+      input: { include_details: true },
       output: '{"login":"octocat"}'
     })
 
@@ -369,6 +370,13 @@ describe('ToolOutputRenderer', () => {
     expect(wrapper.find('.tool-output-head').exists()).toBe(false)
     expect(wrapper.text()).toContain('MCP · github / get_me')
     expect(wrapper.text()).not.toContain('mcp__github__get_me')
+    expect(wrapper.find('.tool-args-block').exists()).toBe(false)
+
+    await wrapper.get('.shell-trace-summary').trigger('click')
+
+    const panel = wrapper.get('.shell-trace-panel')
+    expect(panel.get('.tool-args-code').text()).toContain('"include_details": true')
+    expect(panel.get('.shell-trace-output').text()).toContain('octocat')
   })
 
   it('does not misclassify MCP tool names containing search/read substrings', async () => {
