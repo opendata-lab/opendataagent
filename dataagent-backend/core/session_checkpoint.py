@@ -1,7 +1,6 @@
 """Transactional session boundaries, mixed into the topic/task store.
 
-Only completed SDK segments are resumable. Running tasks with unknown external
-side effects are never treated as resumable checkpoints.
+Settled SDK segments can provide context for the next run.
 """
 from __future__ import annotations
 
@@ -26,7 +25,7 @@ class SessionCheckpointStore:
 
     def commit_session_segment(self, *, task_id: str, checkpoint: dict[str, Any], expected_version: int,
                                state: dict[str, Any], card: dict[str, Any] | None = None,
-                               turn_index: int = 0) -> None:
+                               turn_index: int = 0, allow_cancel_requested: bool = False) -> None:
         serialized = json.dumps(checkpoint, ensure_ascii=False)
         if len(serialized.encode()) > 8 * 1024 * 1024:
             raise ValueError("SESSION_SNAPSHOT_TOO_LARGE")
@@ -37,7 +36,11 @@ class SessionCheckpointStore:
             with conn.cursor() as cur:
                 cur.execute("SELECT topic_id,task_status,cancel_requested_at FROM da_agent_task WHERE task_id=%s FOR UPDATE", (task_id,))
                 task = cur.fetchone()
-                if not task or task["task_status"] != "running" or task["cancel_requested_at"]:
+                if (
+                    not task
+                    or task["task_status"] != "running"
+                    or (task["cancel_requested_at"] and (not allow_cancel_requested or card is not None))
+                ):
                     raise ValueError("Session task is no longer running")
                 topic_id = task["topic_id"]
                 cur.execute("SELECT version FROM da_agent_session_checkpoint WHERE topic_id=%s FOR UPDATE", (topic_id,))

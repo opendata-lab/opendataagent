@@ -1,4 +1,5 @@
 """Pi-only dispatch, identity, credentials and cumulative execution budgets."""
+from dataclasses import replace
 from pathlib import Path
 import sys
 import pytest
@@ -7,8 +8,9 @@ from config import Settings
 from core import task_executor as executor
 from core import agent_identity
 from core.agent_identity import current_headers
-from core.pi_runtime import PiRunOutcome
+from core.pi_runtime import PiRunOutcome, execute_pi_run
 from core.task_executor import TaskExecutionInput
+from tests.test_pi_runtime_contract import _stub_cell
 
 
 @pytest.fixture
@@ -60,6 +62,50 @@ async def test_outcomes_and_checkpoint_transaction(setup,monkeypatch,outcome,exp
     if outcome in {'success','parked'}:
         assert calls['commit']['state']['usage']=={'elapsed_seconds':2.5,'turns':2,'tool_calls':3,'tokens':{}}
         assert bool(calls['commit']['card'])==(outcome=='parked')
+
+
+@pytest.mark.asyncio
+async def test_next_task_restores_the_failed_segment_from_cell_stdio(setup, monkeypatch):
+    calls, store, params = setup
+    checkpoint = {
+        "header": {"type": "session", "version": 3},
+        "entries": [
+            {"type": "message", "id": "u1", "message": {"role": "user", "content": params.question}},
+            {"type": "message", "id": "t1", "message": {
+                "role": "toolResult", "toolCallId": "call-1", "content": [{"type": "text", "text": "42"}],
+            }},
+        ],
+        "leaf_id": "t1",
+    }
+    failed = _stub_cell(f"""
+        read()
+        send("session.entries", {checkpoint!r})
+        event(1, "run.failed", {{"error_code": "PI_MODEL_ERROR"}})
+    """)
+    following = _stub_cell(f"""
+        init = read()["payload"]
+        assert init["session_checkpoint"] == {checkpoint!r}, init
+        assert init["history"] == [], init
+        assert init["prompt"] == "What did the tool return?", init
+        event(1, "run.completed")
+    """)
+
+    async def execute(ctx, **kwargs):
+        command = failed if ctx.task_id == params.task_id else following
+        return await execute_pi_run(ctx, cell_command=command, **kwargs)
+
+    store.append_sdk_record = lambda **kwargs: None
+    monkeypatch.setattr(executor, "execute_pi_run", execute)
+    result = await executor.execute_task_stream(params)
+    assert result.task_status == "error"
+    commit = calls["commit"]
+    assert commit["card"] is None
+    store.saved = {**commit["checkpoint"], "task_id": commit["task_id"], "version": 1, "state": commit["state"]}
+
+    next_params = replace(params, task_id="next-task", question="What did the tool return?")
+    result = await executor.execute_task_stream(next_params)
+    assert result.task_status == "finished"
+    assert calls["commit"]["expected_version"] == 1
 
 
 @pytest.mark.asyncio

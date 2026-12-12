@@ -50,6 +50,20 @@ def test_card_and_checkpoint_are_atomic_and_a_stale_writer_is_rejected(task):
     assert store.get_session_checkpoint(topic_id)["version"]==1
 
 
+def test_cancelled_cell_can_commit_entries_while_the_task_is_running(task):
+    store, topic_id, task_id = task
+    store.request_task_cancel(task_id)
+    checkpoint = {"header": {"type": "session", "version": 3}, "entries": [{"id": "entry-1"}], "leaf_id": "entry-1"}
+    commit = dict(task_id=task_id, expected_version=0, checkpoint=checkpoint, state={})
+    with pytest.raises(ValueError, match="no longer running"):
+        store.commit_session_segment(**commit)
+
+    store.commit_session_segment(**commit, allow_cancel_requested=True)
+    restored = store.get_session_checkpoint(topic_id)
+    assert {key: restored[key] for key in checkpoint} == checkpoint
+    assert store.get_task(task_id)["task_status"] == "running"
+
+
 def test_concurrent_answers_are_recorded_once_and_requeue_the_same_task(task):
     store,topic_id,task_id=task
     commit_card(*task)
