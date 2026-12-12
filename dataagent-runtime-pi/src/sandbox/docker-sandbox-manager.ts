@@ -22,6 +22,8 @@ export interface SandboxConfig {
   env?: Record<string, string>;
 }
 
+type OutputHandler = (data: Buffer, source: "stdout" | "stderr") => void | Promise<void>;
+
 /** One container per execution segment. Model paths never reach host fs APIs. */
 export class DockerSandboxManager {
   readonly containerName: string;
@@ -57,20 +59,20 @@ export class DockerSandboxManager {
     }
   }
 
-  private command(args: string[], onData: (data: Buffer) => void | Promise<void> = () => {}, timeoutMs = 30_000, input?: string): Promise<number> {
+  private command(args: string[], onData: OutputHandler = () => {}, timeoutMs = 30_000, input?: string): Promise<number> {
     return new Promise((resolve, reject) => {
       const child = spawn(this.config.cli, args, { stdio: ["pipe", "pipe", "pipe"] });
       child.stdin.on("error", () => {}); // close/error is reported by the child.
       child.stdin.end(input);
       const timer = timeoutMs > 0 ? setTimeout(() => { child.kill("SIGKILL"); reject(new Error("Container CLI timed out")); }, timeoutMs) : undefined;
-      const consume = (stream: typeof child.stdout) => {
+      const consume = (stream: typeof child.stdout, source: "stdout" | "stderr") => {
         stream.on("data", (data: Buffer) => {
           stream.pause();
-          Promise.resolve(onData(data)).then(() => stream.resume(), error => { child.kill("SIGKILL"); reject(error); });
+          Promise.resolve(onData(data, source)).then(() => stream.resume(), error => { child.kill("SIGKILL"); reject(error); });
         });
       };
-      consume(child.stdout);
-      consume(child.stderr);
+      consume(child.stdout, "stdout");
+      consume(child.stderr, "stderr");
       child.once("error", error => { clearTimeout(timer); reject(error); });
       child.once("close", code => { clearTimeout(timer); resolve(code ?? 1); });
     });
@@ -112,7 +114,7 @@ export class DockerSandboxManager {
   async execute(argv: string[], options: {
     signal?: AbortSignal;
     timeoutMs: number;
-    onData: (data: Buffer) => void | Promise<void>;
+    onData: OutputHandler;
     input?: string;
   }): Promise<number> {
     if (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0) throw new Error("Invalid command timeout");

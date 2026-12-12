@@ -624,6 +624,35 @@ describe('after a plan is approved', () => {
     el.remove()
   })
 
+  it('keeps the new conversation permission mode when an earlier approval resolves', async () => {
+    let resolveApproval
+    const approval = new Promise((resolve) => { resolveApproval = resolve })
+    const first = planRun(vi.fn(() => approval))
+    const second = makeTransport()
+    const el = await mount({
+      transportFactory: (endpoint) => endpoint === '/conv/a' ? first : second,
+      composerConfig: { permissionModes: MODES, permissionMode: 'plan' },
+    })
+    try {
+      await el.sendMessage('建模')
+      await flush()
+      await approve(el)
+      expect(first.submitInteraction).toHaveBeenCalledTimes(1)
+
+      el.composerConfig = { permissionModes: MODES, permissionMode: 'default' }
+      el.endpoint = '/conv/b'
+      await settle()
+      expect(second.loadConversation).toHaveBeenCalledTimes(1)
+      expect(picker(el).getAttribute('data-value')).toBe('default')
+
+      resolveApproval()
+      await settle()
+      expect(picker(el).getAttribute('data-value')).toBe('default')
+    } finally {
+      el.remove()
+    }
+  })
+
   it('keeps the picker when the approval fails', async () => {
     const transport = planRun(vi.fn(async () => { throw new Error('offline') }))
     const el = await mount({ transportFactory: () => transport, composerConfig: { permissionModes: MODES, permissionMode: 'plan' } })

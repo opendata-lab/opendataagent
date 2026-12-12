@@ -86,6 +86,8 @@ export function createSandboxTools(manager: DockerSandboxManager, options: {
       let bytes = 0;
       const preview: Buffer[] = [];
       let previewBytes = 0;
+      const stdout: Buffer[] = [];
+      let stdoutBytes = 0;
       let writeChain = Promise.resolve();
       let writeError: unknown;
       let storedBytes = 0;
@@ -97,7 +99,11 @@ export function createSandboxTools(manager: DockerSandboxManager, options: {
           : ["python", "-c", FILE_TOOL, name], {
           input: name === "bash" ? undefined : JSON.stringify(params),
           timeoutMs: options.timeoutMs, signal,
-          onData: chunk => {
+          onData: (chunk, source) => {
+            if (source === "stdout") {
+              stdoutBytes += chunk.length;
+              if (options.onUiResult && stdoutBytes <= STRUCTURED_OUTPUT_MAX_BYTES) stdout.push(chunk);
+            }
             bytes += chunk.length;
             const remaining = Math.max(0, options.inlineBytes - previewBytes);
             if (remaining) { const part = chunk.subarray(0, remaining); preview.push(part); previewBytes += part.length; }
@@ -121,10 +127,10 @@ export function createSandboxTools(manager: DockerSandboxManager, options: {
       const details = { exit_code: exitCode, byte_count: bytes, ...(readTruncated ? { storage_path: file, preview_truncated: true } : {}), ...(saved ? { storage_path: file, format: "text",
           dataagent_fold: { storage_path: file, original_bytes: bytes, stored_bytes: storedBytes,
             result_ref: filename.replace(/\.txt$/, "") } } : {}), ...(error ? { error, segment_failed: true } : {}) };
-      // Preserve bounded structured UI payloads without sending their full data
-      // back into model context. The filename is generated here, never model-supplied.
-      if (saved && !error && bytes <= STRUCTURED_OUTPUT_MAX_BYTES && options.onUiResult) {
-        const complete = await fs.readFile(path.join(options.resultsDir, filename), "utf8");
+      // Give the UI clean stdout when the model's preview has been truncated or
+      // includes stderr. Keep the model preview and saved output as received.
+      if (!error && !readTruncated && (saved || stdoutBytes < bytes) && stdoutBytes <= STRUCTURED_OUTPUT_MAX_BYTES && options.onUiResult) {
+        const complete = Buffer.concat(stdout, stdoutBytes).toString("utf8");
         if (isRenderableStructuredOutput(complete)) options.onUiResult(id, { content: [{ type: "text", text: complete }], details });
       }
       return {

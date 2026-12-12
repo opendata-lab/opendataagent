@@ -15,12 +15,49 @@ function fixture() {
   });
   fs.writeFileSync(path.join(dirs[1], "result.json"), '{"rows":[1,2,3]}');
   const manager = new DockerSandboxManager({
-    runId: root, image: image!, cli: "docker", uid: process.getuid!(), gid: process.getgid!(),
+    runId: root, image: image ?? "test-image", cli: "docker", uid: process.getuid!(), gid: process.getgid!(),
     lifetimeSeconds: 60, memory: "512m", cpus: "1", pidsLimit: 128, workspaceSource: dirs[0], resultsSource: dirs[1],
     skills: [{ source: dirs[2], folder: "test-skill" }],
   });
   return { root, dirs, manager };
 }
+
+test("sandbox chart output renders with stderr warnings still visible to the model", async () => {
+  const { root, dirs, manager } = fixture();
+  const originalPath = process.env.PATH;
+  const chart = JSON.stringify({
+    kind: "chart_spec", version: 1, chart_type: "bar", title: "Orders",
+    x_field: "day", series: [{ name: "Orders", field: "orders", type: "bar" }],
+    dataset: [{ day: "Monday", orders: 5 }],
+  });
+  const warning = "Warning: using default labels";
+  // Stand in for the Docker CLI while using real child-process stdout and stderr pipes.
+  fs.writeFileSync(path.join(root, "docker"), '#!/bin/sh\nif [ "$1" = exec ]; then shift 4; exec "$@"; fi\n', { mode: 0o755 });
+  process.env.PATH = `${root}${path.delimiter}${originalPath ?? ""}`;
+  try {
+    for (const inlineBytes of [1024, Buffer.byteLength(chart + warning + "\n")]) {
+      const rendered: string[] = [];
+      const [bash] = createSandboxTools(manager, {
+        resultsDir: dirs[1], timeoutMs: 1000, inlineBytes,
+        allowedTools: new Set(["bash"]),
+        onUiResult: (_id, result) => { rendered.push(result.content[0].text); },
+      });
+      const result = await bash.execute("chart", {
+        command: `printf '%s\\n' '${chart}'; printf '%s\\n' '${warning}' >&2`,
+      }, undefined, undefined, {} as never);
+      assert.equal(result.isError, false);
+      assert.match(JSON.stringify(result.content), /Warning: using default labels/);
+      assert.deepEqual(rendered, [`${chart}\n`]);
+    }
+  } finally {
+    try { await manager.close(); }
+    finally {
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
 
 test("sandbox rejects malformed resource limits before any docker call", () => {
   const base = { runId: "r", image: "img", cli: "docker" as const, uid: 1000, gid: 1000, lifetimeSeconds: 60,
