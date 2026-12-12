@@ -1,13 +1,22 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { DockerSandboxManager, type SandboxConfig } from "../src/sandbox/docker-sandbox-manager.js";
+import type { SandboxConfig } from "../src/protocol/frames.js";
+import { DockerSandboxManager } from "../src/sandbox/docker-sandbox-manager.js";
 import { createSandboxTools } from "../src/sandbox/sandbox-tools.js";
 
 const image = process.env.DATAAGENT_SANDBOX_TEST_IMAGE;
+const base: SandboxConfig = {
+  runId: "r", containerName: "oda-sandbox-0123456789abcdef01234567", image: "img", cli: "docker",
+  uid: 1000, gid: 1000, lifetimeSeconds: 60, memory: "2g", cpus: "2", pidsLimit: 512,
+  workspaceSource: "/w", resultsSource: "/r", skills: [],
+};
+
 function fixture() {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "oda-sandbox-test-")));
   const dirs = ["workspace", "results", "skill"].map(name => {
@@ -15,7 +24,8 @@ function fixture() {
   });
   fs.writeFileSync(path.join(dirs[1], "result.json"), '{"rows":[1,2,3]}');
   const manager = new DockerSandboxManager({
-    runId: root, image: image ?? "test-image", cli: "docker", uid: process.getuid!(), gid: process.getgid!(),
+    runId: root, containerName: "oda-sandbox-" + randomBytes(12).toString("hex"),
+    image: image ?? "test-image", cli: "docker", uid: process.getuid!(), gid: process.getgid!(),
     lifetimeSeconds: 60, memory: "512m", cpus: "1", pidsLimit: 128, workspaceSource: dirs[0], resultsSource: dirs[1],
     skills: [{ source: dirs[2], folder: "test-skill" }],
   });
@@ -60,8 +70,6 @@ test("sandbox chart output renders with stderr warnings still visible to the mod
 });
 
 test("sandbox rejects malformed resource limits before any docker call", () => {
-  const base = { runId: "r", image: "img", cli: "docker" as const, uid: 1000, gid: 1000, lifetimeSeconds: 60,
-    memory: "2g", cpus: "2", pidsLimit: 512, workspaceSource: "/w", resultsSource: "/r", skills: [] };
   assert.doesNotThrow(() => new DockerSandboxManager(base));
   for (const bad of [{ memory: "2g --privileged" }, { memory: "" }, { cpus: "two" }, { pidsLimit: 0 }, { pidsLimit: 1.5 }]) {
     assert.throws(() => new DockerSandboxManager({ ...base, ...bad }), /Invalid sandbox resource limits/);
@@ -69,8 +77,6 @@ test("sandbox rejects malformed resource limits before any docker call", () => {
 });
 
 test("sandbox network switch rejects non-boolean values", () => {
-  const base: SandboxConfig = { runId: "r", image: "img", cli: "docker", uid: 1000, gid: 1000, lifetimeSeconds: 60,
-    memory: "2g", cpus: "2", pidsLimit: 512, workspaceSource: "/w", resultsSource: "/r", skills: [] };
   for (const networkEnabled of ["true", "false", "bridge", "none", 1, 0, null]) {
     assert.throws(() => new DockerSandboxManager({ ...base, networkEnabled } as unknown as SandboxConfig),
       /Invalid sandbox networkEnabled: expected a boolean/);
@@ -78,14 +84,31 @@ test("sandbox network switch rejects non-boolean values", () => {
 });
 
 test("sandbox networkMode rejects values other than bridge or host", () => {
-  const base: SandboxConfig = { runId: "r", image: "img", cli: "docker", uid: 1000, gid: 1000, lifetimeSeconds: 60,
-    memory: "2g", cpus: "2", pidsLimit: 512, workspaceSource: "/w", resultsSource: "/r", skills: [] };
   for (const networkMode of ["none", "container:abc", "default", true, false, 123]) {
     assert.throws(() => new DockerSandboxManager({ ...base, networkMode } as unknown as SandboxConfig),
       /Invalid sandbox networkMode: expected 'bridge' or 'host'/);
   }
   assert.doesNotThrow(() => new DockerSandboxManager({ ...base, networkMode: "bridge" }));
   assert.doesNotThrow(() => new DockerSandboxManager({ ...base, networkMode: "host" }));
+});
+
+test("sandbox uses the configured container name and rejects invalid names", async () => {
+  for (const containerName of [undefined, "", "oda-sandbox-short", base.containerName + "\n", base.containerName.toUpperCase()]) {
+    assert.throws(() => new DockerSandboxManager({ ...base, containerName } as SandboxConfig), /Invalid sandbox containerName/);
+  }
+
+  const manager = new DockerSandboxManager(base);
+  const commands: string[][] = [];
+  const internals = manager as unknown as { command: (args: string[]) => Promise<number> };
+  internals.command = async args => { commands.push(args); return 0; };
+  await manager.execute(["true"], { timeoutMs: 1000, onData: () => {} });
+  await manager.close();
+
+  const nameFlag = commands[0].indexOf("--name");
+  assert.ok(nameFlag >= 0);
+  assert.equal(commands[0][nameFlag + 1], base.containerName);
+  assert.deepEqual(commands[1], ["exec", "--workdir", "/mnt/workspace", base.containerName, "true"]);
+  assert.deepEqual(commands[2], ["rm", "-f", base.containerName]);
 });
 
 const networkCases: Array<{ networkEnabled?: boolean; networkMode?: "bridge" | "host"; expectedNetwork: string }> = [
@@ -100,9 +123,7 @@ const networkCases: Array<{ networkEnabled?: boolean; networkMode?: "bridge" | "
 
 for (const c of networkCases) {
   test(`sandbox networkEnabled=${c.networkEnabled} networkMode=${c.networkMode} selects the expected docker argument`, async () => {
-    const manager = new DockerSandboxManager({ runId: "r", image: "img", cli: "docker", uid: 1000, gid: 1000,
-      lifetimeSeconds: 60, memory: "2g", cpus: "2", pidsLimit: 512, workspaceSource: "/w", resultsSource: "/r",
-      skills: [], networkEnabled: c.networkEnabled, networkMode: c.networkMode });
+    const manager = new DockerSandboxManager({ ...base, networkEnabled: c.networkEnabled, networkMode: c.networkMode });
     const commands: string[][] = [];
     // Capture the CLI boundary without invoking Docker.
     const internals = manager as unknown as { command: (args: string[]) => Promise<number> };
@@ -119,6 +140,43 @@ for (const c of networkCases) {
     } finally { process.stderr.write = write; await manager.close(); }
   });
 }
+
+test("sandbox output storage failures suppress the saved result and unlink failures preserve the result", async t => {
+  const resultsDir = fs.mkdtempSync(path.join(os.tmpdir(), "oda-result-test-"));
+  t.after(() => fs.rmSync(resultsDir, { recursive: true, force: true }));
+  const manager = new DockerSandboxManager(base);
+  const close = t.mock.method(manager, "close", async () => {});
+  const tool = createSandboxTools(manager, { resultsDir, timeoutMs: 1000, inlineBytes: 2 }).find(tool => tool.name === "bash")!;
+  const open = fsp.open;
+  const failWrite = t.mock.method(fsp, "open", async (...args: Parameters<typeof open>) => {
+    const file = await open(...args);
+    t.mock.method(file, "writeFile", async () => { throw new Error("disk full"); });
+    return file;
+  });
+  const commandOutput = (text: string): typeof manager.execute => async (_argv, options) => {
+    await options.onData(Buffer.from(text), "stdout");
+    return 0;
+  };
+  const execute = t.mock.method(manager, "execute", commandOutput("large output"));
+  const failed = await tool.execute("failed", { command: "mocked" }, undefined, undefined, {} as never);
+  const [failure] = failed.content;
+  assert.equal(failed.isError, true);
+  assert.ok(failure.type === "text");
+  assert.match(failure.text, /RESULT_STORAGE_FAILED.*disk full/);
+  assert.doesNotMatch(failure.text, /Output saved:/);
+  assert.equal((failed.details as { storage_path?: string }).storage_path, undefined);
+  assert.deepEqual(fs.readdirSync(resultsDir), []);
+  assert.equal(close.mock.callCount(), 1);
+
+  failWrite.mock.restore();
+  execute.mock.mockImplementation(commandOutput("ok"));
+  const unlink = t.mock.method(fsp, "unlink", async () => { throw new Error("unlink denied"); });
+  const succeeded = await tool.execute("succeeded", { command: "mocked" }, undefined, undefined, {} as never);
+  assert.equal(succeeded.isError, false);
+  assert.deepEqual(succeeded.content, [{ type: "text", text: "ok" }]);
+  assert.equal(unlink.mock.callCount(), 1);
+  assert.equal(close.mock.callCount(), 1);
+});
 
 test("real sandbox reuses one container and enforces readonly mounts and no network", { skip: !image }, async () => {
   const { root, dirs, manager } = fixture();

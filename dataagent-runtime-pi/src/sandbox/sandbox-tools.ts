@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { Type } from "@earendil-works/pi-ai";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { isRenderableStructuredOutput, STRUCTURED_OUTPUT_MAX_BYTES } from "../context/tabular-digest.js";
+import { logDiagnostic } from "../protocol/channel.js";
 import { DockerSandboxManager } from "./docker-sandbox-manager.js";
 
 // All model paths, file operations and pattern matching execute in the container.
@@ -122,8 +123,14 @@ export function createSandboxTools(manager: DockerSandboxManager, options: {
       const file = name === "read" ? path.posix.resolve("/mnt/workspace", String(params.path)) : `/mnt/results/${filename}`;
       const text = Buffer.concat(preview).toString("utf8");
       const readTruncated = name === "read" && bytes > options.inlineBytes && !error && exitCode === 0;
-      const saved = name !== "read" && bytes > options.inlineBytes;
-      if (!saved && output) await fs.unlink(path.join(options.resultsDir, filename));
+      const saved = !writeError && name !== "read" && bytes > options.inlineBytes;
+      if (!saved && output) {
+        try {
+          await fs.unlink(path.join(options.resultsDir, filename));
+        } catch (cause) {
+          logDiagnostic(`Failed to remove sandbox result ${filename}: ${String(cause)}`, { level: "WARN", source: "sandbox" });
+        }
+      }
       const details = { exit_code: exitCode, byte_count: bytes, ...(readTruncated ? { storage_path: file, preview_truncated: true } : {}), ...(saved ? { storage_path: file, format: "text",
           dataagent_fold: { storage_path: file, original_bytes: bytes, stored_bytes: storedBytes,
             result_ref: filename.replace(/\.txt$/, "") } } : {}), ...(error ? { error, segment_failed: true } : {}) };

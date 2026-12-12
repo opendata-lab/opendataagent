@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from core import sandbox_config as sandbox
+from core.pi_runtime import PiRunContext
 from config import Settings, _warn_legacy_sandbox_network
 
 
@@ -42,8 +43,11 @@ def test_host_mount_discovery_never_inspects_a_container(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_cleanup_accepts_an_absent_docker_container(monkeypatch):
+async def test_cleanup_accepts_an_absent_docker_container_and_uses_the_init_frame_name(monkeypatch, tmp_path):
+    import asyncio
+    import hashlib
     import re
+
     commands = []
     class Process:
         def __init__(self, code): self.returncode = code
@@ -51,13 +55,26 @@ async def test_cleanup_accepts_an_absent_docker_container(monkeypatch):
     async def spawn(*args, **kwargs):
         commands.append(args)
         return Process(1 if args[1] == 'rm' else 0)
-    import asyncio
     monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn)
-    await sandbox.remove_segment_sandbox({'cli': 'docker', 'runId': 'review'})
+    monkeypatch.setattr(sandbox.shutil, 'which', lambda _: '/usr/bin/docker')
+    monkeypatch.setattr(sandbox, '_running_in_container', lambda: False)
+    config, _ = sandbox.build_sandbox_config(
+        Settings(_env_file=None), run_id='review', workspace=tmp_path / 'workspace',
+        enabled_roots={}, lifetime=60, env={},
+    )
+    context = PiRunContext(
+        task_id='task', topic_id='topic', provider_id='test', api_format='/v1/messages',
+        model='fake', system_prompt='', messages=[], project_cwd=tmp_path,
+        total_timeout_seconds=60, idle_timeout_seconds=0, max_turns=1,
+        max_tool_calls=1, bash_timeout_seconds=1, sandbox=config,
+    )
+    await sandbox.remove_segment_sandbox(config)
     pattern = commands[1][-1].removeprefix('name=')
     name = commands[0][-1]
+    assert name == context.to_init_payload()['sandbox']['containerName']
+    assert name == 'oda-sandbox-' + hashlib.sha256(b'review').hexdigest()[:24]
     assert re.fullmatch(pattern, '/' + name)
-    assert not re.fullmatch(pattern, name + '-other')
+    assert not re.fullmatch(pattern, '/' + name + '-other')
 
 
 @pytest.mark.asyncio

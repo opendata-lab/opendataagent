@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -37,6 +38,10 @@ def pip_env(cfg: Any) -> dict[str, str]:
     return {key: value for key, value in values.items() if value}
 
 
+def _sandbox_container_name(run_id: str) -> str:
+    return "oda-sandbox-" + hashlib.sha256(run_id.encode()).hexdigest()[:24]
+
+
 def build_sandbox_config(cfg: Any, *, run_id: str, workspace: Path,
                          enabled_roots: dict[str, str], lifetime: int,
                          env: dict[str, str]) -> tuple[dict[str, Any], Path]:
@@ -61,7 +66,8 @@ def build_sandbox_config(cfg: Any, *, run_id: str, workspace: Path,
     results = workspace.parent / "results"
     workspace.mkdir(parents=True, exist_ok=True)
     results.mkdir(parents=True, exist_ok=True)
-    return {"runId": run_id, "image": cfg.dataagent_sandbox_image or "oda-sandbox:latest", "cli": cli,
+    return {"runId": run_id, "containerName": _sandbox_container_name(run_id),
+            "image": cfg.dataagent_sandbox_image or "oda-sandbox:latest", "cli": cli,
             "uid": os.getuid(), "gid": os.getgid(), "lifetimeSeconds": lifetime,
             "memory": cfg.dataagent_sandbox_memory, "cpus": cfg.dataagent_sandbox_cpus,
             "pidsLimit": cfg.dataagent_sandbox_pids_limit,
@@ -75,8 +81,7 @@ def build_sandbox_config(cfg: Any, *, run_id: str, workspace: Path,
 async def remove_segment_sandbox(config: dict[str, Any]) -> None:
     """Backend safety net when the Cell is killed before its finally block."""
     import asyncio
-    import hashlib
-    name = "oda-sandbox-" + hashlib.sha256(config["runId"].encode()).hexdigest()[:24]
+    name = _sandbox_container_name(config["runId"])
     async def command(*args: str) -> tuple[int, bytes]:
         try:
             process = await asyncio.create_subprocess_exec(config["cli"], *args,

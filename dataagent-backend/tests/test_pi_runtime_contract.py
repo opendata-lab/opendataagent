@@ -571,6 +571,22 @@ def test_cell_command_reads_dotenv_backed_settings(monkeypatch, tmp_path):
     assert runtime.resolve_cell_command() == ["/configured/node", str(entry)]
 
 
+def test_cell_command_uses_only_resolved_settings(monkeypatch, tmp_path):
+    from config import Settings
+    import core.pi_runtime as runtime
+
+    cfg = Settings(_env_file=None, dataagent_node_bin="", dataagent_runtime_pi_dir="")
+    monkeypatch.setenv("DATAAGENT_NODE_BIN", "/stale/node")
+    monkeypatch.setenv("DATAAGENT_RUNTIME_PI_DIR", "/stale/pi")
+    monkeypatch.setattr(runtime.shutil, "which", lambda _: "/path/node")
+    monkeypatch.setattr(runtime, "__file__", str(tmp_path / "dataagent-backend/core/pi_runtime.py"))
+    entry = tmp_path / "dataagent-runtime-pi/dist/src/main.js"
+    entry.parent.mkdir(parents=True)
+    entry.touch()
+
+    assert runtime.resolve_cell_command(cfg) == ["/path/node", str(entry)]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('terminal', ['run.completed','run.failed','run.cancelled','run.suspended','run.parked',None])
 async def test_backend_cleanup_only_when_cell_did_not_settle(tmp_path, monkeypatch, terminal):

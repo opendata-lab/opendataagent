@@ -17,6 +17,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 
 REQUIRED_CASE_FIELDS = {
@@ -846,11 +847,12 @@ def _time_rule_check(expected_time: dict[str, Any], sql_text: str) -> dict[str, 
     )
     range_spec = expected_time.get("range") if isinstance(expected_time.get("range"), dict) else {}
     kind = str(range_spec.get("kind") or "").strip()
-    shanghai_today = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date()
+    timezone = expected_time.get("timezone") or os.environ.get("DATAAGENT_TIMEZONE") or "Asia/Shanghai"
+    today = dt.datetime.now(ZoneInfo(timezone)).date()
     range_present = False
     expected_bounds: list[str] = []
     if kind == "calendar_month":
-        start = _add_months(shanghai_today.replace(day=1), int(range_spec.get("offset") or 0))
+        start = _add_months(today.replace(day=1), int(range_spec.get("offset") or 0))
         end = _add_months(start, 1)
         expected_bounds = [start.isoformat(), end.isoformat()]
         range_present = all(bound in normalized_sql for bound in expected_bounds)
@@ -859,8 +861,7 @@ def _time_rule_check(expected_time: dict[str, Any], sql_text: str) -> dict[str, 
     elif kind in {"rolling_days", "rolling_calendar_days"}:
         days = int(range_spec.get("days") or range_spec.get("value") or 0)
         if days > 0:
-            start = shanghai_today - dt.timedelta(days=days - 1)
-            today = shanghai_today
+            start = today - dt.timedelta(days=days - 1)
             exclusive_end = today + dt.timedelta(days=1)
             expected_bounds = [start.isoformat(), today.isoformat()]
             range_present = (
@@ -875,14 +876,14 @@ def _time_rule_check(expected_time: dict[str, Any], sql_text: str) -> dict[str, 
                     re.search(rf"interval\s+(?:{days}|{max(0, days - 1)})\s+day", normalized_sql)
                 )
     elif kind == "calendar_month_comparison":
-        current_start = shanghai_today.replace(day=1)
+        current_start = today.replace(day=1)
         previous_start = _add_months(current_start, -1)
         previous_end = current_start - dt.timedelta(days=1)
         expected_bounds = [
             previous_start.isoformat(),
             previous_end.isoformat(),
             current_start.isoformat(),
-            shanghai_today.isoformat(),
+            today.isoformat(),
         ]
         range_present = all(bound in normalized_sql for bound in expected_bounds)
         if not range_present:
@@ -2787,11 +2788,12 @@ def main(argv: list[str] | None = None) -> int:
         output_dir = root / output_dir
 
     report_endpoint = str(getattr(args, "report_endpoint", "") or "").strip()
+    run_started_at = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     try:
         cases, dataset_stats = load_dataset(dataset_path, args.case_ids)
-        run_started_at = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         dataset_stats.update({
+            "started_at": run_started_at,
             "run_label": str(args.run_label or "") or _timestamp(),
             "environment_label": str(args.environment_label or "local"),
             "agent_snapshot_hash": _snapshot_hash(str(args.agent_snapshot_path or "")),
@@ -2841,6 +2843,7 @@ def main(argv: list[str] | None = None) -> int:
                 "metric_semantics_version": METRIC_SEMANTICS_VERSION, "judge_prompt_version": JUDGE_PROMPT_VERSION,
                 "run_status": "infra_failed", "dry_run": False, "passed": False,
                 "recommendation": "基础设施失败", "infrastructure_error": str(exc),
+                "started_at": run_started_at,
             }
             write_outputs(output_dir, [], failure_summary)
         print(str(exc), file=sys.stderr)
