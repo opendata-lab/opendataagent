@@ -215,22 +215,6 @@ def test_deepeval_agent_id_can_default_from_environment(monkeypatch):
     assert args.agent_id == "agent_eval"
 
 
-def test_deepeval_reference_accuracy_matches_any_successful_query_result(monkeypatch):
-    _install_fake_deepeval(monkeypatch)
-    runner = _load_runner()
-    case = _sample_case()
-    case["expected_result"]["reference_query"] = {"sql": "SELECT 2", "comparison_mode": "scalar"}
-
-    result = runner._compare_reference(
-        {"applicable": True, "rows": [{"expected_cnt": 2}]},
-        [[{"diagnostic": 99}], [{"actual_cnt": 2}]],
-        case,
-    )
-
-    assert result["passed"] is True
-    assert result["candidate_result_count"] == 2
-
-
 def test_deepeval_non_dry_run_requires_agent_id(tmp_path, capsys, monkeypatch):
     _install_fake_deepeval(monkeypatch)
     runner = _load_runner()
@@ -626,11 +610,6 @@ def test_deepeval_run_case_submits_turns_in_order(monkeypatch):
         raise AssertionError(f"unexpected request: {method} {url}")
 
     monkeypatch.setattr(runner, "http_json", fake_http_json)
-    monkeypatch.setattr(
-        runner,
-        "_execute_reference_query",
-        lambda *_args: execution_order.append("reference") or {"applicable": False, "passed": None},
-    )
 
     result = runner.run_case(
         "http://dataagent",
@@ -639,45 +618,11 @@ def test_deepeval_run_case_submits_turns_in_order(monkeypatch):
     )
 
     assert submitted_contents == case["turns"]
-    assert execution_order == ["submit", "submit", "messages", "reference"]
+    assert execution_order == ["submit", "submit", "messages"]
     assert result["task_id"] == "task_2"
     assert result["final_answer"] == "第二轮答案"
     assert result["turns"] == case["turns"]
     assert result["errors"] == []
-
-
-def test_deepeval_reference_query_transport_failure_has_specific_reason(monkeypatch):
-    _install_fake_deepeval(monkeypatch)
-    runner = _load_runner()
-    case = _sample_case()
-    case["expected_result"]["reference_query"] = {
-        "sql": "SELECT 1",
-        "database": "example",
-        "engine": "mysql",
-    }
-
-    def fail_query(*_args, **_kwargs):
-        raise runner.EvalRunnerError("HTTP 503 query/execute: SQL execution channel is not configured", exit_code=2)
-
-    monkeypatch.setattr(runner, "dataagent_http_json", fail_query)
-
-    try:
-        runner._execute_reference_query("http://dataagent", case, "topic_1")
-    except runner.InfrastructureAbort as exc:
-        assert str(exc).startswith("reference_sql_failed:")
-        assert "case_id=EXAMPLE_SAMPLE_001" in str(exc)
-        assert "database=example" in str(exc)
-        assert "engine=mysql" in str(exc)
-        assert 'sql="SELECT 1"' in str(exc)
-        assert "HTTP 503" in str(exc)
-        assert exc.details["error_code"] == "reference_sql_failed"
-        assert exc.details["case_id"] == "EXAMPLE_SAMPLE_001"
-        assert exc.details["database"] == "example"
-        assert exc.details["engine"] == "mysql"
-        assert exc.details["sql"] == "SELECT 1"
-        assert exc.details["cause"] == "HTTP 503 query/execute: SQL execution channel is not configured"
-    else:
-        raise AssertionError("reference query transport failure must abort evaluation infrastructure")
 
 
 def test_deepeval_run_cases_parallel_preserves_dataset_order_and_records_crashes(monkeypatch):

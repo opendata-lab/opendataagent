@@ -53,6 +53,13 @@ def validate(rows: list[dict[str, Any]]) -> dict[str, Any]:
     seen: set[str] = set()
     for index, row in enumerate(rows, 1):
         case_id = str(row.get("case_id") or f"line-{index}")
+        expected_result = row.get("expected_result")
+        if isinstance(expected_result, dict) and "reference_query" in expected_result:
+            errors.append(
+                f"{case_id}: expected_result.reference_query was removed; remove it and use "
+                "expected_answer.required_points and veto_rules for fixed values, "
+                "expected_sql for live queries, and explicit expected_result.allow_empty"
+            )
         missing = sorted(REQUIRED - set(row))
         if missing:
             errors.append(f"{case_id}: missing {','.join(missing)}")

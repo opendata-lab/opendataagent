@@ -20,29 +20,35 @@ The seven scoring dimensions and maximum weights are fixed:
 Only successful query tool evidence can satisfy `expected_sql.execution_required`.
 SQL displayed in the final answer never counts as execution evidence.
 
-`expected_result.reference_query` is optional. When present, a runner executes
-that read-only SQL independently through DataAgent's query proxy and compares
-its rows with the successful Agent query result. This produces the separate
-`data_accuracy` metric. `result_consistency_rate` continues to mean that the
-final answer agrees with the Agent tool result. If no reference query is
-defined, data accuracy is reported as `N/A`, never as zero. A reference-query
-execution failure is an evaluation-infrastructure failure rather than a model
-quality failure.
+## Writing evaluation cases
 
-Reference comparison first establishes whether one successful Agent result is
-structurally comparable. `data_accuracy` uses only comparable cases as its
-denominator; `data_comparability_rate` reports comparable reference cases over
-all reference cases. `unordered_values` may project away extra Agent columns
-when every reference column is present. Use `comparison_fields` when the
-intended projection must be explicit.
+- **Fixed numbers.** Ask about a closed period in a verified snapshot. Put the
+  correct number and unit in `expected_answer.required_points` and require a veto
+  for a wrong or missing number or unit. Use `expected_sql.predicates` to check
+  both bounds of the half-open interval, such as `created_at >= '2026-11-01'`
+  and `created_at < '2026-12-01'`. The judge applies the veto even if the answer
+  repeats the wrong number from the Agent's query output.
+- **Live data.** For questions such as this month or the last 30 days, use
+  `expected_sql`, `expected_time`, answer points and vetoes to check the query
+  method, scope and evidence. Write answer points that work as values change.
 
-A comparable reference mismatch is diagnostic by default and does not fail the
-case or enter the LLM judge input. A case may set `enforce_case_gate: true` only
-when its reference query and comparison contract are stable enough to be a hard
-oracle. Required SQL fragments, time boundaries, empty results, explicit answer
-fields, reference comparability, and reference values are deterministic checks;
-the LLM judge is reserved for semantic equivalence, reasoning, answer quality,
-and answer/result consistency that cannot be decided from explicit fields.
+`result_consistency` awards up to 2 of the 10 points for agreement between the
+answer and the Agent's own query evidence. Set `answer_result_fields` for
+deterministic checks and set `allow_empty: true` explicitly when empty query
+rows are acceptable. State what the answer should say in that case.
+
+To migrate a V2 dataset, remove `expected_result.reference_query` and the
+`reference-sql` tag. Rewrite each case using one of the two patterns above.
+Set the empty-result policy explicitly, including cases that previously allowed
+empty rows when the reference result was empty or zero. To migrate a dataset
+stored in the admin console, export its JSONL, edit it, and import it again.
+
+The [golden example](examples/example-golden-v2.jsonl) includes fixed-number
+cases `EXAMPLE_GOLD_011` and `EXAMPLE_GOLD_012`. Load the
+[synthetic fixture](fixtures/fixed-number-workflow-publishes.sql) into an empty
+`example` schema in a disposable test database, then select those cases with
+`--case`. The fixture contains 7 successful and 2 failed publishes inside
+November 2026, plus records just outside the interval.
 
 Entries in `expected_sql.tables`, `fields`, `predicates`, and `aggregations`
 may be strings or explicit alternative groups such as

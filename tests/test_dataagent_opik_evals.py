@@ -126,14 +126,13 @@ def test_opik_dry_run_uses_v2_without_platform_calls(tmp_path, monkeypatch):
     assert calls["evaluate"] is None
 
 
-def test_opik_metric_exports_dimensions_hard_gate_and_reference_accuracy(monkeypatch):
+def test_opik_metric_exports_each_dimension_once(monkeypatch):
     runner, _ = _load_runner(monkeypatch)
     result = {
         "case_id": "OPIK_SAMPLE_001",
         "case_passed": True,
         "judge": {"score": 10, "dimension_scores": {name: maximum for name, maximum in runner.DIMENSION_MAX.items()}, "comment": "ok"},
         "auto_rule_check": {"result_consistency": {"applicable": True, "passed": True}},
-        "reference_data_accuracy": {"applicable": True, "passed": True},
     }
 
     scores = runner.DataAgentOpikMetric().score(case_result=result)
@@ -142,8 +141,9 @@ def test_opik_metric_exports_dimensions_hard_gate_and_reference_accuracy(monkeyp
     assert values["v2.intent"] == 1
     assert values["v2.total"] == 10
     assert values["v2.hard_gate"] == 1
-    assert values["v2.result_consistency"] == 1
-    assert values["v2.data_accuracy"] == 1
+    assert len(scores) == len(values) == len(runner.DIMENSION_MAX) + 2
+    assert values["v2.result_consistency"] == 2
+    assert "v2.data_accuracy" not in values
 
 
 def test_opik_experiment_imports_dataset_and_records_standard_metadata(monkeypatch):
@@ -160,7 +160,6 @@ def test_opik_experiment_imports_dataset_and_records_standard_metadata(monkeypat
         "task_id": "task-1", "final_answer": "count=1", "case_passed": True, "errors": [],
         "judge": {"score": 10, "dimension_scores": {name: maximum for name, maximum in runner.DIMENSION_MAX.items()}, "comment": "ok"},
         "auto_rule_check": {"result_consistency": {"applicable": True, "passed": True}},
-        "reference_data_accuracy": {"applicable": False, "passed": None},
     }
     monkeypatch.setattr(runner, "run_case", lambda *_args, **_kwargs: dict(result))
     judge = runner.JudgeConfig(base_url="http://judge", token="secret", model="judge-1")
@@ -205,18 +204,3 @@ def test_opik_sdk_version_is_fixed(monkeypatch):
         assert "expected 2.1.32" in str(exc)
     else:
         raise AssertionError("version mismatch must fail")
-
-
-def test_opik_reference_accuracy_matches_any_successful_query_result(monkeypatch):
-    runner, _ = _load_runner(monkeypatch)
-    case = _sample_case()
-    case["expected_result"]["reference_query"] = {"sql": "SELECT 2", "comparison_mode": "scalar"}
-
-    result = runner._compare_reference(
-        {"applicable": True, "rows": [{"expected_cnt": 2}]},
-        [[{"diagnostic": 99}], [{"actual_cnt": 2}]],
-        case,
-    )
-
-    assert result["passed"] is True
-    assert result["candidate_result_count"] == 2

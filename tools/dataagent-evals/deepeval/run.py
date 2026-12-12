@@ -77,7 +77,6 @@ GATES = {
     "ontology_accuracy": 0.90,
     "sql_tool_accuracy": 0.85,
     "result_consistency_rate": 0.90,
-    "data_accuracy": 0.90,
     "reasoning_average": 1.6,
     "hallucination_rate": 0.05,
 }
@@ -93,8 +92,8 @@ JUDGE_DIMENSIONS = (
 DIMENSION_MAX = {"intent": 1.0, "ontology_entity": 1.0, "relation_scope": 1.0, "sql_or_tool_call": 2.0, "result_consistency": 2.0, "reasoning": 2.0, "answer_quality": 1.0}
 EVALUATION_ENGINE = "deepeval"
 ENGINE_VERSION = "2.0.0"
-METRIC_SEMANTICS_VERSION = "2.2"
-JUDGE_PROMPT_VERSION = "dataagent-v2-2026-07-23"
+METRIC_SEMANTICS_VERSION = "2.3"
+JUDGE_PROMPT_VERSION = "dataagent-v2-2026-12-11"
 _DATAAGENT_AUTH_TOKEN = ""
 
 
@@ -110,11 +109,9 @@ class InfrastructureAbort(EvalRunnerError):
         message: str,
         *,
         partial_results: list[dict[str, Any]] | None = None,
-        details: dict[str, Any] | None = None,
     ):
         super().__init__(message, exit_code=2)
         self.partial_results = partial_results or []
-        self.details = details or {}
 
 
 @dataclass(frozen=True)
@@ -257,6 +254,13 @@ def load_dataset(path: Path, case_ids: list[str] | None = None) -> tuple[list[di
 
     for item in cases:
         case_id = str(item.get("case_id") or "").strip()
+        expected_result = item.get("expected_result")
+        if isinstance(expected_result, dict) and "reference_query" in expected_result:
+            raise EvalRunnerError(
+                f"{case_id or path}: expected_result.reference_query was removed; remove it and use "
+                "expected_answer.required_points and veto_rules for fixed values, "
+                "expected_sql for live queries, and explicit expected_result.allow_empty"
+            )
         if case_id in seen:
             duplicate_ids.append(case_id)
         seen.add(case_id)
@@ -1348,408 +1352,6 @@ def _query_rows_from_value(value: Any) -> list[dict[str, Any]] | None:
     return None
 
 
-def _actual_query_row_sets(blocks: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
-    row_sets: list[list[dict[str, Any]]] = []
-    for block in blocks:
-        if _is_successful_sql_execution(block):
-            rows = _query_rows_from_value(block.get("output"))
-            if rows is not None:
-                row_sets.append(rows)
-    return row_sets
-
-
-def _actual_query_evidence(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    evidence: list[dict[str, Any]] = []
-    for position, block in enumerate(blocks):
-        if not _is_successful_sql_execution(block):
-            continue
-        rows = _query_rows_from_value(block.get("output"))
-        if rows is None:
-            continue
-        sqls = _dedupe(
-            _collect_structured_sql(block.get("input"))
-            + _collect_structured_sql(block.get("output"))
-        )
-        evidence.append(
-            {
-                "position": position,
-                "sql_text": "\n".join(sqls),
-                "rows": rows,
-            }
-        )
-    return evidence
-
-
-def _normalized_reference_value(value: Any, *, tolerance: float = 0.0) -> Any:
-    if isinstance(value, bool) or value is None:
-        return value
-    if isinstance(value, (int, float)):
-        numeric = float(value)
-        if tolerance > 0:
-            digits = max(0, min(12, int(abs(__import__("math").log10(tolerance))) * -1)) if tolerance < 1 else 0
-            numeric = round(numeric, digits)
-        return numeric
-    return str(value)
-
-
-def _canonical_rows(rows: list[dict[str, Any]], *, tolerance: float = 0.0) -> list[str]:
-    normalized: list[str] = []
-    for row in rows:
-        clean = {
-            str(key): _normalized_reference_value(value, tolerance=tolerance)
-            for key, value in row.items()
-        }
-        normalized.append(json.dumps(clean, ensure_ascii=False, sort_keys=True, default=str, separators=(",", ":")))
-    return sorted(normalized)
-
-
-def _canonical_value_rows(
-    rows: list[dict[str, Any]],
-    *,
-    fields: list[str] | tuple[str, ...] | None = None,
-    tolerance: float = 0.0,
-) -> list[str]:
-    normalized: list[str] = []
-    for row in rows:
-        values = [row.get(field) for field in fields] if fields else list(row.values())
-        clean = sorted(
-            json.dumps(
-                _normalized_reference_value(value, tolerance=tolerance),
-                ensure_ascii=False,
-                sort_keys=True,
-                default=str,
-                separators=(",", ":"),
-            )
-            for value in values
-        )
-        normalized.append(json.dumps(clean, ensure_ascii=False, separators=(",", ":")))
-    return sorted(normalized)
-
-
-def _reference_scalar_is_zero(reference: dict[str, Any]) -> bool:
-    rows = reference.get("rows") if isinstance(reference.get("rows"), list) else []
-    if len(rows) != 1 or not isinstance(rows[0], dict) or len(rows[0]) != 1:
-        return False
-    value = next(iter(rows[0].values()), None)
-    try:
-        return float(value) == 0
-    except (TypeError, ValueError):
-        return False
-
-
-def _reference_sql_failure(
-    case: dict[str, Any],
-    reference: dict[str, Any],
-    sql: str,
-    *,
-    error_code: str,
-    cause: str,
-    partial_results: list[dict[str, Any]] | None = None,
-) -> InfrastructureAbort:
-    details = {
-        "error_code": error_code,
-        "case_id": str(case.get("case_id") or "unknown"),
-        "database": str(reference.get("database") or ""),
-        "engine": str(reference.get("engine") or ""),
-        "sql": sql,
-        "sql_sha256": hashlib.sha256(sql.encode("utf-8")).hexdigest(),
-        "cause": str(cause or "unknown reference SQL failure"),
-    }
-    message = (
-        f"{error_code}: case_id={details['case_id']}, database={details['database'] or 'N/A'}, "
-        f"engine={details['engine'] or 'N/A'}, sql_sha256={details['sql_sha256']}, "
-        f"sql={json.dumps(sql, ensure_ascii=False)}; cause={details['cause']}"
-    )
-    return InfrastructureAbort(message, partial_results=partial_results, details=details)
-
-
-def _execute_reference_query(base_url: str, case: dict[str, Any], topic_id: str) -> dict[str, Any]:
-    expected = case.get("expected_result") if isinstance(case.get("expected_result"), dict) else {}
-    reference = expected.get("reference_query") if isinstance(expected.get("reference_query"), dict) else None
-    if not reference:
-        return {"applicable": False, "passed": None}
-    sql = str(reference.get("sql") or "").strip()
-    if not re.match(r"(?is)^\s*(?:select|with)\b", sql) or re.search(r"(?is)\b(?:insert|update|delete|drop|alter|truncate|create|grant|revoke)\b", sql):
-        raise _reference_sql_failure(
-            case,
-            reference,
-            sql,
-            error_code="reference_sql_invalid",
-            cause="only read-only SELECT/CTE SQL is allowed",
-        )
-    timeout = int(reference.get("timeout_seconds") or 60)
-    try:
-        response = dataagent_http_json("POST", f"{base_url}/api/v1/nl2sql/query/execute", {
-            "sql": sql, "database": str(reference.get("database") or ""), "engine": reference.get("engine"),
-            "limit": int(reference.get("limit") or 1000), "timeout_seconds": timeout, "topic_id": topic_id,
-        }, timeout=timeout + 15)
-    except InfrastructureAbort as exc:
-        raise _reference_sql_failure(
-            case,
-            reference,
-            sql,
-            error_code="reference_sql_failed",
-            cause=str(exc),
-            partial_results=exc.partial_results,
-        ) from exc
-    except EvalRunnerError as exc:
-        raise _reference_sql_failure(
-            case,
-            reference,
-            sql,
-            error_code="reference_sql_failed",
-            cause=str(exc),
-        ) from exc
-    rows = response.get("rows") if isinstance(response.get("rows"), list) else None
-    result_state = str(response.get("result_state") or "success").lower()
-    if rows is None or result_state not in {"success", "empty", "empty_result"}:
-        detail = str(response.get("error") or response.get("message") or "").strip()
-        suffix = f", detail={detail}" if detail else ""
-        raise _reference_sql_failure(
-            case,
-            reference,
-            sql,
-            error_code="reference_sql_failed",
-            cause=f"result_state={result_state}, rows_present={rows is not None}{suffix}",
-        )
-    return {"applicable": True, "passed": None, "rows": rows, "row_count": len(rows)}
-
-
-def _compare_reference(
-    reference: dict[str, Any],
-    actual_row_sets: list[list[dict[str, Any]]],
-    case: dict[str, Any],
-    *,
-    actual_query_evidence: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    if not reference.get("applicable"):
-        return reference
-    expected_result = case.get("expected_result") if isinstance(case.get("expected_result"), dict) else {}
-    query = expected_result.get("reference_query") if isinstance(expected_result.get("reference_query"), dict) else {}
-    tolerance = float(query.get("numeric_tolerance") or 0.0)
-    mode = str(query.get("comparison_mode") or "unordered_rows")
-    expected_rows = reference.get("rows") if isinstance(reference.get("rows"), list) else []
-    comparison_fields = [str(field) for field in query.get("comparison_fields") or [] if str(field).strip()]
-    expected_columns = _dedupe([str(key) for row in expected_rows for key in row])
-    required_fragments = (
-        list((case.get("expected_sql") or {}).get("tables") or [])
-        + list((case.get("expected_sql") or {}).get("fields") or [])
-        + list((case.get("expected_sql") or {}).get("predicates") or [])
-        + list((case.get("expected_sql") or {}).get("aggregations") or [])
-    )
-    evidence = actual_query_evidence or [
-        {"position": position, "sql_text": "", "rows": rows}
-        for position, rows in enumerate(actual_row_sets)
-    ]
-    if actual_query_evidence and required_fragments:
-        for item in evidence:
-            sql_text = str(item.get("sql_text") or "")
-            item["semantic_match_count"] = sum(
-                1
-                for fragment in required_fragments
-                if _sql_fragment_matches(fragment, sql_text, case.get("expected_sql") or {})
-            )
-        evidence = sorted(
-            evidence,
-            key=lambda item: (
-                int(item.get("semantic_match_count") or 0),
-                int(item.get("position") or 0),
-            ),
-            reverse=True,
-        )
-
-    def compare(actual_rows: list[dict[str, Any]]) -> tuple[bool, bool, list[str], str | None]:
-        actual_columns = _dedupe([str(key) for row in actual_rows for key in row])
-        if mode == "scalar":
-            comparable = len(expected_rows) <= 1 and len(actual_rows) <= 1 and (
-                not expected_rows or len(expected_rows[0]) == 1
-            )
-            if not comparable:
-                return False, False, actual_columns, "scalar_shape_mismatch"
-            expected_value = next(iter(expected_rows[0].values()), None) if expected_rows else None
-            actual_values = list(actual_rows[0].values()) if actual_rows else []
-            if not actual_values:
-                return True, _reference_scalar_is_zero(reference), actual_columns, None
-            for actual_value in actual_values:
-                try:
-                    matched_value = abs(float(expected_value) - float(actual_value)) <= tolerance
-                except (TypeError, ValueError):
-                    matched_value = str(expected_value) == str(actual_value)
-                if matched_value:
-                    return True, True, actual_columns, None
-            return True, False, actual_columns, None
-        if len(expected_rows) != len(actual_rows):
-            return False, False, actual_columns, "row_count_mismatch"
-        if not expected_rows and not actual_rows:
-            return True, True, actual_columns, None
-        fields = comparison_fields
-        if fields:
-            if not all(all(field in row for field in fields) for row in expected_rows):
-                return False, False, actual_columns, "comparison_fields_missing"
-            expected_projected = [{field: row.get(field) for field in fields} for row in expected_rows]
-            if all(all(field in row for field in fields) for row in actual_rows):
-                actual_projected = [{field: row.get(field) for field in fields} for row in actual_rows]
-                return (
-                    True,
-                    _canonical_rows(expected_projected, tolerance=tolerance)
-                    == _canonical_rows(actual_projected, tolerance=tolerance),
-                    actual_columns,
-                    None,
-                )
-            if len(actual_columns) < len(fields) or not all(
-                all(column in row for column in actual_columns) for row in actual_rows
-            ):
-                return False, False, actual_columns, "comparison_fields_missing"
-            expected_values = _canonical_value_rows(expected_projected, fields=fields, tolerance=tolerance)
-            comparable_projection = False
-            for candidate_fields in itertools.combinations(actual_columns, len(fields)):
-                comparable_projection = True
-                if _canonical_value_rows(actual_rows, fields=candidate_fields, tolerance=tolerance) == expected_values:
-                    return True, True, actual_columns, None
-            return comparable_projection, False, actual_columns, (
-                "value_mismatch" if comparable_projection else "comparison_fields_missing"
-            )
-        if mode == "unordered_values":
-            if expected_columns and all(all(field in row for field in expected_columns) for row in actual_rows):
-                actual_projected = [
-                    {field: row.get(field) for field in expected_columns}
-                    for row in actual_rows
-                ]
-                return (
-                    True,
-                    _canonical_rows(expected_rows, tolerance=tolerance)
-                    == _canonical_rows(actual_projected, tolerance=tolerance),
-                    actual_columns,
-                    None,
-                )
-            expected_widths = {len(row) for row in expected_rows}
-            actual_widths = {len(row) for row in actual_rows}
-            if len(expected_widths) != 1 or expected_widths != actual_widths:
-                return False, False, actual_columns, "column_shape_mismatch"
-            normalize_values = lambda rows: sorted(
-                json.dumps(
-                    sorted(
-                        (
-                            json.dumps(
-                                _normalized_reference_value(value, tolerance=tolerance),
-                                ensure_ascii=False,
-                                sort_keys=True,
-                            )
-                            for value in row.values()
-                        )
-                    ),
-                    ensure_ascii=False,
-                )
-                for row in rows
-            )
-            return True, normalize_values(expected_rows) == normalize_values(actual_rows), actual_columns, None
-        if set(expected_columns) != set(actual_columns):
-            return False, False, actual_columns, "column_shape_mismatch"
-        return (
-            True,
-            _canonical_rows(expected_rows, tolerance=tolerance)
-            == _canonical_rows(actual_rows, tolerance=tolerance),
-            actual_columns,
-            None,
-        )
-
-    comparable_candidates: list[dict[str, Any]] = []
-    matched: dict[str, Any] | None = None
-    mismatch_reasons: list[str] = []
-    for item in evidence:
-        rows = item.get("rows") if isinstance(item.get("rows"), list) else []
-        comparable, passed, actual_columns, reason = compare(rows)
-        if comparable:
-            candidate = {**item, "actual_columns": actual_columns}
-            comparable_candidates.append(candidate)
-            if passed:
-                matched = candidate
-                break
-        elif reason:
-            mismatch_reasons.append(reason)
-    expected_split_fields = comparison_fields or expected_columns
-    if matched is None and len(expected_rows) == 1 and len(expected_split_fields) > 1:
-        expected_values = [
-            _normalized_reference_value(expected_rows[0].get(field), tolerance=tolerance)
-            for field in expected_split_fields
-        ]
-        scalar_values: list[Any] = []
-        for item in evidence:
-            rows = item.get("rows") if isinstance(item.get("rows"), list) else []
-            if len(rows) == 1 and isinstance(rows[0], dict) and len(rows[0]) == 1:
-                scalar_values.append(
-                    _normalized_reference_value(next(iter(rows[0].values())), tolerance=tolerance)
-                )
-        expected_canonical = sorted(
-            json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
-            for value in expected_values
-        )
-        for candidate_values in itertools.combinations(scalar_values, len(expected_values)):
-            candidate_canonical = sorted(
-                json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
-                for value in candidate_values
-            )
-            if candidate_canonical == expected_canonical:
-                matched = {
-                    "position": None,
-                    "sql_text": "\n".join(str(item.get("sql_text") or "") for item in evidence),
-                    "rows": [dict(zip(expected_split_fields, expected_values))],
-                    "actual_columns": expected_split_fields,
-                    "composed_from_split_queries": True,
-                }
-                comparable_candidates.append(matched)
-                break
-    selected = matched or (comparable_candidates[0] if comparable_candidates else None)
-    comparable = bool(comparable_candidates)
-    passed: bool | None = bool(matched) if comparable else None
-    return {
-        **reference,
-        "passed": passed,
-        "status": "matched" if matched else ("mismatched" if comparable else "not_comparable"),
-        "comparable": comparable,
-        "enforced": bool(query.get("enforce_case_gate")),
-        "comparison_mode": mode,
-        "comparison_fields": comparison_fields,
-        "expected_columns": expected_columns,
-        "actual_columns": list((selected or {}).get("actual_columns") or []),
-        "actual_row_count": len((selected or {}).get("rows") or []) if selected else None,
-        "candidate_result_count": len(evidence),
-        "comparable_candidate_count": len(comparable_candidates),
-        "mismatch_reason": None if matched else (
-            "value_mismatch" if comparable else (_dedupe(mismatch_reasons)[0] if mismatch_reasons else "no_query_result")
-        ),
-    }
-
-
-def _case_with_reference_empty_policy(case: dict[str, Any], reference: dict[str, Any]) -> dict[str, Any]:
-    """Treat a successfully established empty truth set as an expected result."""
-    if not reference.get("applicable") or (
-        int(reference.get("row_count") or 0) != 0
-        and not _reference_scalar_is_zero(reference)
-    ):
-        return case
-    expected_result = case.get("expected_result") if isinstance(case.get("expected_result"), dict) else {}
-    return {**case, "expected_result": {**expected_result, "allow_empty": True}}
-
-
-def _apply_reference_gate(
-    rule_check: dict[str, Any],
-    reference_result: dict[str, Any],
-) -> None:
-    enforced_failure = (
-        bool(reference_result.get("applicable"))
-        and bool(reference_result.get("comparable"))
-        and reference_result.get("passed") is False
-        and bool(reference_result.get("enforced"))
-    )
-    if enforced_failure:
-        rule_check["passed"] = False
-        rule_check.setdefault("failure_attribution", []).append("enforced_reference_data_mismatch")
-        rule_check.setdefault("hard_gates", {})["reference_data_accuracy"] = False
-    elif reference_result.get("passed") is True and bool(reference_result.get("enforced")):
-        rule_check.setdefault("hard_gates", {})["reference_data_accuracy"] = True
-
-
 def run_case(base_url: str, case: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
     e2e_started: float | None = None
     e2e_seconds: float | None = None
@@ -1765,7 +1367,6 @@ def run_case(base_url: str, case: dict[str, Any], args: argparse.Namespace) -> d
     task_records: list[dict[str, Any]] = []
     turn_final_tasks: list[dict[str, Any]] = []
     assistant_messages: list[dict[str, Any]] = []
-    reference_result: dict[str, Any] = {"applicable": False, "passed": None}
     try:
         topic_id = _create_topic(base_url, case, str(args.agent_id or "").strip())
         limits = case.get("limits") if isinstance(case.get("limits"), dict) else {}
@@ -1773,8 +1374,7 @@ def run_case(base_url: str, case: dict[str, Any], args: argparse.Namespace) -> d
         final_task_id = ""
         for turn in _case_turns(case):
             if e2e_started is None:
-                # Topic creation and reference-SQL setup are evaluation setup,
-                # not DataAgent end-to-end execution time.
+                # Start timing with the first DataAgent task submission.
                 e2e_started = time.time()
             task_id = _submit_task(base_url, topic_id, case, args, turn)
             task_ids.append(task_id)
@@ -1814,9 +1414,6 @@ def run_case(base_url: str, case: dict[str, Any], args: argparse.Namespace) -> d
                 annotated = dict(event)
                 annotated["_evaluation_task_id"] = completed_task_id
                 sdk_events.append(annotated)
-        # Do not let reference-query infrastructure prevent the actual Agent
-        # task from being submitted and persisted in the platform history.
-        reference_result = _execute_reference_query(base_url, case, topic_id)
     except InfrastructureAbort:
         raise
     except EvalRunnerError as exc:
@@ -1838,8 +1435,7 @@ def run_case(base_url: str, case: dict[str, Any], args: argparse.Namespace) -> d
         sum(1 for task_record in task_records if _is_recovered_task(task_record)),
     )
     tool_call_count = len([block for block in blocks if isinstance(block, dict) and block.get("type") == "tool_use"])
-    rule_case = _case_with_reference_empty_policy(case, reference_result)
-    rule_check = auto_rule_check(rule_case, final_answer=final_answer, blocks=blocks, sql_outputs=sql_outputs, tool_names=tool_names)
+    rule_check = auto_rule_check(case, final_answer=final_answer, blocks=blocks, sql_outputs=sql_outputs, tool_names=tool_names)
     _apply_runtime_hard_gates(
         rule_check,
         case,
@@ -1850,13 +1446,6 @@ def run_case(base_url: str, case: dict[str, Any], args: argparse.Namespace) -> d
         agent_turn_count=int(sdk_counts.get("agent_turn_count") or 0),
         tool_call_count=tool_call_count,
     )
-    reference_result = _compare_reference(
-        reference_result,
-        _actual_query_row_sets(blocks),
-        case,
-        actual_query_evidence=_actual_query_evidence(blocks),
-    )
-    _apply_reference_gate(rule_check, reference_result)
     task_timing = _aggregate_task_timing(task_records)
     return {
         "evaluation_engine": EVALUATION_ENGINE, "engine_version": ENGINE_VERSION,
@@ -1882,7 +1471,6 @@ def run_case(base_url: str, case: dict[str, Any], args: argparse.Namespace) -> d
         "user_turn_count": len(_case_turns(case)), **sdk_counts,
         "tool_call_count": tool_call_count,
         "sql_execution_count": len([block for block in blocks if _is_successful_sql_execution(block)]),
-        "reference_data_accuracy": {key: value for key, value in reference_result.items() if key != "rows"},
         "sdk_event_count": len(sdk_events),
         "auto_rule_check": rule_check,
         "judge": {},
@@ -2134,13 +1722,6 @@ def _apply_deterministic_dimension_scores(
 def _case_for_judge(case: dict[str, Any]) -> dict[str, Any]:
     judge_case = dict(case)
     judge_case.pop("forbidden_sql_patterns", None)
-    expected_result = (
-        dict(judge_case.get("expected_result"))
-        if isinstance(judge_case.get("expected_result"), dict)
-        else {}
-    )
-    expected_result.pop("reference_query", None)
-    judge_case["expected_result"] = expected_result
     judge_case["veto_rules"] = [
         rule
         for rule in case.get("veto_rules") or []
@@ -2152,9 +1733,12 @@ def _case_for_judge(case: dict[str, Any]) -> dict[str, Any]:
 def _judge_system_prompt() -> str:
     return (
         "你是 DataAgent 在线问数评测裁判。只能基于请求中的 case、最终回答、工具事件、SQL/图表输出和自动规则检查打分。"
-        "查询执行、必需 SQL 片段、时间范围、空结果、结构可比性和参考结果匹配已由确定性规则处理，不要重新推翻这些结论。"
+        "查询执行、必需 SQL 片段、时间范围、空结果已由确定性规则处理，不要重新推翻这些结论。"
         "你只负责确定性规则无法覆盖的意图、实体/关系语义、推理质量、回答表达，以及回答事实与全部成功查询证据的语义一致性。"
-        "只有最终回答中的事实被实际工具结果直接反驳，或没有任何工具证据支持时，才可据此扣 result_consistency、answer_quality 或判定 hallucination。"
+        "判断回答与工具证据的关系时，只有最终回答中的事实被实际工具结果直接反驳，或没有任何工具证据支持时，"
+        "才可据此扣 result_consistency、answer_quality 或判定 hallucination。"
+        "必须核对最终回答中的数字和单位是否符合 expected_answer.required_points 中写明的标准。"
+        "即使回答和工具结果一致，只要错报或漏报，也必须按 veto_rules 判失败，并将触发的规则写入 veto_rules_triggered。"
         "不要调用任何工具，不要编造事实。必须只输出一个 JSON 对象，字段为："
         "score, dimension_scores, hallucination, veto_rules_triggered, failure_attribution, comment。"
         "score 为维度之和；dimension_scores 包含 intent(1), ontology_entity(1), relation_scope(1), "
@@ -2442,17 +2026,6 @@ def build_summary(results: list[dict[str, Any]], dataset_stats: dict[str, Any], 
         sum(result_consistency_passed(item) for item in consistency_cases),
         len(consistency_cases),
     )
-    reference_cases = [item for item in completed if (item.get("reference_data_accuracy") or {}).get("applicable")]
-    comparable_reference_cases = [
-        item
-        for item in reference_cases
-        if bool((item.get("reference_data_accuracy") or {}).get("comparable"))
-    ]
-    data_comparability = _ratio(len(comparable_reference_cases), len(reference_cases))
-    data_accuracy = _ratio(
-        sum(bool((item.get("reference_data_accuracy") or {}).get("passed")) for item in comparable_reference_cases),
-        len(comparable_reference_cases),
-    )
     assertion_pass = assertion_total = 0.0
     for item in completed:
         dim = (item.get("judge") or {}).get("dimension_scores") or {}
@@ -2498,8 +2071,6 @@ def build_summary(results: list[dict[str, Any]], dataset_stats: dict[str, Any], 
         "semantic_accuracy": _ratio(intent["numerator"] + ontology["numerator"] + relation["numerator"], intent["denominator"] + ontology["denominator"] + relation["denominator"]),
         "tool_sql_accuracy": tool_sql, "answer_accuracy": answer,
         "result_consistency_rate": consistency,
-        "data_comparability_rate": data_comparability,
-        "data_accuracy": data_accuracy,
         "time_accuracy": time_accuracy,
         "hallucination_rate": round(hallucination_rate, 4),
         "timing": timing, "counts": counts,
@@ -2510,7 +2081,6 @@ def build_summary(results: list[dict[str, Any]], dataset_stats: dict[str, Any], 
         "ontology_accuracy": "ontology_accuracy",
         "sql_tool_accuracy": "tool_sql_accuracy",
         "result_consistency_rate": "result_consistency_rate",
-        "data_accuracy": "data_accuracy",
         "reasoning_average": "reasoning_average",
         "hallucination_rate": "hallucination_rate",
     }
@@ -2600,8 +2170,6 @@ def render_report(summary: dict[str, Any], results: list[dict[str, Any]]) -> str
             f"| 有效通过率 | {ratio_text('effective_pass_rate')} |",
             f"| 结果一致性 | {ratio_text('result_consistency_rate')} |",
             f"| 时间口径准确率 | {ratio_text('time_accuracy')} |",
-            f"| 参考结果可比率 | {ratio_text('data_comparability_rate')} |",
-            f"| 参考 SQL 数据准确率 | {ratio_text('data_accuracy')} |",
             f"| 推理平均分（0-2） | {float(metrics.get('reasoning_average') or 0):.2f} |",
             f"| 幻觉率 | {float(metrics.get('hallucination_rate') or 0):.2%} |",
             "",
@@ -2752,7 +2320,6 @@ def main(argv: list[str] | None = None) -> int:
                 "passed": False,
                 "recommendation": "基础设施失败",
                 "infrastructure_error": str(exc),
-                "infrastructure_details": exc.details or None,
             })
             write_outputs(output_dir, results, summary)
             print(str(exc), file=sys.stderr)
