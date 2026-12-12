@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeAll } from 'vitest'
+import { describe, it, expect, vi, beforeAll, afterEach } from 'vitest'
 import { nextTick } from 'vue'
 import { pickOption, pickedValue } from './pickerHelpers.js'
 import { defineAgentConversation, DEFAULT_TAG } from '../element.js'
@@ -6,6 +6,14 @@ import { buildCommands } from '../core/slashCommands.js'
 
 beforeAll(() => {
   defineAgentConversation()
+})
+
+afterEach(async () => {
+  for (const el of document.body.querySelectorAll(DEFAULT_TAG)) {
+    el.remove()
+  }
+  // Let Vue unmount the custom elements before jsdom tears down the document.
+  await nextTick()
 })
 
 const settle = async (ticks = 12) => {
