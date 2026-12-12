@@ -55,9 +55,8 @@ jobs:
           cache: npm
           cache-dependency-path: dataagent-frontend/package-lock.json
       - run: npm --prefix dataagent-frontend ci
-      # ToolOutputRenderer.spec.js 与当前组件不一致，见 issue #155。
       - name: Test
-        run: npm --prefix dataagent-frontend test -- --exclude src/views/intelligence/__tests__/ToolOutputRenderer.spec.js
+        run: npm --prefix dataagent-frontend test
       - run: npm --prefix dataagent-frontend run build
       - run: npm --prefix dataagent-frontend run build:widget
 

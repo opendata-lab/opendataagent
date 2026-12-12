@@ -22,5 +22,9 @@
     "@types/node": "^22.13.0",
     "esbuild": "^0.28.2",
     "typescript": "^5.7.0"
+  },
+  "overrides": {
+    "cross-spawn": "7.1.2",
+    "undici": "8.12.4"
   }
 }

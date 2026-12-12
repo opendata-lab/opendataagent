@@ -8,15 +8,13 @@
  * written, so losing the tail turns a completed run into CELL_LOSS carrying a
  * truncated answer.
  *
- * This spawns a real child writing through CellChannel into a real pipe, with a
- * parent that deliberately delays reading, and asserts nothing is lost.
+ * A corked Writable makes pending writes deterministic, then forwards them
+ * to the child's real stdout pipe when the event loop can drain them.
  */
 
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -27,8 +25,16 @@ const channelModule = path.resolve(here, "..", "src", "protocol", "channel.js");
 /** Child that emits `count` frames through CellChannel, then exits. */
 function childSource(count: number, withFlush: boolean): string {
   return `
+import { Writable } from "node:stream";
 import { CellChannel } from ${JSON.stringify(channelModule)};
-const channel = new CellChannel(process.stdin, process.stdout);
+const output = new Writable({
+  write(chunk, encoding, done) {
+    process.stdout.write(chunk, encoding, done);
+  },
+});
+output.cork();
+setImmediate(() => output.uncork());
+const channel = new CellChannel(process.stdin, output);
 for (let i = 1; i <= ${count}; i++) {
   channel.send("run.event", { sequence: i, filler: "x".repeat(200) });
 }
@@ -40,38 +46,26 @@ process.exit(0);
 }
 
 async function runChild(count: number, withFlush: boolean): Promise<string[]> {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "odw-flush-"));
-  const file = path.join(dir, "child.mjs");
-  fs.writeFileSync(file, childSource(count, withFlush), "utf-8");
-
   return new Promise<string[]>((resolve, reject) => {
-    const child = spawn(process.execPath, [file], { stdio: ["pipe", "pipe", "inherit"] });
+    const child = spawn(process.execPath, ["--input-type=module", "--eval", childSource(count, withFlush)], {
+      stdio: ["ignore", "pipe", "inherit"],
+    });
     let buffer = "";
-    let reading = false;
-
-    // Do not read immediately: let the pipe buffer fill, the way a parent busy
-    // writing each event to the database does.
-    setTimeout(() => {
-      reading = true;
-      child.stdout.on("data", (chunk: Buffer) => {
-        buffer += chunk.toString("utf8");
-      });
-    }, 300);
-
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      buffer += chunk;
+    });
     child.on("error", reject);
-    child.on("close", () => {
-      const finish = () => resolve(buffer.split("\n").filter((line) => line.trim()));
-      // Give the late-attached reader a moment to drain whatever survived.
-      if (reading) {
-        setTimeout(finish, 100);
-      } else {
-        setTimeout(finish, 400);
+    child.on("close", (code, signal) => {
+      if (code !== 0) {
+        reject(new Error(`child exited with ${code ?? signal}`));
+        return;
       }
+      resolve(buffer.split("\n").filter((line) => line.trim()));
     });
   });
 }
 
-test("no frame is lost when the parent reads slowly", async () => {
+test("flush drains all pending frames before exit", async () => {
   const count = 3000;
   const lines = await runChild(count, true);
 
