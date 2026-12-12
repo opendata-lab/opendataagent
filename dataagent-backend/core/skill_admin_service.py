@@ -12,6 +12,7 @@ import stat
 import tempfile
 import threading
 import zipfile
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -1231,9 +1232,15 @@ def _normalize_zip_member_path(raw_name: str) -> str:
     return "/".join(parts)
 
 
-def _is_ignored_zip_member(relative_path: str) -> bool:
-    parts = str(relative_path or "").split("/")
-    return bool(parts and (parts[0] == "__MACOSX" or parts[-1] == ".DS_Store"))
+def _is_ignored_skill_path(relative_path: str, *, is_dir: bool = False) -> bool:
+    parts = relative_path.split("/")
+    directories = parts if is_dir else parts[:-1]
+    filename = parts[-1]
+    return not {"__MACOSX", "__pycache__", ".git"}.isdisjoint(directories) or (
+        filename in {".DS_Store", "Thumbs.db", "desktop.ini"}
+        or filename.startswith("._")
+        or filename.endswith(".pyc")
+    )
 
 
 def _zip_member_is_symlink(info: zipfile.ZipInfo) -> bool:
@@ -1256,7 +1263,7 @@ def _safe_extract_skill_zip(content: bytes, extract_root: Path):
             raise ValueError("ZIP 包为空")
         for info in archive.infolist():
             relative_path = _normalize_zip_member_path(info.filename)
-            if not relative_path or _is_ignored_zip_member(relative_path):
+            if not relative_path or _is_ignored_skill_path(relative_path, is_dir=info.is_dir()):
                 continue
             if _zip_member_is_symlink(info):
                 raise ValueError("ZIP 包不允许包含符号链接")
@@ -1315,16 +1322,24 @@ def _skill_version_from_front_matter(skill_md: Path) -> str:
     return _front_matter_value(skill_md, "version")
 
 
+def _iter_skill_package_files(root: Path) -> Iterator[tuple[Path, str]]:
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        relative_path = path.relative_to(root).as_posix()
+        if not _is_ignored_skill_path(relative_path):
+            yield path, relative_path
+
+
 def _skill_tree_digest(root: Path) -> str:
-    """Hash every file's relative path and bytes, so two copies of a Skill
-    compare equal exactly when their contents match.
+    """Hash the relative paths and bytes of the files included in a Skill package.
 
     The SKILL.md standard has no ``version`` field, so re-import decides
     "nothing changed" from content rather than from front matter.
     """
     digest = hashlib.sha256()
-    for path in sorted(item for item in root.rglob("*") if item.is_file()):
-        digest.update(path.relative_to(root).as_posix().encode("utf-8"))
+    for path, relative_path in _iter_skill_package_files(root):
+        digest.update(relative_path.encode("utf-8"))
         digest.update(b"\0")
         digest.update(hashlib.sha256(path.read_bytes()).digest())
     return digest.hexdigest()
@@ -1338,7 +1353,7 @@ def _resolve_imported_skill_root(extract_root: Path) -> tuple[Path, str]:
     candidates = [
         entry
         for entry in extract_root.iterdir()
-        if entry.is_dir() and entry.name != "__MACOSX" and (entry / "SKILL.md").is_file()
+        if entry.is_dir() and (entry / "SKILL.md").is_file()
     ]
     if len(candidates) == 1:
         candidate = candidates[0]
@@ -1431,11 +1446,8 @@ def export_skill_as_zip(folder: str) -> tuple[str, bytes]:
 
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for path in sorted(target.rglob("*")):
-            if path.is_symlink() or not path.is_file():
-                continue
-            arcname = f"{target_folder}/{path.relative_to(target).as_posix()}"
-            archive.write(path, arcname)
+        for path, relative_path in _iter_skill_package_files(target):
+            archive.write(path, f"{target_folder}/{relative_path}")
     return f"{target_folder}.zip", buffer.getvalue()
 
 

@@ -1079,11 +1079,26 @@ def test_import_skill_from_folder_zip(monkeypatch, tmp_path):
             {
                 "marketing-insights/SKILL.md": "# Marketing\n",
                 "marketing-insights/scripts/run.py": "print('ok')\n",
+                "__MACOSX/SKILL.md": "metadata",
+                "marketing-insights/scripts/__MACOSX/ignored.txt": "metadata",
+                "marketing-insights/scripts/._run.py": "metadata",
+                "marketing-insights/.DS_Store": "metadata",
+                "marketing-insights/scripts/Thumbs.db": "metadata",
+                "marketing-insights/scripts/desktop.ini": "metadata",
+                "marketing-insights/scripts/__pycache__/ignored.txt": "cache",
+                "marketing-insights/scripts/run.pyc": "cache",
+                "marketing-insights/scripts/.git/": "",
+                "marketing-insights/scripts/.git/config": "metadata",
             }
         ),
     )
 
-    assert (discovery_root / "marketing-insights" / "scripts" / "run.py").exists()
+    installed = discovery_root / "marketing-insights"
+    assert {path.relative_to(installed).as_posix() for path in installed.rglob("*")} == {
+        "SKILL.md",
+        "scripts",
+        "scripts/run.py",
+    }
     assert payload["imported_documents"]
     assert persisted["skill_runtime"]["marketing-insights"]["enabled"] is False
     assert "marketing-insights/scripts/run.py" in store.documents
@@ -1282,12 +1297,18 @@ def test_uninstall_skill_removes_managed_folder_and_runtime(monkeypatch, tmp_pat
     assert persisted["skills_output_dir"] == f"../.claude/skills/{BUSINESS_SKILL}"
 
 
-def test_export_skill_as_zip_packs_folder_contents(monkeypatch, tmp_path):
+def test_export_skill_as_zip_round_trips_without_cache_or_symlinks(monkeypatch, tmp_path):
     discovery_root, _, _ = configure_skill_filesystem(monkeypatch, tmp_path)
-    (discovery_root / "marketing-insights").mkdir()
-    (discovery_root / "marketing-insights" / "SKILL.md").write_text("# Marketing\n", encoding="utf-8")
-    (discovery_root / "marketing-insights" / "scripts").mkdir()
-    (discovery_root / "marketing-insights" / "scripts" / "run.py").write_text("print('ok')\n", encoding="utf-8")
+    skill_root = discovery_root / "marketing-insights"
+    scripts = skill_root / "scripts"
+    scripts.mkdir(parents=True)
+    (skill_root / "SKILL.md").write_text("# Marketing\n", encoding="utf-8")
+    (scripts / "run.py").write_text("print('ok')\n", encoding="utf-8")
+    cache_file = scripts / "__pycache__" / "run.cpython-313.pyc"
+    cache_file.parent.mkdir()
+    cache_file.write_bytes(b"cached")
+    (scripts / "alias.py").symlink_to("run.py")
+    (scripts / "alias-dir").symlink_to(".", target_is_directory=True)
 
     file_name, content = skill_admin_service.export_skill_as_zip("marketing-insights")
 
@@ -1299,6 +1320,10 @@ def test_export_skill_as_zip_packs_folder_contents(monkeypatch, tmp_path):
             "marketing-insights/scripts/run.py",
         }
         assert archive.read("marketing-insights/scripts/run.py").decode("utf-8") == "print('ok')\n"
+
+    with pytest.raises(ValueError, match="内容完全相同"):
+        skill_admin_service.import_skill_from_zip(file_name, content)
+    assert cache_file.read_bytes() == b"cached"
 
 
 def test_export_skill_as_zip_rejects_unknown_folder(monkeypatch, tmp_path):
