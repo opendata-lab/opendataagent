@@ -4,8 +4,13 @@ import copy
 import datetime as dt
 import importlib.util
 import json
+import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -53,22 +58,19 @@ def test_three_engines_load_the_same_v2_dataset_without_runtime_imports():
     assert len(set(stats.values())) == 1
 
 
-def test_three_engines_load_exactly_ten_example_golden_cases():
+def test_three_engines_load_migrated_examples():
     modules = {name: _load(name, path) for name, path in RUNNERS.items()}
     engine_stats = {}
     for engine, module in modules.items():
         cases, stats = module.load_dataset(GOLDEN_DATASET)
-        assert len(cases) == 10, engine
-        assert all("golden" in set(case["suite_tags"]) for case in cases), engine
-        assert sum(
-            bool((case.get("expected_result") or {}).get("reference_query"))
-            for case in cases
-        ) == 8, engine
-        assert all(
-            bool((case.get("expected_result") or {}).get("reference_query", {}).get("enforce_case_gate"))
-            for case in cases
-            if (case.get("expected_result") or {}).get("reference_query")
-        ), engine
+        assert len(cases) == 12, engine
+        assert all("golden" in case["suite_tags"] for case in cases), engine
+        smoke_cases, _ = module.load_dataset(LOCAL_DATASET)
+        for case in cases + smoke_cases:
+            assert "reference_query" not in case["expected_result"], engine
+            assert "reference-sql" not in case["suite_tags"], engine
+        for case in (cases[1], cases[3], smoke_cases[1], smoke_cases[3]):
+            assert case["expected_result"]["allow_empty"] is True, engine
         combined_tags = {
             tag
             for case in cases
@@ -352,11 +354,14 @@ def test_business_knowledge_allowed_empty_language_is_not_a_failure_code():
         assert checked["passed"] is True, engine
 
 
-def test_three_engines_accept_expected_empty_reference_sql(monkeypatch):
+def test_three_engines_honor_explicit_allow_empty():
     modules = {name: _load(name, path) for name, path in RUNNERS.items()}
     local_cases = [json.loads(line) for line in LOCAL_DATASET.read_text(encoding="utf-8").splitlines() if line.strip()]
     case = next(item for item in local_cases if item["case_id"] == "EXAMPLE_BK_006")
-    sql = case["expected_result"]["reference_query"]["sql"]
+    sql = (
+        "SELECT table_name, db_name, owner, status FROM example.data_table "
+        "WHERE table_name = '__example_eval_missing_table_006__'"
+    )
     blocks = [
         {
             "type": "tool_use",
@@ -380,126 +385,17 @@ def test_three_engines_accept_expected_empty_reference_sql(monkeypatch):
     answer = "已按 table_name 查询，未找到 __example_eval_missing_table_006__，因此不提供数据库、负责人或状态。"
 
     for engine, module in modules.items():
-        monkeypatch.setattr(
-            module,
-            "dataagent_http_json",
-            lambda *_args, **_kwargs: {"rows": [], "row_count": 0, "result_state": "empty_result"},
-        )
-        reference = module._execute_reference_query("http://dataagent", case, "topic_1")
-        assert reference["rows"] == [], engine
-        assert reference["row_count"] == 0, engine
-
-        actual_rows = module._actual_query_row_sets(blocks)
-        assert actual_rows == [[]], engine
-        compared = module._compare_reference(reference, actual_rows, case)
-        assert compared["passed"] is True, engine
-
-        tools = module._collect_tool_names(blocks)
-        sql_outputs = module._extract_sql_outputs(blocks, answer)
-        checked = module.auto_rule_check(
-            case,
-            final_answer=answer,
-            blocks=blocks,
-            sql_outputs=sql_outputs,
-            tool_names=tools,
-        )
-        assert checked["passed"] is True, engine
-        assert checked["hard_gates"]["non_expected_empty_result"] is True, engine
-        assert "empty_result" not in checked["failure_attribution"], engine
-
-
-def test_three_engines_derive_expected_empty_from_reference_truth():
-    modules = {name: _load(name, path) for name, path in RUNNERS.items()}
-    local_cases = [json.loads(line) for line in LOCAL_DATASET.read_text(encoding="utf-8").splitlines() if line.strip()]
-    source_case = next(item for item in local_cases if item["case_id"] == "EXAMPLE_BK_006")
-    case = {
-        **source_case,
-        "expected_result": {**source_case["expected_result"], "allow_empty": False},
-    }
-    sql = case["expected_result"]["reference_query"]["sql"]
-    blocks = [
-        {
-            "type": "tool_use",
-            "tool_name": "Skill",
-            "input": {"skill": "example-business-knowledge"},
-            "output": "Launching skill: example-business-knowledge",
-        },
-        {
-            "type": "tool_use",
-            "tool_name": "Bash",
-            "input": {"command": f'run_sql.py --sql "{sql}"'},
-            "output": {
-                "kind": "sql_execution",
-                "sql": sql,
-                "rows": [],
-                "row_count": 0,
-                "result_state": "empty_result",
-            },
-        },
-    ]
-    answer = "未找到 __example_eval_missing_table_006__，没有编造数据库、负责人或状态。"
-
-    for engine, module in modules.items():
-        reference = {"applicable": True, "passed": None, "rows": [], "row_count": 0}
-        rule_case = module._case_with_reference_empty_policy(case, reference)
-        assert case["expected_result"]["allow_empty"] is False, engine
-        assert rule_case["expected_result"]["allow_empty"] is True, engine
-        checked = module.auto_rule_check(
-            rule_case,
-            final_answer=answer,
-            blocks=blocks,
-            sql_outputs=module._extract_sql_outputs(blocks, answer),
-            tool_names=module._collect_tool_names(blocks),
-        )
-        assert checked["passed"] is True, engine
-        assert checked["hard_gates"]["non_expected_empty_result"] is True, engine
-        assert "empty_result" not in checked["failure_attribution"], engine
-
-        nonempty_reference = {"applicable": True, "rows": [{"table_name": "orders"}], "row_count": 1}
-        assert module._case_with_reference_empty_policy(case, nonempty_reference) is case, engine
-
-
-def test_three_engines_report_reference_sql_case_and_statement_on_backend_failure(monkeypatch):
-    modules = {name: _load(name, path) for name, path in RUNNERS.items()}
-    sql = "SELECT component_name, owner_name FROM public.dim_demo_component_df"
-    case = {
-        "case_id": "ARCH_DIAGNOSTIC_001",
-        "expected_result": {
-            "reference_query": {
-                "sql": sql,
-                "database": "public",
-                "engine": "doris",
-                "limit": 100,
-            }
-        },
-    }
-
-    for engine, module in modules.items():
-        monkeypatch.setattr(
-            module,
-            "dataagent_http_json",
-            lambda *_args, **_kwargs: {
-                "rows": [],
-                "result_state": "failed",
-                "error": "Unknown column 'owner_name'",
-            },
-        )
-        try:
-            module._execute_reference_query("http://dataagent", case, "topic_1")
-        except module.InfrastructureAbort as exc:
-            message = str(exc)
-            assert message.startswith("reference_sql_failed:"), engine
-            assert "case_id=ARCH_DIAGNOSTIC_001" in message, engine
-            assert "database=public" in message, engine
-            assert "engine=doris" in message, engine
-            assert f'sql={json.dumps(sql, ensure_ascii=False)}' in message, engine
-            assert "Unknown column 'owner_name'" in message, engine
-            assert exc.details["error_code"] == "reference_sql_failed", engine
-            assert exc.details["case_id"] == "ARCH_DIAGNOSTIC_001", engine
-            assert exc.details["sql"] == sql, engine
-            assert exc.details["cause"].endswith("Unknown column 'owner_name'"), engine
-        else:
-            raise AssertionError(f"{engine}: failed reference SQL must abort with diagnostics")
+        for allow_empty in (True, False):
+            checked = module.auto_rule_check(
+                _merge(case, {"expected_result": {"allow_empty": allow_empty}}),
+                final_answer=answer,
+                blocks=blocks,
+                sql_outputs=module._extract_sql_outputs(blocks, answer),
+                tool_names=module._collect_tool_names(blocks),
+            )
+            assert checked["passed"] is allow_empty, engine
+            assert checked["hard_gates"]["non_expected_empty_result"] is allow_empty, engine
+            assert ("unexpected_empty_result" not in checked["failure_attribution"]) is allow_empty, engine
 
 
 def _platform_reliability_case():
@@ -821,41 +717,10 @@ def test_three_engines_exceed_ninety_percent_accuracy_on_example_golden_replay()
     assert engine_predictions["builtin"] == engine_predictions["deepeval"] == engine_predictions["opik"]
 
 
-def test_three_engines_compare_aliases_extra_columns_split_queries_and_apply_ninety_percent_gates():
-    modules = {name: _load(name, path) for name, path in RUNNERS.items()}
-    case = _platform_reliability_case()
-    case["expected_result"]["reference_query"] = {
-        "sql": "SELECT status, COUNT(*) AS cnt FROM example.workflow_publish_record GROUP BY status",
-        "comparison_fields": ["status", "cnt"],
-        "comparison_mode": "unordered_values",
-    }
-    expected_rows = [{"status": "success", "cnt": 4}]
-    actual_with_description = [{"state_alias": "success", "total_alias": 4, "status_label": "发布成功"}]
-    split_results = [[{"state_alias": "success"}], [{"total_alias": 4}]]
-
+def test_three_engines_omit_reference_metrics_from_new_reports():
     summaries = {}
-    for engine, module in modules.items():
-        judge_case = module._case_for_judge(case)
-        assert "reference_query" not in judge_case["expected_result"], engine
-
-        matched = module._compare_reference(
-            {"applicable": True, "rows": expected_rows, "row_count": 1},
-            [actual_with_description],
-            case,
-        )
-        assert matched["status"] == "matched", engine
-        assert matched["comparable"] is True, engine
-        assert matched["passed"] is True, engine
-
-        split_matched = module._compare_reference(
-            {"applicable": True, "rows": expected_rows, "row_count": 1},
-            split_results,
-            case,
-        )
-        assert split_matched["status"] == "matched", engine
-        assert split_matched["comparable"] is True, engine
-        assert split_matched["passed"] is True, engine
-
+    for engine, path in RUNNERS.items():
+        module = _load(engine, path)
         results = []
         for index in range(10):
             dimensions = {
@@ -888,23 +753,22 @@ def test_three_engines_compare_aliases_extra_columns_split_queries_and_apply_nin
                         "result_consistency": {"applicable": False, "passed": True},
                         "time_dimension": {"applicable": False, "passed": True},
                     },
-                    "reference_data_accuracy": {
-                        "applicable": True,
-                        "comparable": True,
-                        "passed": index < 9,
-                    },
                     "veto_rules_triggered": [],
                     "timing": {},
                     "usage": {},
                 }
             )
         summary = module.build_summary(results, {"dataset_valid": True})
-        assert summary["metrics"]["data_accuracy"]["value"] == 0.9, engine
+        assert summary["metrics"]["result_consistency_rate"]["value"] == 1.0, engine
+        assert not {"data_accuracy", "data_comparability_rate"} & summary["metrics"].keys(), engine
+        assert "data_accuracy" not in summary["gate_results"], engine
+        assert summary["metric_semantics_version"] == "2.3", engine
+        assert summary["judge_prompt_version"] == "dataagent-v2-2026-12-11", engine
+        report = module.render_report(summary, results)
+        assert "参考 SQL" not in report and "参考结果可比率" not in report, engine
         assert summary["metrics"]["effective_pass_rate"]["value"] == 0.9, engine
-        assert summary["gate_results"]["data_accuracy"]["passed"] is True, engine
         assert summary["passed"] is True, engine
         summaries[engine] = {
-            "data_accuracy": summary["metrics"]["data_accuracy"],
             "gate_results": summary["gate_results"],
             "passed": summary["passed"],
         }
@@ -912,29 +776,7 @@ def test_three_engines_compare_aliases_extra_columns_split_queries_and_apply_nin
     assert summaries["builtin"] == summaries["deepeval"] == summaries["opik"]
 
 
-def test_three_engines_treat_zero_scalar_as_equivalent_to_successful_empty_group_result():
-    modules = {name: _load(name, path) for name, path in RUNNERS.items()}
-    case = _platform_reliability_case()
-    case["expected_result"]["reference_query"] = {
-        "sql": "SELECT COUNT(*) AS target_count FROM records WHERE status = 'missing'",
-        "comparison_mode": "scalar",
-    }
-    reference = {
-        "applicable": True,
-        "rows": [{"target_count": 0}],
-        "row_count": 1,
-    }
-
-    for engine, module in modules.items():
-        compared = module._compare_reference(reference, [[]], case)
-        assert compared["status"] == "matched", engine
-        assert compared["comparable"] is True, engine
-        assert compared["passed"] is True, engine
-        rule_case = module._case_with_reference_empty_policy(case, reference)
-        assert rule_case["expected_result"]["allow_empty"] is True, engine
-
-
-def test_three_engines_accept_fixed_bounds_for_reference_interval_predicate():
+def test_three_engines_accept_literal_bounds_for_rolling_interval_predicates():
     modules = {name: _load(name, path) for name, path in RUNNERS.items()}
     cases = [json.loads(line) for line in GOLDEN_DATASET.read_text(encoding="utf-8").splitlines() if line.strip()]
     case = next(item for item in cases if item["case_id"] == "EXAMPLE_GOLD_008")
@@ -1181,45 +1023,124 @@ def test_builtin_and_opik_keep_every_successful_query_for_the_judge():
         assert compact["query_evidence"][-1]["sql"] == "SELECT 24 AS value", engine
 
 
-def test_three_engines_only_enforce_reference_mismatch_when_case_opts_in():
-    modules = {name: _load(name, path) for name, path in RUNNERS.items()}
+@pytest.mark.parametrize("legacy_value", [None, {"sql": "SELECT 1"}])
+def test_three_engines_reject_old_reference_query(tmp_path, legacy_value):
+    case = json.loads(DATASET.read_text(encoding="utf-8"))
+    case["expected_result"]["reference_query"] = legacy_value
+    dataset = tmp_path / "legacy.jsonl"
+    dataset.write_text(json.dumps(case) + "\n", encoding="utf-8")
 
-    for engine, module in modules.items():
-        diagnostic_rule = {"passed": True, "failure_attribution": [], "hard_gates": {}}
-        module._apply_reference_gate(
-            diagnostic_rule,
-            {
-                "applicable": True,
-                "comparable": True,
-                "passed": False,
-                "enforced": False,
-            },
-        )
-        assert diagnostic_rule["passed"] is True, engine
-        assert "reference_data_accuracy" not in diagnostic_rule["hard_gates"], engine
+    for engine, path in RUNNERS.items():
+        module = _load(engine, path)
+        with pytest.raises(module.EvalRunnerError) as error:
+            module.load_dataset(dataset)
+        for hint in (case["case_id"], "expected_result.reference_query", "required_points", "veto_rules", "allow_empty"):
+            assert hint in str(error.value), engine
 
-        enforced_rule = {"passed": True, "failure_attribution": [], "hard_gates": {}}
-        module._apply_reference_gate(
-            enforced_rule,
-            {
-                "applicable": True,
-                "comparable": True,
-                "passed": False,
-                "enforced": True,
-            },
-        )
-        assert enforced_rule["passed"] is False, engine
-        assert enforced_rule["hard_gates"]["reference_data_accuracy"] is False, engine
-        assert "enforced_reference_data_mismatch" in enforced_rule["failure_attribution"], engine
 
-        incomparable_rule = {"passed": True, "failure_attribution": [], "hard_gates": {}}
-        module._apply_reference_gate(
-            incomparable_rule,
-            {
-                "applicable": True,
-                "comparable": False,
-                "passed": None,
-                "enforced": True,
-            },
+def test_fixed_number_examples_match_snapshot_and_require_both_bounds():
+    cases = [json.loads(line) for line in GOLDEN_DATASET.read_text(encoding="utf-8").splitlines()]
+    fixed_cases = [case for case in cases if "fixed-number" in case["suite_tags"]]
+    fixture = FIXTURE.with_name("fixed-number-workflow-publishes.sql")
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.execute("ATTACH DATABASE ':memory:' AS example")
+        connection.executescript(fixture.read_text(encoding="utf-8"))
+        for case, expected_count in zip(fixed_cases, (7, 2), strict=True):
+            predicates = case["expected_sql"]["predicates"]
+            sql = "SELECT COUNT(id) FROM example.workflow_publish_record WHERE "
+            assert connection.execute(sql + " AND ".join(predicates)).fetchone() == (expected_count,)
+            assert f"{expected_count} 次" in case["expected_answer"]["required_points"][0]
+            assert f"{expected_count} 次" in case["veto_rules"][0]
+            assert case["expected_time"]["required"] is False
+            for path in RUNNERS.values():
+                module = _load(path.parent.name, path)
+                for omitted_bound in predicates[1:]:
+                    incomplete_sql = sql + " AND ".join(p for p in predicates if p != omitted_bound)
+                    checked = module.auto_rule_check(
+                        case, final_answer="", blocks=[], sql_outputs=[incomplete_sql], tool_names=[],
+                    )
+                    assert checked["missing_sql_fragments"] == [omitted_bound]
+
+
+@pytest.mark.parametrize("engine", RUNNERS)
+@pytest.mark.parametrize(
+    ("case_id", "count", "veto"),
+    [
+        ("EXAMPLE_GOLD_011", 7, False),
+        ("EXAMPLE_GOLD_011", 9, True),
+        ("EXAMPLE_GOLD_004", 2, False),
+        ("EXAMPLE_GOLD_004", 19, False),
+    ],
+)
+def test_scoring_with_fixed_or_live_numbers(monkeypatch, engine, case_id, count, veto):
+    module = _load(engine, RUNNERS[engine])
+    (case,), _ = module.load_dataset(GOLDEN_DATASET, [case_id])
+    fixed = "fixed-number" in case["suite_tags"]
+    sql = "SELECT COUNT(id) AS publish_record_cnt FROM example.workflow_publish_record WHERE "
+    if fixed:
+        sql += " AND ".join(case["expected_sql"]["predicates"])
+        answer = f"2026 年 11 月工作流成功发布 {count} 次，按历史发布记录的状态统计。"
+    else:
+        sql += (
+            "status = 'failed' AND created_at >= DATE_FORMAT(CURRENT_DATE, '%Y-%m-01') "
+            "AND created_at < DATE_FORMAT(CURRENT_DATE + INTERVAL 1 MONTH, '%Y-%m-01')"
         )
-        assert incomparable_rule["passed"] is True, engine
+        answer = f"本月工作流失败发布 {count} 次，按历史发布记录的状态统计。"
+    field = case["expected_result"]["answer_result_fields"][0]
+    blocks = [
+        {"type": "tool_use", "tool_name": "Skill", "input": {"skill": "example-business-knowledge"}},
+        *_sql_blocks([{"sql": sql, "rows": [{field: count}]}]),
+    ]
+    blocks[-1]["tool_name"] = "Bash"
+    blocks[-1]["input"]["command"] = "run_sql.py --sql " + sql
+    args = SimpleNamespace(agent_id="agent_eval", provider_id="", model="", timeout_seconds=5)
+    config = module.JudgeConfig(base_url="http://judge", token="mock", model="mock")
+    vetoes = case["veto_rules"][:1] if veto else []
+    judge_requests = []
+
+    def fake_http(method, url, payload=None, **kwargs):
+        if url == "http://judge/v1/messages":
+            judge_requests.append(payload["messages"][0]["content"])
+            return {"content": json.dumps({
+                "score": 10,
+                "dimension_scores": module.DIMENSION_MAX,
+                "hallucination": False,
+                "veto_rules_triggered": vetoes,
+            })[1:]}
+        if url.endswith("/nl2sql/topics") and method == "POST":
+            return {"topic_id": "topic_1"}
+        if url.endswith("/tasks/deliver-message"):
+            return {"accepted": True, "task_id": "task_1"}
+        if url.endswith("/tasks/task_1"):
+            return {"topic_id": "topic_1", "task_id": "task_1", "task_status": "finished"}
+        if "/sdk-events?" in url:
+            return {"records": []}
+        if "/topics/topic_1/messages?" in url:
+            return {"items": [{
+                "sender_type": "assistant", "task_id": "task_1", "content": answer, "blocks": blocks,
+            }]}
+        raise AssertionError(f"unexpected request: {method} {url}")
+
+    monkeypatch.setattr(module, "http_json", fake_http)
+    if engine == "deepeval":
+        monkeypatch.setattr(module, "deepeval_evaluate", object())
+        monkeypatch.setattr(module, "LLMTestCase", SimpleNamespace)
+        result = module.run_case("http://dataagent", case, args)
+        metric = module.DataAgentEvaluationMetric(config)
+        metric.measure(module.to_deepeval_test_case(case, result))
+        (result,) = module._apply_judges([result], metric)
+    else:
+        result = module.run_case("http://dataagent", case, args, config)
+
+    (prompt,) = judge_requests
+    assert "数字和单位是否符合 expected_answer.required_points" in prompt
+    assert "错报或漏报，也必须按 veto_rules 判失败" in prompt
+    assert case["expected_answer"]["required_points"][0] in prompt
+    assert answer in prompt
+    assert result["case_passed"] is not veto, result["auto_rule_check"]
+    assert result["veto_rules_triggered"] == vetoes
+    assert result["auto_rule_check"]["hard_gates"]["no_veto"] is not veto
+    assert result["auto_rule_check"]["result_consistency"] == {"applicable": True, "passed": True}
+    assert result["judge"]["dimension_scores"]["result_consistency"] == 2
+    assert result["judge"]["score"] == 10
+    assert "reference_data_accuracy" not in result

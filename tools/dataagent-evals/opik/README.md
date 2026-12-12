@@ -7,6 +7,14 @@ builtin or DeepEval runners.
 The Python SDK and self-hosted service are pinned to `2.1.32`. Do not replace
 the pin with `latest`; validate an upgrade as a separate change.
 
+## Dataset
+
+For a fixed-number case, use a verified snapshot, put the number and unit
+in `expected_answer.required_points`, and veto wrong or missing values. For a
+live case, specify the SQL method and answer points that hold as values change.
+See the [dataset guide](../dataset/README.md#writing-evaluation-cases) for
+examples and migration steps.
+
 ## Local dry-run
 
 ```bash
@@ -33,15 +41,11 @@ bash scripts/run-dataagent-opik-evals.sh \
 
 Each case is stored as an Opik Dataset item and executed inside an Opik
 Experiment Trace. DataAgent HTTP calls and the judge are recorded as child
-Spans. The custom metric writes the seven V2 dimensions, the hard gate,
-result consistency, and optional reference-SQL data accuracy. Authentication
-tokens are never written to the Dataset, Trace metadata, or local reports.
+Spans. The custom metric writes the seven V2 dimensions, the total and the
+hard gate. It exports `v2.result_consistency` once per case on the 0–2 scale.
+Authentication tokens are never written to the Dataset, Trace metadata, or local reports.
 
 The runner also writes the standard `run.json`, `summary.json`, `cases.jsonl`,
 `report.md`, `report.html`, raw evidence, and dataset snapshot. Exit codes are
 0 for passing, 1 for quality-gate failure, and 2 for authentication, Opik, or
 other evaluation-infrastructure failure.
-
-For reference-SQL failures, the terminal error and local
-`summary.json.infrastructure_details` identify the failing `case_id`, database,
-engine, SQL hash, full SQL, and backend cause before the runner exits 2.

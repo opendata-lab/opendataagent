@@ -91,3 +91,26 @@ def test_incompatible_v2_runs_are_not_compared(tmp_path):
 
     assert "No compatible multi-engine V2 runs" in comparison
     assert first.exists()
+
+
+def test_history_keeps_old_data_accuracy_and_groups_new_semantics_separately(tmp_path):
+    reporter = _load_reporter()
+    old_dir = _write_run(tmp_path, "20260720-020101")
+    new_dir = _write_run(tmp_path, "20260720-020102")
+    for directory, version in ((old_dir, "2.2"), (new_dir, "2.3")):
+        run_path = directory / "run.json"
+        run = json.loads(run_path.read_text(encoding="utf-8"))
+        run["metric_semantics_version"] = version
+        run_path.write_text(json.dumps(run), encoding="utf-8")
+    summary_path = old_dir / "summary.json"
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    summary["metrics"]["data_accuracy"] = {"numerator": 9, "denominator": 10, "value": 0.9}
+    summary_path.write_text(json.dumps(summary), encoding="utf-8")
+
+    old_run, old_summary, _ = reporter.normalize_run(old_dir)
+    new_run, new_summary, _ = reporter.normalize_run(new_dir)
+
+    assert old_run["compatibility_key"] and new_run["compatibility_key"]
+    assert old_run["trend_group"] != new_run["trend_group"]
+    assert old_summary["metrics"]["data_accuracy"]["value"] == 0.9
+    assert "data_accuracy" not in new_summary["metrics"]

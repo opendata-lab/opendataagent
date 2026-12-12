@@ -14,6 +14,12 @@ Only Evaluation V2 (`schema_version=2`) is executable. See
 `../dataset/README.md` for the structured semantic, time, tool, SQL, result,
 answer, limit, and scoring contract.
 
+For a fixed-number case, use a verified snapshot, put the number and unit
+in `expected_answer.required_points`, and veto wrong or missing values. For a
+live case, specify the SQL method and answer points that hold as values change.
+See the [dataset guide](../dataset/README.md#writing-evaluation-cases) for
+examples and migration steps.
+
 Non-dry-run evaluation must also choose the DataAgent profile to execute with. Pass `--agent-id` or set `DATAAGENT_EVAL_AGENT_ID`. Database access requires a verified DataAgent login and database account mappings for the user and selected agent; database GRANTs determine visibility. See the datasource identity deployment requirements in `deploy/README.md`.
 
 ## Run With Docker
@@ -61,9 +67,3 @@ When OAuth is enabled, pass an administrator JWT only through
 - `report.html`
 - `dataset-snapshot.jsonl`
 - `raw/<case_id>.json`
-
-When reference SQL fails, exit code 2 is preserved and the terminal error names
-the `case_id`, database, engine, SQL hash, full SQL, and backend cause.
-`summary.json.infrastructure_details` exposes the same fields as structured
-data: `error_code`, `case_id`, `database`, `engine`, `sql`, `sql_sha256`, and
-`cause`.

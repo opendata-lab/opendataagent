@@ -63,27 +63,9 @@
       "properties": {
         "allow_empty": {"type": "boolean"},
         "required_columns": {"type": "array", "items": {"type": "string"}},
-        "answer_result_fields": {"type": "array", "items": {"type": "string"}},
-        "reference_query": {
-          "type": "object",
-          "required": ["sql"],
-          "properties": {
-            "sql": {"type": "string", "minLength": 1},
-            "database": {"type": "string"},
-            "engine": {"type": "string"},
-            "limit": {"type": "integer", "minimum": 1},
-            "comparison_mode": {"enum": ["exact_rows", "unordered_values", "scalar"]},
-            "comparison_fields": {
-              "type": "array",
-              "items": {"type": "string", "minLength": 1},
-              "uniqueItems": true
-            },
-            "numeric_tolerance": {"type": "number", "minimum": 0},
-            "enforce_case_gate": {"type": "boolean"}
-          },
-          "additionalProperties": true
-        }
+        "answer_result_fields": {"type": "array", "items": {"type": "string"}}
       },
+      "not": {"required": ["reference_query"]},
       "additionalProperties": true
     },
     "expected_answer": {"type": "object"},

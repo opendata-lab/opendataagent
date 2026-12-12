@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import importlib.util
 import json
 import threading
@@ -221,18 +220,6 @@ def test_default_judge_timeout_is_long_enough_for_slow_judge(monkeypatch):
     )
 
     assert config.timeout_seconds == 300
-
-
-def test_reference_accuracy_matches_any_successful_query_result():
-    runner = _load_runner()
-    case = _sample_case()
-    case["expected_result"]["reference_query"] = {"sql": "SELECT 2", "comparison_mode": "scalar"}
-    reference = {"applicable": True, "rows": [{"expected_cnt": 2}], "row_count": 1}
-
-    result = runner._compare_reference(reference, [[{"diagnostic": 99}], [{"actual_cnt": 2}]], case)
-
-    assert result["passed"] is True
-    assert result["candidate_result_count"] == 2
 
 
 def test_http_json_wraps_socket_timeout_as_eval_runner_error(monkeypatch):
@@ -509,11 +496,6 @@ def test_run_case_submits_turns_in_order(monkeypatch):
 
     monkeypatch.setattr(runner, "http_json", fake_http_json)
     monkeypatch.setattr(runner, "_judge_case", fake_judge_case)
-    monkeypatch.setattr(
-        runner,
-        "_execute_reference_query",
-        lambda *_args: execution_order.append("reference") or {"applicable": False, "passed": None, "rows": None},
-    )
 
     result = runner.run_case(
         "http://dataagent",
@@ -523,7 +505,7 @@ def test_run_case_submits_turns_in_order(monkeypatch):
     )
 
     assert submitted_contents == case["turns"]
-    assert execution_order == ["submit", "submit", "messages", "reference"]
+    assert execution_order == ["submit", "submit", "messages"]
     assert result["task_id"] == "task_2"
     assert result["final_answer"] == "第二轮答案"
     assert result["turns"] == case["turns"]
@@ -531,63 +513,15 @@ def test_run_case_submits_turns_in_order(monkeypatch):
     assert result["errors"] == []
 
 
-def test_reference_query_transport_failure_has_specific_reason(monkeypatch):
-    runner = _load_runner()
-    case = _sample_case()
-    case["expected_result"]["reference_query"] = {
-        "sql": "SELECT 1",
-        "database": "example",
-        "engine": "mysql",
-    }
-
-    def fail_query(*_args, **_kwargs):
-        raise runner.EvalRunnerError("HTTP 503 query/execute: SQL execution channel is not configured", exit_code=2)
-
-    monkeypatch.setattr(runner, "dataagent_http_json", fail_query)
-
-    try:
-        runner._execute_reference_query("http://dataagent", case, "topic_1")
-    except runner.InfrastructureAbort as exc:
-        assert str(exc).startswith("reference_sql_failed:")
-        assert "case_id=EXAMPLE_SAMPLE_001" in str(exc)
-        assert "database=example" in str(exc)
-        assert "engine=mysql" in str(exc)
-        assert 'sql="SELECT 1"' in str(exc)
-        assert "HTTP 503" in str(exc)
-        assert exc.details == {
-            "error_code": "reference_sql_failed",
-            "case_id": "EXAMPLE_SAMPLE_001",
-            "database": "example",
-            "engine": "mysql",
-            "sql": "SELECT 1",
-            "sql_sha256": hashlib.sha256(b"SELECT 1").hexdigest(),
-            "cause": "HTTP 503 query/execute: SQL execution channel is not configured",
-        }
-    else:
-        raise AssertionError("reference query transport failure must abort evaluation infrastructure")
-
-
-def test_reference_query_failure_is_persisted_with_structured_context(tmp_path, monkeypatch):
+def test_infrastructure_failure_is_persisted_with_reason(tmp_path, monkeypatch):
     runner = _load_runner()
     dataset = _write_dataset(tmp_path / "cases.jsonl")
-    sql = "SELECT owner_name FROM public.dim_demo_component_df"
-    details = {
-        "error_code": "reference_sql_failed",
-        "case_id": "EXAMPLE_SAMPLE_001",
-        "database": "public",
-        "engine": "doris",
-        "sql": sql,
-        "sql_sha256": hashlib.sha256(sql.encode("utf-8")).hexdigest(),
-        "cause": "Unknown column 'owner_name'",
-    }
+    reason = "dataagent_poll_failed: HTTP 503"
 
     monkeypatch.setattr(runner, "preflight", lambda *_args, **_kwargs: {"auth": {"auth_enabled": False}})
 
     def fail_cases(*_args, **_kwargs):
-        raise runner.InfrastructureAbort(
-            "reference_sql_failed: case_id=EXAMPLE_SAMPLE_001; cause=Unknown column 'owner_name'",
-            details=details,
-        )
+        raise runner.InfrastructureAbort(reason)
 
     monkeypatch.setattr(runner, "_run_cases", fail_cases)
     code = runner.main(
@@ -605,9 +539,7 @@ def test_reference_query_failure_is_persisted_with_structured_context(tmp_path, 
     assert code == 2
     summary = json.loads((tmp_path / "report" / "summary.json").read_text(encoding="utf-8"))
     assert summary["run_status"] == "infra_failed"
-    assert summary["infrastructure_details"] == details
-    assert "case_id=EXAMPLE_SAMPLE_001" in summary["infrastructure_error"]
-    assert sql == summary["infrastructure_details"]["sql"]
+    assert summary["infrastructure_error"] == reason
 
 
 def test_run_case_fails_when_auto_rule_check_fails(monkeypatch):
