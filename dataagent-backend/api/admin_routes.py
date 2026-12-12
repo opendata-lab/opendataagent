@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import date
 from typing import Any
 
@@ -889,7 +890,7 @@ def update_skill_runtime_config(folder: str, request: SkillRuntimeUpdateRequest)
 async def import_skill(file: UploadFile = File(...)):
     try:
         content = await file.read()
-        result = import_skill_from_zip(file.filename or "", content)
+        result = await asyncio.to_thread(import_skill_from_zip, file.filename or "", content)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return SkillImportResponse.model_validate(result)

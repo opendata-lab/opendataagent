@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import sys
 import types
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
@@ -380,6 +382,22 @@ def test_skill_document_routes_contract(monkeypatch):
 
     sync_response = client.post("/api/v1/dataagent/skills/sync")
     assert sync_response.status_code == 405
+
+
+def test_skill_import_route_runs_service_off_event_loop(monkeypatch):
+    def reject_import(file_name, content):
+        with pytest.raises(RuntimeError):
+            asyncio.get_running_loop()
+        assert (file_name, content) == ("skill.zip", b"zip-content")
+        raise ValueError("invalid skill package")
+
+    monkeypatch.setattr(admin_routes, "import_skill_from_zip", reject_import)
+    response = _admin_client().post(
+        "/api/v1/dataagent/skills/imports",
+        files={"file": ("skill.zip", b"zip-content", "application/zip")},
+    )
+    assert response.status_code == 400
+    assert response.json()["detail"] == "invalid skill package"
 
 
 def test_skill_uninstall_route_rejects_service_errors(monkeypatch):
