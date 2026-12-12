@@ -252,14 +252,14 @@ export class Cell {
           // exists to protect, and the fold provenance below then looked like
           // the whole story.
           const unwrapped = unwrapToolResult(toolResult);
-          // Held locally so the fold below can attach provenance without a
-          // take/set round-trip.
-          const uiOutput =
-            uiBytes <= STRUCTURED_OUTPUT_MAX_BYTES
+          // Sandbox output exactly at the fold threshold may already have a
+          // clean stdout copy. Keep it when adding fold provenance below.
+          const uiOutput = uiResults.take(toolCallId)?.output ??
+            (uiBytes <= STRUCTURED_OUTPUT_MAX_BYTES
               // Copy the array: sharing it would let the fold below mutate what
               // the UI is about to persist.
               ? toolResult.content.map((block) => ({ ...block }))
-              : null;
+              : null);
           if (uiOutput) {
             uiResults.set(toolCallId, { output: uiOutput, meta: unwrapped.output_meta });
           } else {

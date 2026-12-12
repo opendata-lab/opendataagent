@@ -181,13 +181,16 @@ const onDecide = async ({ taskId, requestId, decision, note, remember, plan }) =
   const payload = { decision }
   if (note) payload.note = note
   if (remember) payload.remember = remember
+  const generation = endpointApi.generation.value
   const accepted = await conversation.submitInteraction({
     taskId: taskId || conversation.run.value?.taskId,
     kind: 'permission',
     requestId,
     payload,
   })
-  if (accepted && plan && decision === 'allow') composerRef.value?.adoptPermissionMode(POST_PLAN_MODE)
+  if (accepted && generation === endpointApi.generation.value && plan && decision === 'allow') {
+    composerRef.value?.adoptPermissionMode(POST_PLAN_MODE)
+  }
 }
 
 const onAnswer = ({ taskId, requestId, answers }) =>
