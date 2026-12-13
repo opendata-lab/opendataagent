@@ -196,7 +196,7 @@ def _mcp_detection_result(
     status: str,
     message: str,
     tool_count: int = 0,
-    tool_names: list[str] | None = None,
+    tools: list[dict[str, Any]] | None = None,
     latency_ms: int = 0,
 ) -> dict[str, Any]:
     return {
@@ -204,10 +204,30 @@ def _mcp_detection_result(
         "status": "verified" if status == "verified" else "failed",
         "message": str(message or "MCP 检测失败").strip()[:500],
         "tool_count": max(0, int(tool_count or 0)),
-        "tool_names": [str(name) for name in (tool_names or []) if str(name).strip()][:100],
+        "tool_names": [tool["name"] for tool in tools or []],
+        "tools": tools or [],
         "latency_ms": max(0, int(latency_ms or 0)),
         "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
+
+
+def _detected_tools(result: dict[str, Any]) -> list[dict[str, Any]]:
+    titles = result.get("tool_titles") or {}
+    descriptions = result.get("tool_descriptions") or {}
+    annotations = result.get("tool_annotations") or {}
+    tools = []
+    for name in (result.get("tool_names") or [])[:100]:
+        if not name.strip():
+            continue
+        hints = annotations.get(name) or {}
+        tools.append({
+            "name": name,
+            "title": titles.get(name) or name,
+            "description": descriptions.get(name) or "",
+            "annotations": {key: hints[key] for key in ("readOnlyHint", "destructiveHint")
+                            if isinstance(hints.get(key), bool)},
+        })
+    return tools
 
 
 async def detect_mcp_server(server_id: str) -> dict[str, Any]:
@@ -263,7 +283,7 @@ async def detect_mcp_server(server_id: str) -> dict[str, Any]:
             status=str(result.get("status") or "failed"),
             message=str(result.get("message") or "MCP 检测失败"),
             tool_count=int(result.get("tool_count") or 0),
-            tool_names=list(result.get("tool_names") or []),
+            tools=_detected_tools(result) if result.get("status") == "verified" else [],
             latency_ms=int(result.get("latency_ms") or 0),
         )
     except Exception as exc:

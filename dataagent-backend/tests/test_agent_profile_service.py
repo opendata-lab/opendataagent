@@ -282,6 +282,7 @@ def test_build_agent_snapshot_keeps_runtime_fields_without_timestamps():
         "mcp_server_ids": ["web"],
         "skill_folders": ["example-business-knowledge"],
         "sandbox_tools": [],
+        "mcp_tool_selection": {},
         "max_turns": 8,
         "plan_timeout_action": "park",
         "env_vars": {"AGENT_SCENE": "quality"},
@@ -314,3 +315,27 @@ def test_plan_timeout_action_rejects_unknown_values():
             available_skill_folders=set(),
             available_mcp_server_ids=set(),
         )
+
+
+def test_mcp_selection_preserves_explicit_lists_and_prunes_unbound_servers():
+    def normalize(payload, existing=None):
+        return agent_profile_service.normalize_agent_profile_payload(
+            payload, existing=existing, available_skill_folders=set(), available_mcp_server_ids={"a", "b", "c"}
+        )
+
+    base = normalize({"name": "test", "mcp_server_ids": ["a", "b"]})
+    assert base["mcp_tool_selection"] == {}
+    assert agent_profile_service.normalize_agent_snapshot({"mcp_server_ids": ["a"]})["mcp_tool_selection"] == {}
+    old_row = {"agent_id": "old", "mcp_tool_selection_json": None}
+    assert agent_profile_service.AgentProfileStore()._normalize_row(old_row)["mcp_tool_selection"] == {}
+
+    selection = {"a": ["Get.item", "get_item", "search"], "b": []}
+    updated = normalize({"mcp_tool_selection": {"a": ["search", "Get.item", "get_item", "search"], "b": []}}, base)
+    assert agent_profile_service.build_agent_snapshot(updated)["mcp_tool_selection"] == selection
+    assert normalize({"name": "renamed"}, updated)["mcp_tool_selection"] == selection
+    assert normalize({"mcp_server_ids": ["b"]}, updated)["mcp_tool_selection"] == {"b": []}
+    assert normalize({"mcp_tool_selection": {}}, updated)["mcp_tool_selection"] == {}
+    with pytest.raises(ValueError, match="unbound"):
+        normalize({"mcp_tool_selection": {"c": []}}, updated)
+    with pytest.raises(ValueError, match="blank"):
+        normalize({"mcp_tool_selection": {"a": [" "]}}, updated)

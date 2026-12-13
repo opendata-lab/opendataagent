@@ -85,6 +85,7 @@ class PiRunContext:
     resume_operation: dict[str, Any] | None = None
     approved_tools: list[str] = field(default_factory=list)
     sandbox_tools: list[str] = field(default_factory=list)
+    mcp_tool_selection: dict[str, list[str]] = field(default_factory=dict)
 
     def to_init_payload(self) -> dict[str, Any]:
         """Serialize for the ``cell.init`` frame.
@@ -125,6 +126,7 @@ class PiRunContext:
             "interactive": self.interactive,
             "resume_operation": self.resume_operation,
             "sandbox_tools": self.sandbox_tools,
+            "mcp_tool_selection": self.mcp_tool_selection,
             "skills": self.skills,
             "mcp_servers": self.mcp_servers,
             "runtime_env": self.runtime_env,

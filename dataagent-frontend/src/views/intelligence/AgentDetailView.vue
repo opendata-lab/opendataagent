@@ -211,6 +211,7 @@
                     v-for="item in selectedResources(kind)"
                     :key="item.id"
                     class="resource-row"
+                    :class="{ 'mcp-row': kind === 'mcp' }"
                   >
                     <div
                       class="resource-icon"
@@ -230,6 +231,16 @@
                     >
                       <Icon name="x" class="small" />
                     </button>
+                    <McpToolSelection
+                      v-if="canManage && kind === 'mcp'"
+                      :key="form.agent_id + ':' + item.id"
+                      :server-id="item.id"
+                      :server-name="item.name"
+                      :selection="Object.hasOwn(form.mcp_tool_selection, item.id)
+                        ? form.mcp_tool_selection[item.id] : undefined"
+                      :disabled="publishing"
+                      @change="setMcpTools(item.id, $event)"
+                    />
                   </div>
                   <p
                     v-if="!selectedResources(kind).length"
@@ -652,6 +663,7 @@ import { withAgentContext } from "@/router/agentContext";
 import { createNl2SqlTransport } from "./nl2sqlTransport";
 import { PERMISSION_MODE_OPTIONS } from "./permissionModes";
 import Icon from "./AgentWorkbenchIcon.vue";
+import McpToolSelection from "./McpToolSelection.vue";
 import ChatMcpConfigDialog from "./ChatMcpConfigDialog.vue";
 import AgentExperienceCards from "@/components/experience/AgentExperienceCards.vue";
 import { buildCommands } from "@opendataagent/agent-conversation";
@@ -684,6 +696,7 @@ const form = reactive({
   description: "",
   system_prompt: "",
   mcp_server_ids: [],
+  mcp_tool_selection: {},
   skill_folders: [],
   sandbox_tools: [],
   max_turns: 0,
@@ -878,6 +891,7 @@ function applyAgent(agent) {
       mode: agent.visibility?.mode || "all",
     },
     env_vars: agent.env_vars || {},
+    mcp_tool_selection: agent.mcp_tool_selection || {},
     sandbox_tools: agent.sandbox_tools || [],
     plan_timeout_action: agent.plan_timeout_action || "park",
     preset_questions: [
@@ -930,6 +944,7 @@ function buildPayload() {
     description: form.description,
     system_prompt: form.system_prompt,
     mcp_server_ids: [...form.mcp_server_ids],
+    mcp_tool_selection: { ...form.mcp_tool_selection },
     skill_folders: [...form.skill_folders],
     sandbox_tools: [...form.sandbox_tools],
     max_turns: Number(form.max_turns || 0),
@@ -1105,7 +1120,7 @@ const optionsFor = (kind) =>
     : capabilities.mcp_servers.map((s) => ({
         id: s.id,
         name: s.name,
-        description: `${s.enabled ? "已启用" : "未启用"} · ${s.tool_names?.length || 0} 个工具`,
+        description: s.enabled ? "已启用" : "未启用",
       }));
 const selectedResources = (kind) =>
   (kind === "skills" ? form.skill_folders : form.mcp_server_ids).map(
@@ -1126,10 +1141,15 @@ function addResource(kind, id) {
   form[key] = [...form[key], id];
   activeResourcePicker.value = "";
 }
+function setMcpTools(id, names) {
+  if (names === undefined) delete form.mcp_tool_selection[id];
+  else form.mcp_tool_selection = { ...form.mcp_tool_selection, [id]: names };
+}
 function removeResource(kind, id) {
   if (canManage.value && !publishing.value) {
     const key = kind === "skills" ? "skill_folders" : "mcp_server_ids";
     form[key] = form[key].filter((v) => v !== id);
+    if (kind === "mcp") setMcpTools(id, undefined);
   }
 }
 function captureRecord(record) {
@@ -1447,6 +1467,9 @@ onBeforeUnmount(() => { loadGeneration++; window.removeEventListener("beforeunlo
 }
 .title-row h1 {
   overflow-wrap: anywhere;
+}
+.mcp-row {
+  flex-wrap: wrap;
 }
 .resource-copy {
   min-width: 0;

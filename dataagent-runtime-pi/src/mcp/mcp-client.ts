@@ -42,6 +42,7 @@ export interface McpBridgeResult {
 export interface McpProbeResult {
   toolCount: number;
   toolNames: string[];
+  toolDescriptions: Record<string, string>;
   toolTitles: Record<string, string>;
   latencyMs: number;
   toolAnnotations: Record<string, Record<string, unknown>>;
@@ -125,6 +126,7 @@ export async function probeMcpServer(
     return {
       toolCount: toolNames.length,
       toolAnnotations: Object.fromEntries(toolsList.tools.map(tool => [tool.name, tool.annotations ?? {}])),
+      toolDescriptions: Object.fromEntries(toolsList.tools.map(tool => [tool.name, tool.description ?? ""])),
       toolTitles: Object.fromEntries(toolsList.tools.map(tool => [tool.name, mcpToolTitle(tool) || tool.name])),
       toolNames,
       latencyMs: Math.max(0, Date.now() - startedAt),
@@ -286,7 +288,13 @@ export function prepareArguments(
 
 export async function connectMcpServers(
   servers: McpServerConfig[] | undefined,
-  options?: { connectTimeoutMs?: number; remainingMs?: () => number; readTimeoutMs?: number; writeTimeoutMs?: number }
+  options?: {
+    connectTimeoutMs?: number;
+    remainingMs?: () => number;
+    readTimeoutMs?: number;
+    writeTimeoutMs?: number;
+    toolSelection?: Record<string, string[]>;
+  }
 ): Promise<McpBridgeResult> {
   const allTools: unknown[] = [];
   const clients: Client[] = [];
@@ -318,8 +326,14 @@ export async function connectMcpServers(
       const serverLabel = server.label?.trim() || server.name;
       const serverIdentity = createHash("sha256").update(JSON.stringify(server)).digest("hex");
 
+      // Keep selection outside the hashed connection config used by approvals.
+      const selection = options?.toolSelection;
+      const allowed = selection && Object.hasOwn(selection, server.name)
+        ? new Set(selection[server.name])
+        : undefined;
       for (const mcpTool of toolsList.tools) {
         const toolName = mcpTool.name;
+        if (allowed && !allowed.has(toolName)) continue;
         const registeredName = createMcpToolName(serverLabel, toolName, (candidate) => registeredNames.has(candidate));
         registeredNames.add(registeredName);
         const title = mcpToolTitle(mcpTool);

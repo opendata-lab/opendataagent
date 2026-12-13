@@ -22,7 +22,11 @@ def configuration(profile: dict[str, Any]) -> dict[str, Any]:
     keys = ("agent_id", "name", "description", "system_prompt",
             "mcp_server_ids", "skill_folders", "sandbox_tools", "max_turns", "plan_timeout_action", "env_vars",
             "visibility", "preset_questions", "is_default", "is_builtin")
-    return {key: profile.get(key, [] if key in ("preset_questions", "sandbox_tools") else None) for key in keys}
+    config = {key: profile.get(key, [] if key in ("preset_questions", "sandbox_tools") else None) for key in keys}
+    # Draft equality compares encoded JSON. Keep unrestricted legacy drafts byte-identical.
+    if profile.get("mcp_tool_selection"):
+        config["mcp_tool_selection"] = profile["mcp_tool_selection"]
+    return config
 
 
 def encode(value: Any) -> str:
@@ -69,6 +73,7 @@ class AgentDraftStore:
         live = get_agent_profile(draft["agent_id"]) if int(row["published_version"]) else None
         on = bool(live and live.get("remote_mcp_enabled"))
         return {**configuration(draft), "remote_mcp_enabled": on,
+                "mcp_tool_selection": draft.get("mcp_tool_selection") or {},
                 "remote_mcp_path": f"{PREFIX}/{draft['agent_id']}/mcp" if on else "",
                 "revision": int(row["revision"]),
                 "published_version": int(row["published_version"]),

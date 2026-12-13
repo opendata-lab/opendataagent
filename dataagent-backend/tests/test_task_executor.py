@@ -72,7 +72,7 @@ async def test_executor_forwards_approved_tools_and_builds_permission_card_field
     (tmp_path / "ws").mkdir()
     monkeypatch.setattr(task_executor, "build_sandbox_config", lambda *a, **kw: ({"runId": "r1"}, tmp_path / "res"))
     monkeypatch.setattr(task_executor, "_build_system_prompt", lambda *a, **kw: "sys")
-    monkeypatch.setattr(task_executor, "_build_mcp_servers", lambda *a, **kw: {})
+    monkeypatch.setattr(task_executor, "_build_mcp_servers", lambda *a, **kw: {"dw": {"label": "DW"}})
     monkeypatch.setattr(task_executor, "execute_pi_run", fake_execute_pi_run)
     monkeypatch.setattr(task_executor, "get_settings", lambda: SimpleNamespace(
         dataagent_timezone="Asia/Shanghai",
@@ -96,13 +96,16 @@ async def test_executor_forwards_approved_tools_and_builds_permission_card_field
         history=[],
         provider_id="p1",
         model="m1",
-        agent_snapshot={"sandbox_tools": ["read", "grep"], "allowed_tools": ["Bash"]},
+        agent_snapshot={"sandbox_tools": ["read", "grep"], "allowed_tools": ["Bash"],
+                        "mcp_server_ids": ["dw"], "mcp_tool_selection": {"dw": ["drop_table"]}},
         ))
 
     assert result.task_status == "parked"
     assert captured["approved_tools"] == ["srv1:create_table"]
     assert captured["init_payload"]["approved_tools"] == ["srv1:create_table"]
     assert captured["init_payload"]["sandbox_tools"] == ["read", "grep"]
+    assert captured["init_payload"]["mcp_tool_selection"] == {"dw": ["drop_table"]}
+    assert captured["init_payload"]["mcp_servers"] == [{"name": "dw", "label": "DW"}]
     assert len(committed) == 1
     card_data = committed[0]["card"]["data"]
     if kind == "plan":
