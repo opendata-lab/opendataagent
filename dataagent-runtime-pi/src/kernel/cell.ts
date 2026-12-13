@@ -169,6 +169,7 @@ export class Cell {
     try {
       const deadline = Date.now() + init.limits.total_timeout_seconds * 1000;
       mcpBridge = await connectMcpServers(init.mcp_servers, { connectTimeoutMs: 10_000,
+        toolSelection: init.mcp_tool_selection,
         remainingMs: () => deadline - Date.now(),
         readTimeoutMs: Number(init.runtime_env.DATAAGENT_SQL_READ_TIMEOUT_SECONDS || 300) * 1000,
         writeTimeoutMs: Number(init.runtime_env.DATAAGENT_SQL_WRITE_TIMEOUT_SECONDS || 60) * 1000 });

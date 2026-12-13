@@ -194,3 +194,64 @@ def test_preview_submission_updates_permission_mode_only_after_reserve(monkeypat
     )
     assert conflict.status_code == 409
     assert order == []
+
+
+def test_publish_mcp_selection_round_trip(monkeypatch):
+    from unittest.mock import MagicMock
+    from core import agent_draft_service as drafts
+    from core.agent_profile_service import AgentProfileStore, normalize_agent_profile_payload
+    from tests.account_test_helpers import bearer_headers, install_fake_accounts
+
+    servers = {"a", "b"}
+    profiles = AgentProfileStore()
+    store = drafts.AgentDraftStore()
+    old = normalize_agent_profile_payload({"name": "test", "mcp_server_ids": ["a", "b"]},
+                                          available_skill_folders=set(), available_mcp_server_ids=servers)
+    old.update(agent_id="agent_1", is_default=False, is_builtin=False)
+    blob = encode(configuration(old))
+    assert "mcp_tool_selection" not in json.loads(blob)
+    row = dict(draft_json=blob, published_json=blob, revision=1, published_version=1)
+    published = dict(old)
+    conn = MagicMock()
+
+    def execute(sql, args):
+        if "SET draft_json" in sql:
+            row.update(draft_json=args[0], revision=row["revision"] + 1)
+        elif "INSERT INTO da_agent_profile" in sql:
+            columns = sql.split("(", 1)[1].split(")", 1)[0].split(",")
+            assert sql.count("%s") == len(args)
+            record = dict(zip(map(str.strip, columns), args, strict=True))
+            published.update(profiles._normalize_row(record))
+        elif "SET published_json" in sql:
+            row.update(published_json=row["draft_json"], published_version=2)
+        else:
+            pytest.fail(sql)
+
+    conn.cursor.return_value.__enter__.return_value.execute.side_effect = execute
+    monkeypatch.setattr(store, "_connect", lambda: conn)
+    monkeypatch.setattr(store, "_read", lambda *args, **kwargs: row)
+    monkeypatch.setattr(store, "ensure", lambda _: None)
+    monkeypatch.setattr(drafts, "get_agent_profile", lambda _: published)
+    monkeypatch.setattr(drafts, "get_agent_profile_store", lambda: profiles)
+    monkeypatch.setattr(drafts, "available_mcp_server_ids", lambda: servers)
+
+    monkeypatch.setattr(admin_routes, "agent_drafts", store)
+    monkeypatch.setattr(admin_routes, "list_documents", lambda: [])
+    monkeypatch.setattr(admin_routes, "skill_folders_from_documents", lambda _: set())
+    _, admin, _ = install_fake_accounts()
+    client = TestClient(app, headers=bearer_headers(admin.id))
+    url = "/api/v1/dataagent/agents/agent_1"
+    for invalid in ({"other": []}, {"a": [" "]}):
+        response = client.put(url, json={"expected_revision": 1, "mcp_tool_selection": invalid})
+        assert response.status_code == 400
+        assert row["draft_json"] == blob
+
+    unchanged = store.save("agent_1", {"mcp_tool_selection": {}}, 1, set())
+    assert unchanged["revision"] == 1 and not unchanged["has_changes"]
+    selection = {"a": ["get.item", "search"]}
+    draft = client.put(url, json={"expected_revision": 1, "mcp_tool_selection": selection}).json()
+    assert build_agent_snapshot(draft)["mcp_tool_selection"] == selection
+    assert build_agent_snapshot(published)["mcp_tool_selection"] == {}
+    result = client.post(url + "/publish", json={"expected_revision": draft["revision"]}).json()
+    assert result["published_version"] == 2 and not result["has_changes"]
+    assert build_agent_snapshot(published)["mcp_tool_selection"] == selection

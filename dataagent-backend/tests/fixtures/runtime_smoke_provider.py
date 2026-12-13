@@ -62,6 +62,17 @@ async def complete(request:Request):
         elif not any('approved.txt' in json.dumps(m) for m in messages):
             call('write',path='approved.txt',content='approved')
         else: answer='plan-ok'
+    elif scenario in {'MCP_SELECTED','MCP_READ_ONLY'}:
+        expected={mcp_tool('smoke_read_large')}
+        if scenario=='MCP_SELECTED':
+            expected.add(mcp_tool('smoke_write_record'))
+        assert {name for name in declared_tools if name.startswith('mcp__')}==expected,declared_tools
+        if scenario=='MCP_READ_ONLY':
+            answer='selected-read-only-ok'
+        elif not tools:
+            call(mcp_tool('smoke_write_record'),value=scenario)
+        else:
+            answer='selected-write-ok'
     elif scenario=='MCP_READ':
         if not tools: call(mcp_tool('smoke_read_large'))
         elif len(tools)==1:

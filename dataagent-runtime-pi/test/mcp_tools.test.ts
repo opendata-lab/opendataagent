@@ -72,7 +72,7 @@ lines.on("line", (line) => {
       id: message.id,
       result: {
         tools: [
-          { name: "get_ontology", title: "查询本体", annotations: { title: "读取本体" }, inputSchema: { type: "object" } },
+          { name: "get_ontology", description: "按 ID 查询", title: "查询本体", annotations: { title: "读取本体" }, inputSchema: { type: "object" } },
           { name: "search_ontology", annotations: { title: "搜索本体" }, inputSchema: { type: "object" } },
           { name: "echo", inputSchema: { type: "object" } }
         ]
@@ -91,6 +91,7 @@ lines.on("line", (line) => {
 
   assert.equal(result.toolCount, 3);
   assert.deepEqual(result.toolNames, ["get_ontology", "search_ontology", "echo"]);
+  assert.deepEqual(result.toolDescriptions, { get_ontology: "按 ID 查询", search_ontology: "", echo: "" });
   assert.deepEqual(result.toolTitles, {
     get_ontology: "查询本体",
     search_ontology: "搜索本体",
@@ -367,4 +368,36 @@ test("createMcpToolName truncates names over 64 chars with 8-char hex sha256 suf
   assert.match(result, /_[0-9a-f]{8}$/);
   assert.equal(result.endsWith(`_${expectedHash}`), true);
   assert.equal(result.length, 64);
+});
+
+test("selection uses raw names before collisions and is scoped by server ID", async () => {
+  const server = stdioToolServer({ name: "srv_s", label: "s" }, ["get.item", "get_item", "search"]);
+  const bridge = await connectMcpServers([server], {
+    toolSelection: { srv_s: ["get_item", "search"] },
+  });
+  try {
+    const tools = bridge.tools as Array<{ name: string; execute: Function }>;
+    assert.deepEqual(tools.map(t => t.name), ["mcp__s__get_item", "mcp__s__search"]);
+    assert.equal((await tools[0].execute("id", {})).content[0].text, "called:get_item");
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("only unrestricted servers expose newly discovered tools, without changing approval identity", async () => {
+  const original = ["read", "write", "search"];
+  const servers = ["a", "b", "c", "d"].map(name => stdioToolServer({ name }, [...original, "new"]));
+  const bridge = await connectMcpServers(servers, {
+    toolSelection: { b: original, c: [], d: ["removed"] },
+  });
+  try {
+    const tools = bridge.tools as Array<{ name: string; mcpServerIdentity: string }>;
+    assert.deepEqual(tools.map(t => t.name), [
+      "mcp__a__read", "mcp__a__write", "mcp__a__search", "mcp__a__new",
+      "mcp__b__read", "mcp__b__write", "mcp__b__search",
+    ]);
+    assert.equal(tools[4].mcpServerIdentity, createHash("sha256").update(JSON.stringify(servers[1])).digest("hex"));
+  } finally {
+    await bridge.close();
+  }
 });

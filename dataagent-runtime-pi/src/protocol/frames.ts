@@ -164,6 +164,8 @@ export interface CellInitPayload {
   sandbox_tools?: string[];
   skills: Array<{ name: string; root_path: string }>;
   mcp_servers?: McpServerConfig[];
+  /** Server ID to raw tool names. Missing key allows all, [] allows none. */
+  mcp_tool_selection?: Record<string, string[]>;
   runtime_env: Record<string, string>;
   limits: {
     total_timeout_seconds: number;

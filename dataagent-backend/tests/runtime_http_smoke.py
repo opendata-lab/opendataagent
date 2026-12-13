@@ -225,6 +225,30 @@ def main():
     request('POST',AGENTS+f'/agents/{agent_id}/publish',json={'expected_revision':draft['revision']})
     _,task=submit('SANDBOX_ALLOWLIST');assert_finished(task,'sandbox-allowlist-ok')
 
+    def publish_tools(revision, names):
+        saved=request('PUT',AGENTS+f'/agents/{agent_id}',json={
+            'expected_revision':revision,'mcp_tool_selection':{MCP:names}})
+        assert saved['mcp_tool_selection']=={MCP:names}
+        request('POST',AGENTS+f'/agents/{agent_id}/publish',json={'expected_revision':saved['revision']})
+        return saved['revision']
+
+    detected=request('POST',AGENTS+f'/mcp/servers/{MCP}/detections')
+    assert detected['status']=='verified',detected
+    assert {t['name'] for t in detected['tools']}=={'smoke_read_large','smoke_write_record','smoke_write_rejected'}
+    revision=publish_tools(draft['revision'],['smoke_read_large','smoke_write_record'])
+    before=write_count()
+    _,task=submit('MCP_SELECTED')
+    wait_task(task,{'waiting_permission'})
+    permission=card(task,'permission_request')
+    assert write_count()==before
+    publish_tools(revision,['smoke_read_large'])
+    request('POST',API+f'/tasks/{task}/permission-decision',json={
+        'request_id':permission['request_id'],'decision':'allow'})
+    assert_finished(task,'selected-write-ok')
+    assert write_count()==before+1
+    _,task=submit('MCP_READ_ONLY')
+    assert_finished(task,'selected-read-only-ok')
+
 
 if __name__=='__main__':
     try:

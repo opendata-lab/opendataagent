@@ -100,6 +100,10 @@ async def test_detect_mcp_server_passes_registry_config_to_probe(monkeypatch):
                     "message": "MCP 检测通过，发现 2 个工具",
                     "tool_count": 2,
                     "tool_names": ["search", "query"],
+                    "tool_titles": {"search": "搜索"},
+                    "tool_descriptions": {"search": "按名称查找"},
+                    "tool_annotations": {"search": {"readOnlyHint": True, "destructiveHint": False,
+                                                     "other": "ignored"}},
                     "latency_ms": 31,
                 }).encode(),
                 b"",
@@ -128,6 +132,11 @@ async def test_detect_mcp_server_passes_registry_config_to_probe(monkeypatch):
     assert result["status"] == "verified"
     assert result["tool_count"] == 2
     assert result["tool_names"] == ["search", "query"]
+    assert result["tools"] == [
+        {"name": "search", "title": "搜索", "description": "按名称查找",
+         "annotations": {"readOnlyHint": True, "destructiveHint": False}},
+        {"name": "query", "title": "query", "description": "", "annotations": {}},
+    ]
     assert result["latency_ms"] == 31
     assert result["checked_at"].endswith("+00:00")
 
@@ -145,6 +154,7 @@ async def test_detect_mcp_server_returns_failed_result_when_probe_cannot_start(m
     result = await mcp_admin_service.detect_mcp_server("srv_remote")
 
     assert result["status"] == "failed"
+    assert result["tools"] == []
     assert "probe missing" in result["message"]
 
 

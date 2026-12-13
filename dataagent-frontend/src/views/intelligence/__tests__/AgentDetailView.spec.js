@@ -18,6 +18,7 @@ const dataagentApi = vi.hoisted(() =>
       'getAgentDraft',
       'getAgentBuiltinPrompt',
       'getAgentCapabilities',
+      'detectMcpServer',
       'getAgentGrants',
       'setAgentGrants',
       'listUsers',
@@ -95,6 +96,7 @@ beforeEach(() => {
   HTMLDialogElement.prototype.showModal = vi.fn()
   authState.isAdmin = true
   Object.values(dataagentApi).forEach((fn) => fn.mockReset())
+  dataagentApi.detectMcpServer.mockResolvedValue({ status: 'verified', tools: [] })
   dataagentApi.getAgentDraft.mockResolvedValue(structuredClone(profile))
   dataagentApi.getAgentProfile.mockResolvedValue({
     ...profile,
@@ -137,6 +139,94 @@ beforeEach(() => {
   topicApi.deleteTopic.mockReset().mockResolvedValue({ status: 'ok' })
   taskApi.streamSdkEvents.mockReset().mockResolvedValue()
   taskApi.getTask.mockReset().mockResolvedValue({ task_id: 'task_1', task_status: 'finished' })
+})
+
+describe('per-agent MCP tool selection', () => {
+  const tools = [
+    { name: 'get.item', title: '查询', description: '按编号查询', annotations: { readOnlyHint: true } },
+    { name: 'save' },
+    { name: 'drop', annotations: { readOnlyHint: true, destructiveHint: true } },
+  ]
+  const mountEditor = () => shallowMount(AgentDetailView, {
+    global: { stubs: { ...commonStubs, McpToolSelection: false } },
+  })
+
+  it('lists tools by server and publishes the saved revision with only the changed selection', async () => {
+    const draft = { ...profile, mcp_server_ids: ['web', 'ops'] }
+    dataagentApi.getAgentDraft.mockResolvedValueOnce(draft)
+    dataagentApi.detectMcpServer.mockImplementation(async id => ({
+      status: 'verified', tools: id === 'web' ? tools : [{ name: 'other' }],
+    }))
+    const wrapper = mountEditor()
+    await flushPromises()
+    const [web, ops] = wrapper.findAll('.mcp-tools')
+    expect(dataagentApi.detectMcpServer.mock.calls).toEqual([['web'], ['ops']])
+    expect(web.findAll('.risk').map(label => label.text())).toEqual(['只读', '写入', '破坏性'])
+    for (const text of ['查询', 'get.item', '按编号查询']) expect(web.text()).toContain(text)
+    expect(ops.text()).toContain('other')
+    expect(ops.text()).not.toContain('get.item')
+    expect(wrapper.vm.dirty).toBe(false)
+    await web.findAll('input')[2].setValue(false)
+    const selection = { web: ['get.item', 'save'] }
+    const saved = { ...draft, mcp_tool_selection: selection, revision: 4 }
+    dataagentApi.updateAgent.mockResolvedValueOnce(saved)
+    await wrapper.vm.handleSave()
+    expect(dataagentApi.updateAgent).toHaveBeenCalledWith('agent_1', expect.objectContaining({
+      expected_revision: 3, mcp_tool_selection: selection,
+    }))
+    expect(web.findAll('input')[2].element.checked).toBe(false)
+    dataagentApi.publishAgent.mockResolvedValueOnce({ ...saved, published_version: 2 })
+    wrapper.vm.publishAck = true
+    await wrapper.vm.handlePublish()
+    expect(dataagentApi.publishAgent).toHaveBeenCalledWith('agent_1', 4)
+    wrapper.unmount()
+  })
+
+  it('keeps explicit all and none distinct from the default, and clears selection on removal', async () => {
+    dataagentApi.detectMcpServer.mockResolvedValueOnce({ status: 'verified', tools: [{ name: 'a' }] })
+    const wrapper = mountEditor()
+    await flushPromises()
+    const mode = wrapper.get('.mcp-tools select')
+    const input = wrapper.get('.mcp-tools input')
+    await input.setValue(false)
+    expect(wrapper.vm.buildPayload().mcp_tool_selection).toEqual({ web: [] })
+    await input.setValue(true)
+    expect(wrapper.vm.buildPayload().mcp_tool_selection).toEqual({ web: ['a'] })
+    await mode.setValue('all')
+    expect(wrapper.vm.buildPayload().mcp_tool_selection).toEqual({})
+    await mode.setValue('selected')
+    expect(wrapper.vm.buildPayload().mcp_tool_selection).toEqual({ web: ['a'] })
+    wrapper.vm.removeResource('mcp', 'web')
+    expect(wrapper.vm.buildPayload().mcp_tool_selection).toEqual({})
+    wrapper.unmount()
+  })
+
+  it('preserves missing tools across failed detection and retry until manually removed', async () => {
+    const selection = { web: ['gone'] }
+    dataagentApi.getAgentDraft.mockResolvedValueOnce({ ...profile, mcp_tool_selection: selection })
+    dataagentApi.detectMcpServer.mockResolvedValueOnce({ status: 'failed', message: '连接超时' })
+    const wrapper = mountEditor()
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('连接超时')
+    await wrapper.get('.mcp-tools button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.mcp-tools').text()).toContain('未发现工具')
+    expect(wrapper.get('.tool').text()).toContain('gone')
+    expect(wrapper.vm.dirty).toBe(false)
+    expect(wrapper.vm.buildPayload().mcp_tool_selection).toEqual({ web: ['gone'] })
+    await wrapper.get('.tool input').setValue(false)
+    expect(wrapper.vm.buildPayload().mcp_tool_selection).toEqual({ web: [] })
+    wrapper.unmount()
+  })
+
+  it('skips detection for non-admins', async () => {
+    authState.isAdmin = false
+    const wrapper = mountEditor()
+    await flushPromises()
+    expect(dataagentApi.detectMcpServer).not.toHaveBeenCalled()
+    expect(wrapper.find('.mcp-tools').exists()).toBe(false)
+    wrapper.unmount()
+  })
 })
 
 describe('agent draft workbench', () => {

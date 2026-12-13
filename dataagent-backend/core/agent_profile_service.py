@@ -161,6 +161,22 @@ def available_mcp_server_ids() -> set[str]:
     return {str(item.get("id") or "") for item in available_mcp_servers() if str(item.get("id") or "")}
 
 
+def _mcp_tool_selection(data: dict, base: dict, server_ids: list[str]) -> dict[str, list[str]]:
+    if "mcp_tool_selection" not in data:
+        # A partial update can remove a server without sending the selection.
+        return {key: names for key, names in (base.get("mcp_tool_selection") or {}).items()
+                if key in server_ids}
+
+    selection = {}
+    for server_id, names in data["mcp_tool_selection"].items():
+        if server_id not in server_ids:
+            raise ValueError(f"unbound mcp server: {server_id}")
+        if any(not name.strip() for name in names):
+            raise ValueError("mcp tool name cannot be blank")
+        selection[server_id] = sorted(set(names))
+    return selection
+
+
 def normalize_agent_profile_payload(
     payload: dict[str, Any],
     *,
@@ -206,6 +222,7 @@ def normalize_agent_profile_payload(
         "system_prompt": system_prompt,
         "sandbox_tools": sandbox_tools,
         "mcp_server_ids": mcp_server_ids,
+        "mcp_tool_selection": _mcp_tool_selection(data, base, mcp_server_ids),
         "skill_folders": skill_folders,
         "max_turns": max_turns,
         "plan_timeout_action": plan_timeout_action,
@@ -222,6 +239,7 @@ def build_agent_snapshot(profile: dict[str, Any]) -> dict[str, Any]:
         "description": str(profile.get("description") or ""),
         "system_prompt": str(profile.get("system_prompt") or ""),
         "mcp_server_ids": _dedupe_strings(profile.get("mcp_server_ids")),
+        "mcp_tool_selection": profile.get("mcp_tool_selection") or {},
         "skill_folders": _dedupe_strings(profile.get("skill_folders")),
         "sandbox_tools": _dedupe_strings(profile.get("sandbox_tools")),
         "max_turns": int(profile.get("max_turns") or 0),
@@ -286,7 +304,7 @@ def _new_agent_id() -> str:
 
 _PROFILE_SELECT = """
     SELECT agent_id, name, description, system_prompt,
-           sandbox_tools_json, mcp_server_ids_json, skill_folders_json,
+           sandbox_tools_json, mcp_server_ids_json, mcp_tool_selection_json, skill_folders_json,
            max_turns, plan_timeout_action, env_vars_json, visibility_json,
            preset_questions_json, remote_mcp_enabled,
            is_default, is_builtin, created_at, updated_at
@@ -327,6 +345,7 @@ class AgentProfileStore:
             "system_prompt": str(row.get("system_prompt") or ""),
             "mcp_server_ids": _dedupe_strings(_safe_json_load(row.get("mcp_server_ids_json"), [])),
             "skill_folders": _dedupe_strings(_safe_json_load(row.get("skill_folders_json"), [])),
+            "mcp_tool_selection": json.loads(row.get("mcp_tool_selection_json") or "{}"),
             "sandbox_tools": _dedupe_strings(_safe_json_load(row.get("sandbox_tools_json"), [])),
             "max_turns": int(row.get("max_turns") or 0),
             "plan_timeout_action": normalize_plan_timeout_action(row.get("plan_timeout_action")),
@@ -374,17 +393,18 @@ class AgentProfileStore:
             """
             INSERT INTO da_agent_profile (
                 agent_id, name, description, system_prompt,
-                sandbox_tools_json, mcp_server_ids_json, skill_folders_json,
+                sandbox_tools_json, mcp_server_ids_json, mcp_tool_selection_json, skill_folders_json,
                 max_turns, plan_timeout_action, env_vars_json, visibility_json,
                 preset_questions_json, remote_mcp_enabled,
                 is_default, is_builtin
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON DUPLICATE KEY UPDATE
                 name = VALUES(name),
                 description = VALUES(description),
                 system_prompt = VALUES(system_prompt),
                 sandbox_tools_json = VALUES(sandbox_tools_json),
                 mcp_server_ids_json = VALUES(mcp_server_ids_json),
+                mcp_tool_selection_json = VALUES(mcp_tool_selection_json),
                 skill_folders_json = VALUES(skill_folders_json),
                 max_turns = VALUES(max_turns),
                 plan_timeout_action = VALUES(plan_timeout_action),
@@ -402,6 +422,7 @@ class AgentProfileStore:
                 str(profile.get("system_prompt") or ""),
                 _json_dump(_dedupe_strings(profile.get("sandbox_tools"))),
                 _json_dump(_dedupe_strings(profile.get("mcp_server_ids"))),
+                _json_dump(profile.get("mcp_tool_selection") or {}),
                 _json_dump(_dedupe_strings(profile.get("skill_folders"))),
                 int(profile.get("max_turns") or 0),
                 normalize_plan_timeout_action(profile.get("plan_timeout_action")),

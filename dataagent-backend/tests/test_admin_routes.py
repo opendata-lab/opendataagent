@@ -187,6 +187,8 @@ def test_mcp_registry_routes_contract(monkeypatch):
             "message": "MCP 检测通过，发现 1 个工具",
             "tool_count": 1,
             "tool_names": ["demo_tool"],
+            "tools": [{"name": "demo_tool", "title": "清除", "description": "清除记录",
+                       "annotations": {"destructiveHint": True}, "inputSchema": {"type": "object"}}],
             "latency_ms": 42,
             "checked_at": "2026-09-27T12:00:00+00:00",
         }
@@ -211,6 +213,8 @@ def test_mcp_registry_routes_contract(monkeypatch):
     assert detected.status_code == 200
     assert detected.json()["status"] == "verified"
     assert detected.json()["tool_names"] == ["demo_tool"]
+    assert detected.json()["tools"] == [{"name": "demo_tool", "title": "清除", "description": "清除记录",
+                                         "annotations": {"destructiveHint": True}}]
     assert captured["updated"] == ("srv_demo", {"enabled": False})
     assert captured["deleted"] == "srv_demo"
     assert captured["detected"] == "srv_demo"
@@ -484,21 +488,24 @@ def test_agent_profile_routes_contract(monkeypatch):
             "name": "营销分析智能体",
             "allowed_tools": ["Skill", "Read"],
             "mcp_server_ids": ["web"],
+            "mcp_tool_selection": {"web": ["search"]},
             "skill_folders": ["marketing-insights"],
             "env_vars": {"SAFE_FLAG": "1"},
         },
     )
     assert created.status_code == 200
     assert calls["create"]["payload"]["name"] == "营销分析智能体"
+    assert calls["create"]["payload"]["mcp_tool_selection"] == {"web": ["search"]}
     assert calls["create"]["available_skill_folders"] == {"marketing-insights"}
 
     detail = client.get("/api/v1/dataagent/agents/agent_1")
     assert detail.status_code == 200
 
-    updated = client.put("/api/v1/dataagent/agents/agent_1", json={"description": "更新后", "expected_revision": 1})
+    updated = client.put("/api/v1/dataagent/agents/agent_1", json={"description": "更新后", "mcp_tool_selection": {"web": []}, "expected_revision": 1})
     assert updated.status_code == 200
     assert calls["update"]["agent_id"] == "agent_1"
     assert updated.json()["description"] == "更新后"
+    assert updated.json()["mcp_tool_selection"] == {"web": []}
 
     deleted = client.delete("/api/v1/dataagent/agents/agent_1")
     assert deleted.status_code == 200

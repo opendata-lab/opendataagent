@@ -205,12 +205,20 @@ class McpServerListResponse(BaseModel):
     configured: List[McpServerConfig] = Field(default_factory=list)
 
 
+class McpDetectedTool(BaseModel):
+    name: str
+    title: str
+    description: str = ""
+    annotations: Dict[Literal["readOnlyHint", "destructiveHint"], bool] = Field(default_factory=dict)
+
+
 class McpServerDetectionResponse(BaseModel):
     server_id: str
     status: str
     message: str
     tool_count: int = 0
     tool_names: List[str] = Field(default_factory=list)
+    tools: List[McpDetectedTool] = Field(default_factory=list)
     latency_ms: int = 0
     checked_at: str
 
@@ -389,6 +397,7 @@ class AgentProfileBase(BaseModel):
     system_prompt: Optional[str] = None
     sandbox_tools: Optional[List[str]] = None
     mcp_server_ids: Optional[List[str]] = None
+    mcp_tool_selection: Optional[Dict[str, List[str]]] = None
     skill_folders: Optional[List[str]] = None
     max_turns: Optional[int] = None
     plan_timeout_action: Optional[Literal["park", "approve"]] = None
