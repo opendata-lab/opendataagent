@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { Type } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { isRenderableStructuredOutput, STRUCTURED_OUTPUT_MAX_BYTES } from "../context/tabular-digest.js";
 import { logDiagnostic } from "../protocol/channel.js";

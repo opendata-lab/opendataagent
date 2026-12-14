@@ -8,7 +8,7 @@
 
 import type { Agent } from "@earendil-works/pi-agent-core";
 import type { AgentSession, SessionManager, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { Type } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { createDataAgentSession } from "./sdk-session.js";
 import { DockerSandboxManager } from "../sandbox/docker-sandbox-manager.js";
 import { createSandboxTools } from "../sandbox/sandbox-tools.js";
