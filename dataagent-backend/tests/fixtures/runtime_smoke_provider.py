@@ -73,6 +73,17 @@ async def complete(request:Request):
             call(mcp_tool('smoke_write_record'),value=scenario)
         else:
             answer='selected-write-ok'
+    elif scenario=='MCP_DEFERRED':
+        if not tools:
+            assert 'tool_search' in declared_tools and not any(n.startswith('mcp__') for n in declared_tools),declared_tools
+            call('tool_search',query='smoke_read_large')
+        elif len(tools)==1:
+            read=mcp_tool('smoke_read_large')
+            assert read in json.dumps(tools[-1]),tools
+            call(read)
+        else:
+            assert len(tools)==2 and '/mnt/results/' in json.dumps(tools[-1]),tools
+            answer='mcp-deferred-ok'
     elif scenario=='MCP_READ':
         if not tools: call(mcp_tool('smoke_read_large'))
         elif len(tools)==1:

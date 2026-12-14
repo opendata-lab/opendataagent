@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import shutil
+import tempfile
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -391,9 +392,19 @@ async def execute_pi_run(
     env = dict(child_env) if child_env is not None else dict(os.environ)
     env.update(ctx.provider_env)
     env.setdefault("NODE_ENV", "production")
-    process = await asyncio.create_subprocess_exec(*command, stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        cwd=str(ctx.project_cwd), env=env, limit=_stdio_frame_limit())
+    # Pi writes large MCP previews to os.tmpdir(). Reclaim them even if the Cell is killed.
+    with tempfile.TemporaryDirectory(prefix="oda-pi-") as scratch:
+        env["TMPDIR"] = scratch
+        process = await asyncio.create_subprocess_exec(*command, stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            cwd=str(ctx.project_cwd), env=env, limit=_stdio_frame_limit())
+        return await _drive_cell(ctx, process, writer, cancel_reason, segment_handler, operation_handler)
+
+
+async def _drive_cell(ctx: PiRunContext, process: asyncio.subprocess.Process, writer: Any,
+                      cancel_reason: Callable[[], Awaitable[Any]] | None,
+                      segment_handler: Callable[..., Awaitable[None]] | None,
+                      operation_handler: Callable[..., Awaitable[None]] | None) -> PiRunOutcome:
     channel = _CellChannel(process, ctx.task_id)
     stderr_diagnostics = _StderrDiagnostics()
     stderr_task = asyncio.create_task(_drain_stderr(process, ctx.task_id, stderr_diagnostics))

@@ -42,6 +42,7 @@
               <div class="mcp-row__heading">
                 <span class="server-name">{{ server.name }}</span>
                 <span class="server-meta">{{ serverMeta(server) }}</span>
+                <span v-if="server.deferred" class="server-meta">按需加载</span>
               </div>
               <p class="mcp-row__description">{{ serverDescription(server) }}</p>
               <p
@@ -140,6 +141,9 @@
             <el-form-item label="传输类型">
               <el-tag effect="plain">stdio（标准输入输出）</el-tag>
             </el-form-item>
+            <el-form-item>
+              <el-checkbox v-model="formStdio.deferred">按需加载</el-checkbox>
+            </el-form-item>
 
             <el-form-item label="命令" required>
               <el-input v-model="formStdio.command" placeholder="例如：npx、uvx、python、node" />
@@ -170,8 +174,8 @@
           </el-form>
         </el-tab-pane>
 
-        <!-- 模式 2：远程服务 (http / sse) -->
-        <el-tab-pane label="远程服务（HTTP / SSE）" name="remote">
+        <!-- 模式 2：远程服务 (http) -->
+        <el-tab-pane label="远程服务（Streamable HTTP）" name="remote">
           <el-form label-position="top" class="mcp-form">
             <el-row :gutter="16">
               <el-col :xs="24" :sm="12">
@@ -181,15 +185,12 @@
               </el-col>
             </el-row>
 
-            <el-form-item label="传输方式" required>
-              <el-radio-group v-model="formRemote.transport">
-                <el-radio value="sse">SSE（Server-Sent Events）</el-radio>
-                <el-radio value="http">HTTP</el-radio>
-              </el-radio-group>
+            <el-form-item>
+              <el-checkbox v-model="formRemote.deferred">按需加载</el-checkbox>
             </el-form-item>
 
             <el-form-item label="服务 URL" required>
-              <el-input v-model="formRemote.url" placeholder="例如：https://mcp.example.com/sse" />
+              <el-input v-model="formRemote.url" placeholder="例如：https://mcp.example.com/mcp" />
             </el-form-item>
 
             <div class="dynamic-list-block">
@@ -250,10 +251,12 @@
             <el-radio-group v-model="editForm.transport">
               <el-radio value="stdio">stdio</el-radio>
               <el-radio value="http">http</el-radio>
-              <el-radio value="sse">sse</el-radio>
             </el-radio-group>
           </el-form-item>
 
+          <el-form-item>
+            <el-checkbox v-model="editForm.deferred">按需加载</el-checkbox>
+          </el-form-item>
           <template v-if="editForm.transport === 'stdio'">
             <el-form-item label="命令">
               <el-input v-model="editForm.command" />
@@ -337,6 +340,7 @@ const activeAddMode = ref('form_stdio')
 // 模式 1: stdio
 const formStdio = reactive({
   name: '',
+  deferred: false,
   command: '',
   argsStr: '',
   envList: []
@@ -345,7 +349,7 @@ const formStdio = reactive({
 // 模式 2: remote
 const formRemote = reactive({
   name: '',
-  transport: 'sse',
+  deferred: false,
   url: '',
   headerList: []
 })
@@ -359,6 +363,7 @@ const formJson = reactive({
 const editForm = reactive({
   name: '',
   transport: 'stdio',
+  deferred: false,
   command: '',
   argsStr: '',
   url: '',
@@ -423,7 +428,8 @@ const resetForms = () => {
   formStdio.argsStr = ''
   formStdio.envList = []
   formRemote.name = ''
-  formRemote.transport = 'sse'
+  formStdio.deferred = false
+  formRemote.deferred = false
   formRemote.url = ''
   formRemote.headerList = []
   formJson.rawJson = ''
@@ -463,6 +469,7 @@ const openEditDialog = (server) => {
   isEditing.value = true
   editingServerId.value = server.server_id
   editForm.name = server.name || ''
+  editForm.deferred = Boolean(server.deferred)
   editForm.transport = server.transport || 'stdio'
   editForm.command = server.command || ''
   editForm.argsStr = Array.isArray(server.args) ? server.args.join(' ') : ''
@@ -566,6 +573,7 @@ const handleSubmit = async () => {
       const payload = {
         name: editForm.name,
         transport: editForm.transport,
+        deferred: editForm.deferred,
         command: editForm.command,
         args: parseArgs(editForm.argsStr),
         url: editForm.url,
@@ -592,6 +600,7 @@ const handleSubmit = async () => {
         name: formStdio.name.trim(),
         source: 'configured',
         transport: 'stdio',
+        deferred: formStdio.deferred,
         command: formStdio.command.trim(),
         args: parseArgs(formStdio.argsStr),
         env: listToObj(formStdio.envList),
@@ -611,7 +620,8 @@ const handleSubmit = async () => {
       const payload = {
         name: formRemote.name.trim(),
         source: 'configured',
-        transport: formRemote.transport,
+        transport: 'http',
+        deferred: formRemote.deferred,
         url: formRemote.url.trim(),
         headers: listToObj(formRemote.headerList),
         enabled: true
@@ -631,40 +641,8 @@ const handleSubmit = async () => {
         return
       }
 
-      // 接受 {"mcpServers": {...}} 或 {"server-name": {...}} 格式
-      if (parsed.mcpServers && typeof parsed.mcpServers === 'object') {
-        await dataagentApi.importMcpServers({ ...parsed })
-      } else {
-        const firstKey = Object.keys(parsed)[0]
-        const serverConfig = parsed[firstKey]
-        if (serverConfig && typeof serverConfig === 'object' && (serverConfig.command || serverConfig.url)) {
-          const rawTransport = serverConfig.transport || serverConfig.type
-          const transport = rawTransport || (serverConfig.command ? 'stdio' : '')
-          if (!transport) {
-            ElMessage.error('缺少 MCP 传输类型。对于远程服务，请明确指定 transport (或 type) 为 "http" 或 "sse"')
-            return
-          }
-          const normalizedTransport = String(transport).trim().toLowerCase()
-          if (!['stdio', 'http', 'sse'].includes(normalizedTransport)) {
-            ElMessage.error(`不支持的 MCP 传输类型 "${transport}"。参照标准 MCP / PiAgent 规范，仅支持: stdio, http, sse`)
-            return
-          }
-          const payload = {
-            name: firstKey,
-            source: 'configured',
-            transport: normalizedTransport,
-            command: serverConfig.command || '',
-            args: serverConfig.args || [],
-            env: serverConfig.env || {},
-            url: serverConfig.url || '',
-            headers: serverConfig.headers || {},
-            enabled: true
-          }
-          await dataagentApi.createMcpServer(payload)
-        } else {
-          await dataagentApi.importMcpServers({ mcpServers: parsed })
-        }
-      }
+      // Both JSON shapes use the same validation and same-name update rules.
+      await dataagentApi.importMcpServers(parsed)
       ElMessage.success('MCP 配置已导入')
     }
 

@@ -165,6 +165,13 @@ def main():
     print('PASS bundled skills: complete 1000-row Excel and chart persisted through real sandbox Bash',flush=True)
     raw=[json.loads(p.read_text()) for p in (ROOT/topic/'results').glob('*.json')]
     assert any(isinstance(d,dict) and d.get('warning')=='metadata-preserved' and len(d.get('rows',[]))==1000 for d in raw)
+    request('PATCH',AGENTS+f'/mcp/servers/{MCP}',json={'deferred':True})
+    try:
+        topic,task=submit('MCP_DEFERRED')
+        assert_finished(task,'mcp-deferred-ok')
+        assert any(len(json.loads(p.read_text()).get('rows',[]))==1000 for p in (ROOT/topic/'results').glob('*.json'))
+    finally:
+        request('PATCH',AGENTS+f'/mcp/servers/{MCP}',json={'deferred':False})
     topic,task=submit('QUESTION');waiting,_=wait_task(task,{'waiting_input'})
     parked_message=request('GET',API+f'/tasks/{task}/message')
     assert parked_message['status']=='running' and not parked_message['content'] and not parked_message['attachments'],parked_message

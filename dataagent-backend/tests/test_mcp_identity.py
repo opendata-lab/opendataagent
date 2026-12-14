@@ -7,7 +7,7 @@ def test_all_remote_transports_receive_trusted_identity(monkeypatch):
     rows = [
         {"server_id": name, "enabled": True, "transport": kind, "url": "https://example.test/mcp", "headers": {
             "x-agent-user-id": "spoof", "X-Agent-User-Name": "spoof", "X-AGENT-ID": "spoof", "Authorization": "Bearer configured",
-        }} for name, kind in [("third-party", "http"), ("events", "sse")]
+        }} for name, kind in [("third-party", "http"), ("events", "http")]
     ]
     monkeypatch.setattr(agent_identity, "_account_name", lambda uid: {42: "zhangsan"}[uid])
     monkeypatch.setattr(mcp_admin_service, "get_runtime_registry_store", lambda: SimpleNamespace(list_mcp_servers=lambda: rows))

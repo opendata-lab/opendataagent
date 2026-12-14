@@ -14,7 +14,7 @@ from core.agent_identity import IDENTITY_HEADERS, current_headers
 from core.pi_runtime import resolve_mcp_probe_command
 from core.runtime_registry_store import get_runtime_registry_store
 
-MCP_TRANSPORTS = {"http", "sse", "stdio"}
+MCP_TRANSPORTS = {"http", "stdio"}
 MCP_SOURCES = {"configured"}
 _SERVER_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 MCP_DETECTION_PROCESS_TIMEOUT_SECONDS = 13
@@ -55,19 +55,23 @@ def normalize_mcp_server(
     if len(name) > 128:
         raise ValueError("name must be at most 128 characters")
 
-    raw_transport = data.get("transport") or data.get("type")
+    raw_transport = payload.get("transport") or payload.get("type") or data.get("transport")
+    if payload.get("type") and payload.get("transport") and payload["type"] != payload["transport"]:
+        raise ValueError("MCP type 和 transport 必须一致，仅支持 stdio, http")
+    if not isinstance(data.get("deferred", False), bool):
+        raise ValueError("deferred 必须为布尔值")
     if raw_transport is not None and str(raw_transport).strip():
         transport = str(raw_transport).strip().lower()
         if transport not in MCP_TRANSPORTS:
             raise ValueError(
-                f"不支持的 MCP 传输类型 '{raw_transport}'。参照标准 MCP / PiAgent 规范，仅支持: stdio, http, sse"
+                f"不支持的 MCP 传输类型 '{raw_transport}'。参照标准 MCP / PiAgent 规范，仅支持: stdio, http"
             )
     elif data.get("command") and str(data.get("command")).strip():
         # MCP 标准规范：提供 command 时默认为 stdio
         transport = "stdio"
     else:
         raise ValueError(
-            "缺少 MCP 传输类型。请明确指定 transport (或 type) 为 'http'、'sse' 或 'stdio'"
+            "缺少 MCP 传输类型。请明确指定 transport (或 type) 为 'http' 或 'stdio'"
         )
 
     url = str(data.get("url") or "").strip()
@@ -101,6 +105,7 @@ def normalize_mcp_server(
         "args": _string_list(data.get("args") or []) if transport == "stdio" else [],
         "env": _string_map(data.get("env") or {}, field="env") if transport == "stdio" else {},
         "enabled": bool(data.get("enabled", True)),
+        "deferred": data.get("deferred", False),
         "tool_count": max(0, int(data.get("tool_count") or 0)),
         "description": str(data.get("description") or "").strip()[:512],
     }
@@ -357,6 +362,9 @@ def resolve_runtime_mcp_servers(
             continue
         label = str(row.get("name") or server_id).strip() or server_id
         transport = str(row.get("transport") or "stdio")
+        if transport not in MCP_TRANSPORTS:
+            raise ValueError(f"MCP 服务 {label} 仅支持 stdio, http")
+        options = {"deferred": bool(row.get("deferred")), "description": row.get("description") or ""}
         if transport == "stdio":
             resolved[server_id] = {
                 "type": "stdio",
@@ -364,6 +372,7 @@ def resolve_runtime_mcp_servers(
                 "command": str(row.get("command") or ""),
                 "args": list(row.get("args") or []),
                 "env": dict(row.get("env") or {}),
+                **options,
             }
             continue
         headers = dict(row.get("headers") or {})
@@ -371,5 +380,5 @@ def resolve_runtime_mcp_servers(
         headers = {k: v for k, v in headers.items() if k.lower() not in identity_keys}
         headers.update(current_headers())
         url = str(row.get("url") or "")
-        resolved[server_id] = {"type": transport, "label": label, "url": url, "headers": headers}
+        resolved[server_id] = {"type": transport, "label": label, "url": url, "headers": headers, **options}
     return resolved

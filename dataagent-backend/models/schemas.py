@@ -173,6 +173,7 @@ class McpServerConfig(BaseModel):
     args: List[str] = Field(default_factory=list)
     env: Dict[str, str] = Field(default_factory=dict)
     enabled: bool = True
+    deferred: bool = False
     tool_count: int = 0
     description: str = ""
     # Non-admin readers get key names with empty values, so presence has to be
@@ -191,6 +192,7 @@ class McpServerCreateRequest(BaseModel):
     args: List[str] = Field(default_factory=list)
     env: Dict[str, str] = Field(default_factory=dict)
     enabled: bool = True
+    deferred: bool = False
     tool_count: int = 0
     description: str = ""
 
@@ -204,6 +206,7 @@ class McpServerUpdateRequest(BaseModel):
     args: Optional[List[str]] = None
     env: Optional[Dict[str, str]] = None
     enabled: Optional[bool] = None
+    deferred: Optional[bool] = None
     tool_count: Optional[int] = None
     description: Optional[str] = None
 

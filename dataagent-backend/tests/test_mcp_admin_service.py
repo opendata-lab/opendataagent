@@ -69,6 +69,15 @@ def test_configured_mcp_server_crud_round_trip(monkeypatch):
         }
     )
     assert server_id == "srv_analytics"
+    assert registry.get_mcp_server(server_id)["deferred"] is False
+    mcp_admin_service.update_mcp_server(server_id, {"deferred": True})
+    mcp_admin_service.import_mcp_servers({"analytics": {"type": "http"}})
+    assert mcp_admin_service.resolve_runtime_mcp_servers([server_id])[server_id]["deferred"] is True
+    for key in ("type", "transport"):
+        with pytest.raises(ValueError, match="不支持"):
+            mcp_admin_service.import_mcp_servers({"analytics": {key: "sse"}})
+    mcp_admin_service.update_mcp_server(server_id, {"deferred": False})
+    assert registry.get_mcp_server(server_id)["deferred"] is False
     assert mcp_admin_service.list_mcp_servers()["configured"][0]["enabled"] is True
 
     mcp_admin_service.update_mcp_server(
@@ -226,12 +235,6 @@ def test_normalize_mcp_server_supports_type_and_transport_standard_values():
     assert http_srv["url"] == "http://example.test/mcp"
     assert http_srv["command"] == ""
 
-    sse_srv = mcp_admin_service.normalize_mcp_server(
-        {"name": "my-sse", "type": "sse", "url": "https://example.test/sse"}
-    )
-    assert sse_srv["transport"] == "sse"
-    assert sse_srv["url"] == "https://example.test/sse"
-
     stdio_srv = mcp_admin_service.normalize_mcp_server(
         {"name": "my-stdio", "type": "stdio", "command": "python", "args": ["server.py"]}
     )
@@ -272,7 +275,7 @@ def test_normalize_mcp_server_validates_url_format():
 
     with pytest.raises(ValueError, match="是以 http:// 或 https:// 开头的合法地址"):
         mcp_admin_service.normalize_mcp_server(
-            {"name": "not-url", "transport": "sse", "url": "not-a-valid-url"}
+            {"name": "not-url", "transport": "http", "url": "not-a-valid-url"}
         )
 
     with pytest.raises(ValueError, match="缺少有效的主机地址"):
@@ -309,7 +312,7 @@ def test_runtime_resolution_uses_selected_enabled_rows_and_preserves_transport(m
         [
             {
                 "server_id": "stdio-tools",
-                "name": "stdio-tools",
+                "name": "stdio-tools", "deferred": True, "description": "tools",
                 "source": "configured",
                 "transport": "stdio",
                 "url": "",
@@ -350,14 +353,14 @@ def test_runtime_resolution_uses_selected_enabled_rows_and_preserves_transport(m
     assert mcp_admin_service.resolve_runtime_mcp_servers(["stdio-tools", "srv_odw-portal", "disabled"]) == {
         "stdio-tools": {
             "type": "stdio",
-            "label": "stdio-tools",
+            "label": "stdio-tools", "deferred": True, "description": "tools",
             "command": "uvx",
             "args": ["mcp-tools"],
             "env": {"MODE": "readonly"},
         },
         "srv_odw-portal": {
             "type": "http",
-            "label": "odw-portal",
+            "label": "odw-portal", "deferred": False, "description": "",
             "url": "https://odw.example.test/mcp",
             "headers": {"Authorization": "Bearer tok"},
         },

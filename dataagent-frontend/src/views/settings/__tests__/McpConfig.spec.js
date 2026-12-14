@@ -54,6 +54,7 @@ const stubs = {
     emits: ['update:modelValue'],
     template: '<button class="el-switch-stub" :disabled="disabled" @click="$emit(\'update:modelValue\', !modelValue)"><slot /></button>'
   },
+  'el-checkbox': { template: '<label><slot /></label>' },
   'el-tag': { template: '<span class="el-tag-stub"><slot /></span>' },
   'el-empty': { template: '<div class="el-empty-stub"><slot /></div>' },
 
@@ -104,13 +105,14 @@ const basePayload = () => ({
       server_id: 'srv-github-remote',
       name: 'github-remote',
       source: 'configured',
-      transport: 'sse',
+      transport: 'http',
       command: '',
       args: [],
       env: {},
-      url: 'https://mcp.github.com/sse',
+      url: 'https://mcp.github.com/mcp',
       headers: { Authorization: 'Bearer token123' },
       enabled: false,
+      deferred: true,
       oauth_required: true
     }
   ],
@@ -175,7 +177,7 @@ describe('McpConfig', () => {
     expect(text).toContain('自定义服务 2')
     expect(text).toContain('filesystem')
     expect(text).toContain('github-remote')
-    expect(text).toContain('https://mcp.github.com/sse')
+    expect(text).toContain('https://mcp.github.com/mcp')
     expect(text).toContain('npx -y @modelcontextprotocol/server-filesystem /data')
     expect(wrapper.findAll('.mcp-row')).toHaveLength(2)
     expect(wrapper.findAll('.mcp-list')).toHaveLength(1)
@@ -263,6 +265,7 @@ describe('McpConfig', () => {
       transport: 'stdio',
       command: 'uvx',
       args: ['mcp-server-sqlite', '--db-path', '/tmp/test.db'],
+      deferred: false,
       env: { SQLITE_MODE: 'ro' },
       enabled: true
     })
@@ -270,14 +273,14 @@ describe('McpConfig', () => {
     expect(wrapper.vm.dialogVisible).toBe(false)
   })
 
-  it('adds remote server via remote mode (SSE / HTTP)', async () => {
+  it('adds remote server via remote mode (HTTP)', async () => {
     const wrapper = mountConfig()
     await flushPromises()
 
     wrapper.vm.openAddDialog()
     wrapper.vm.activeAddMode = 'remote'
     wrapper.vm.formRemote.name = 'slack-remote'
-    wrapper.vm.formRemote.transport = 'http'
+    wrapper.vm.formRemote.deferred = true
     wrapper.vm.formRemote.url = 'https://mcp.slack.com/http'
     wrapper.vm.formRemote.headerList = [{ key: 'X-Token', value: 'secret' }]
 
@@ -288,6 +291,7 @@ describe('McpConfig', () => {
       name: 'slack-remote',
       source: 'configured',
       transport: 'http',
+      deferred: true,
       url: 'https://mcp.slack.com/http',
       headers: { 'X-Token': 'secret' },
       enabled: true
@@ -310,16 +314,19 @@ describe('McpConfig', () => {
     expect(wrapper.find('.el-dialog-stub').html()).toContain('Authorization')
     expect(wrapper.find('.el-dialog-stub').html()).toContain('Bearer token123')
 
+    expect(wrapper.vm.editForm.deferred).toBe(true)
+    wrapper.vm.editForm.deferred = false
     wrapper.vm.editForm.headerList.push({ key: 'X-Tenant', value: 'tenant-42' })
     await wrapper.vm.handleSubmit()
     await flushPromises()
 
     expect(apiMocks.updateMcpServer).toHaveBeenCalledWith('srv-github-remote', {
       name: 'github-remote',
-      transport: 'sse',
+      transport: 'http',
+      deferred: false,
       command: '',
       args: [],
-      url: 'https://mcp.github.com/sse',
+      url: 'https://mcp.github.com/mcp',
       headers: {
         Authorization: 'Bearer token123',
         'X-Tenant': 'tenant-42'
@@ -373,17 +380,7 @@ describe('McpConfig', () => {
     await wrapper.vm.handleSubmit()
     await flushPromises()
 
-    expect(apiMocks.createMcpServer).toHaveBeenCalledWith({
-      name: 'redis-mcp',
-      source: 'configured',
-      transport: 'stdio',
-      command: 'npx',
-      args: ['-y', '@modelcontextprotocol/server-redis'],
-      env: { REDIS_URL: 'redis://localhost:6379' },
-      url: '',
-      headers: {},
-      enabled: true
-    })
+    expect(apiMocks.importMcpServers).toHaveBeenCalledWith(JSON.parse(wrapper.vm.formJson.rawJson))
   })
 
   it('filters server lists when typing search keywords', async () => {

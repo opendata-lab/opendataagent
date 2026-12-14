@@ -1,43 +1,6 @@
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
-import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
-import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { Type } from "typebox";
-import { createHash } from "node:crypto";
-import { logDiagnostic } from "../protocol/channel.js";
+import { McpClient, StdioTransport, StreamableHttpTransport } from "@earendil-works/pi-mcp";
+import type { Tool } from "@earendil-works/pi-mcp";
 import type { McpServerConfig } from "../protocol/frames.js";
-import { redactString } from "../observability/redaction.js";
-
-/** An error the MCP server itself returned, already worded for the model. */
-export class McpToolError extends Error {}
-
-/** Provider tool names are limited to 64 characters of `[A-Za-z0-9_-]`. */
-const MAX_TOOL_NAME_LENGTH = 64;
-
-/**
- * Mirrors `@earendil-works/pi-coding-agent` 1.4.0 `dist/extensions/mcp/tools.js`
- * `createMcpToolName` (not exported from the package entry).
- *
- * Produces `mcp__<server>__<tool>` sanitized to `[A-Za-z0-9_]`; truncates and
- * appends an 8-hex-char SHA-256(`<server>\0<tool>`) suffix when over 64 chars
- * or colliding with an already-registered MCP tool name.
- */
-export function createMcpToolName(
-  server: string,
-  tool: string,
-  isTaken: (name: string) => boolean = () => false
-): string {
-  const name = `mcp__${server}__${tool}`.replace(/[^A-Za-z0-9_]/g, "_");
-  if (name.length <= MAX_TOOL_NAME_LENGTH && !isTaken(name)) return name;
-  const hash = createHash("sha256").update(`${server}\0${tool}`).digest("hex").slice(0, 8);
-  return `${name.slice(0, MAX_TOOL_NAME_LENGTH - hash.length - 1)}_${hash}`;
-}
-
-export interface McpBridgeResult {
-  tools: unknown[];
-  close: () => Promise<void>;
-}
 
 export interface McpProbeResult {
   toolCount: number;
@@ -70,31 +33,14 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string)
 
 export function createMcpTransport(server: McpServerConfig) {
   if (server.type === "stdio") {
-    if (!server.command) {
-      throw new Error(`MCP stdio server '${server.name}' is missing command`);
-    }
-    return new StdioClientTransport({
-      command: server.command,
-      args: server.args || [],
-      env: server.env && Object.keys(server.env).length
-        ? { ...getDefaultEnvironment(), ...server.env }
-        : undefined,
+    if (!server.command) throw new Error(`MCP stdio server '${server.name}' is missing command`);
+    return new StdioTransport({
+      command: server.command, args: server.args, inheritEnv: false,
+      env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", ...server.env },
     });
   }
-  if (!server.url) {
-    throw new Error(`MCP remote server '${server.name}' is missing URL`);
-  }
-  const url = new URL(server.url);
-  const headers = server.headers || {};
-  if (server.type === "sse") {
-    return new SSEClientTransport(url, {
-      eventSourceInit: { headers } as never,
-      requestInit: { headers },
-    });
-  }
-  return new StreamableHTTPClientTransport(url, {
-    requestInit: { headers },
-  });
+  if (server.type !== "http" || !server.url) throw new Error("Expected Streamable HTTP URL or stdio command");
+  return new StreamableHttpTransport({ url: server.url, headers: server.headers });
 }
 
 /**
@@ -108,10 +54,7 @@ export async function probeMcpServer(
   const timeoutMs = options?.timeoutMs ?? 10_000;
   const startedAt = Date.now();
   const transport = createMcpTransport(server);
-  const client = new Client(
-    { name: "example-mcp-probe", version: "0.1.0" },
-    { capabilities: {} }
-  );
+  const client = new McpClient({ name: "dataagent-mcp-probe", version: "1" });
 
   try {
     const toolsList = await withTimeout(
@@ -122,13 +65,13 @@ export async function probeMcpServer(
       timeoutMs,
       `Connection to MCP server '${server.name}' timed out after ${timeoutMs}ms`
     );
-    const toolNames = toolsList.tools.map((tool) => String(tool.name || "")).filter(Boolean);
+    const tools = toolsList.slice(0, 100);
     return {
-      toolCount: toolNames.length,
-      toolAnnotations: Object.fromEntries(toolsList.tools.map(tool => [tool.name, tool.annotations ?? {}])),
-      toolDescriptions: Object.fromEntries(toolsList.tools.map(tool => [tool.name, tool.description ?? ""])),
-      toolTitles: Object.fromEntries(toolsList.tools.map(tool => [tool.name, mcpToolTitle(tool) || tool.name])),
-      toolNames,
+      toolCount: toolsList.length,
+      toolAnnotations: Object.fromEntries(tools.map(tool => [tool.name, { ...tool.annotations }])),
+      toolDescriptions: Object.fromEntries(tools.map(tool => [tool.name, tool.description ?? ""])),
+      toolTitles: Object.fromEntries(tools.map(tool => [tool.name, mcpToolTitle(tool) || tool.name])),
+      toolNames: tools.map(tool => tool.name),
       latencyMs: Math.max(0, Date.now() - startedAt),
     };
   } finally {
@@ -147,6 +90,7 @@ export function resolveRef(ref: string, rootSchema: Record<string, unknown>): Re
   let current: any = rootSchema;
   for (const part of parts) {
     if (!current || typeof current !== "object") return undefined;
+    if (!Object.hasOwn(current, part)) return undefined;
     current = current[part];
   }
   return typeof current === "object" && current !== null ? current : undefined;
@@ -156,11 +100,12 @@ export function resolvePropertySchema(
   propSchema: Record<string, unknown>,
   rootSchema: Record<string, unknown>
 ): Record<string, unknown> {
-  if (propSchema && typeof propSchema === "object" && typeof propSchema.$ref === "string") {
+  const seen = new Set();
+  while (propSchema && typeof propSchema.$ref === "string" && !seen.has(propSchema)) {
+    seen.add(propSchema);
     const resolved = resolveRef(propSchema.$ref, rootSchema);
-    if (resolved) {
-      return resolvePropertySchema(resolved, rootSchema);
-    }
+    if (!resolved) break;
+    propSchema = resolved;
   }
   return propSchema;
 }
@@ -177,59 +122,6 @@ export function isObjectProperty(
   return false;
 }
 
-export function formatSchemaHelp(
-  toolName: string,
-  propName: string,
-  resolvedSchema: Record<string, unknown>
-): string {
-  const properties = (resolvedSchema.properties || {}) as Record<string, Record<string, unknown>>;
-  const required = Array.isArray(resolvedSchema.required) ? (resolvedSchema.required as string[]) : [];
-
-  const fieldLines: string[] = [];
-  // Null-prototype: property names come from the MCP server's own schema, so a
-  // field called `__proto__` would set this object's prototype and drop
-  // silently out of the example the model is shown.
-  const exampleObj: Record<string, unknown> = Object.create(null);
-
-  for (const [key, def] of Object.entries(properties)) {
-    let typeName = "any";
-    if (typeof def.type === "string") {
-      typeName = def.type;
-    } else if (Array.isArray(def.anyOf)) {
-      const nonNull = def.anyOf.map((t: any) => t?.type).filter((t: any) => t && t !== "null");
-      typeName = nonNull.join("|") || "any";
-    } else if (Array.isArray(def.type)) {
-      typeName = def.type.filter((t: any) => t !== "null").join("|");
-    }
-
-    const isReq = required.includes(key);
-    fieldLines.push(`  - ${key}: ${typeName}${isReq ? " (required)" : " (optional)"}`);
-
-    if (isReq || Object.keys(exampleObj).length < 2) {
-      if (typeName.includes("string")) {
-        exampleObj[key] = key.includes("database") || key.includes("db")
-          ? "dw_db"
-          : key.includes("table")
-          ? "dim_table"
-          : key.includes("sql")
-          ? "SELECT 1"
-          : "value";
-      } else if (typeName.includes("integer") || typeName.includes("number")) {
-        exampleObj[key] = 1;
-      } else if (typeName.includes("boolean")) {
-        exampleObj[key] = true;
-      } else if (typeName.includes("array")) {
-        exampleObj[key] = [];
-      } else {
-        exampleObj[key] = {};
-      }
-    }
-  }
-
-  const exampleCall = JSON.stringify({ [propName]: exampleObj });
-  return `Expected '${toolName}.${propName}' to be an object with fields:\n${fieldLines.join("\n")}\nCorrect call format: ${exampleCall}`;
-}
-
 export function prepareArguments(
   rawArgs: unknown,
   inputSchema: Record<string, unknown>,
@@ -243,186 +135,10 @@ export function prepareArguments(
 
   const args = { ...(rawArgs as Record<string, unknown>) };
   const properties = (inputSchema.properties || {}) as Record<string, Record<string, unknown>>;
-  const requiredProps = Array.isArray(inputSchema.required) ? (inputSchema.required as string[]) : [];
-
-  for (const [propName, propDef] of Object.entries(properties)) {
-    if (!isObjectProperty(propDef, inputSchema)) {
-      continue;
-    }
-
-    const resolved = resolvePropertySchema(propDef, inputSchema);
-    const value = args[propName];
-
-    if (typeof value === "string") {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(value);
-      } catch (err: unknown) {
-        throw new Error(
-          `Failed to parse '${toolName}.${propName}' as JSON string: ${err instanceof Error ? err.message : String(err)}\n${formatSchemaHelp(toolName, propName, resolved)}`
-        );
-      }
-
-      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-        throw new Error(
-          `Parsed '${toolName}.${propName}' must be a non-null object, got ${parsed === null ? "null" : Array.isArray(parsed) ? "array" : typeof parsed}\n${formatSchemaHelp(toolName, propName, resolved)}`
-        );
-      }
-
-      args[propName] = parsed;
-    } else if (value !== undefined && value !== null) {
-      if (typeof value !== "object" || Array.isArray(value)) {
-        throw new Error(
-          `Field '${toolName}.${propName}' must be a non-null object, got ${Array.isArray(value) ? "array" : typeof value}\n${formatSchemaHelp(toolName, propName, resolved)}`
-        );
-      }
-    } else if (value === null && requiredProps.includes(propName)) {
-      throw new Error(
-        `Field '${toolName}.${propName}' cannot be null\n${formatSchemaHelp(toolName, propName, resolved)}`
-      );
-    }
+  for (const [key, property] of Object.entries(properties)) {
+    const value = args[key];
+    if (typeof value !== "string" || !value.trimStart().startsWith("{") || !isObjectProperty(property, inputSchema)) continue;
+    try { args[key] = JSON.parse(value); } catch { /* Leave invalid values for Pi's path-aware validation. */ }
   }
-
   return args;
-}
-
-export async function connectMcpServers(
-  servers: McpServerConfig[] | undefined,
-  options?: {
-    connectTimeoutMs?: number;
-    remainingMs?: () => number;
-    readTimeoutMs?: number;
-    writeTimeoutMs?: number;
-    toolSelection?: Record<string, string[]>;
-  }
-): Promise<McpBridgeResult> {
-  const allTools: unknown[] = [];
-  const clients: Client[] = [];
-  const registeredNames = new Set<string>();
-  const timeoutMs = options?.connectTimeoutMs ?? 10_000;
-
-  for (const server of servers || []) {
-    try {
-      const transport = createMcpTransport(server);
-
-      const client = new Client(
-        { name: "example-pi-cell", version: "0.1.0" },
-        { capabilities: {} }
-      );
-
-      // Connect with timeout
-      await Promise.race([
-        client.connect(transport),
-        new Promise((_, reject) =>
-          setTimeout(() => reject(new Error(`Connection to MCP server '${server.name}' timed out after ${timeoutMs}ms`)), timeoutMs)
-        ),
-      ]);
-
-      clients.push(client);
-
-      const toolsList = await client.listTools();
-      logDiagnostic(`MCP server '${server.name}' connected, discovered ${toolsList.tools.length} tools`);
-
-      const serverLabel = server.label?.trim() || server.name;
-      const serverIdentity = createHash("sha256").update(JSON.stringify(server)).digest("hex");
-
-      // Keep selection outside the hashed connection config used by approvals.
-      const selection = options?.toolSelection;
-      const allowed = selection && Object.hasOwn(selection, server.name)
-        ? new Set(selection[server.name])
-        : undefined;
-      for (const mcpTool of toolsList.tools) {
-        const toolName = mcpTool.name;
-        if (allowed && !allowed.has(toolName)) continue;
-        const registeredName = createMcpToolName(serverLabel, toolName, (candidate) => registeredNames.has(candidate));
-        registeredNames.add(registeredName);
-        const title = mcpToolTitle(mcpTool);
-        const toolDescription = mcpTool.description || "";
-        const inputSchema = (mcpTool.inputSchema as Record<string, unknown>) || Type.Object({});
-
-        allTools.push({
-          name: registeredName,
-          mcpToolName: toolName,
-          mcpServerName: server.name,
-          mcpServerIdentity: serverIdentity,
-          mcpAnnotations: mcpTool.annotations ?? {},
-          label: title || toolName,
-          mcpTitle: title,
-          description: toolDescription,
-          parameters: inputSchema,
-          prepareArguments: (args: unknown) => prepareArguments(args, inputSchema, registeredName),
-          execute: async (_toolCallId: string, params: Record<string, unknown>, signal?: AbortSignal) => {
-            const prepared = prepareArguments(params || {}, inputSchema, registeredName);
-            try {
-              const readonly = mcpTool.annotations?.readOnlyHint === true && mcpTool.annotations?.destructiveHint !== true;
-              const budget = Math.min(options?.remainingMs?.() ?? 1800_000,
-                readonly ? options?.readTimeoutMs ?? 300_000 : options?.writeTimeoutMs ?? 60_000);
-              if (budget <= 0) throw new Error("MCP task budget exhausted");
-              const res = await client.callTool({
-                name: toolName,
-                arguments: prepared,
-              }, undefined, { signal, timeout: budget });
-
-              const content = Array.isArray(res.content)
-                ? res.content.map((item: any) => {
-                    if (item.type === "text") {
-                      return { type: "text" as const, text: String(item.text ?? "") };
-                    }
-                    if (item.type === "image") {
-                      return {
-                        type: "image" as const,
-                        data: item.data,
-                        mimeType: item.mimeType,
-                      };
-                    }
-                    return { type: "text" as const, text: JSON.stringify(item) };
-                  })
-                : [{ type: "text" as const, text: String(res.content ?? "") }];
-
-              if (res.isError) {
-                const text = content
-                  .map((item) => (item.type === "text" ? item.text : ""))
-                  .filter(Boolean)
-                  .join("\n");
-                // The server answered with an error: its own text is the diagnosis.
-                throw new McpToolError(
-                  `错误 [MCP_TOOL_ERROR]：${toolName} 返回错误：${redactString(text) || "未给出原因"}`
-                );
-              }
-
-              return {
-                content,
-                isError: false,
-              };
-            } catch (err: unknown) {
-              const errMsg = redactString(err instanceof Error ? err.message : String(err));
-              logDiagnostic(`Tool '${toolName}' call failed: ${errMsg}`, { level: "WARN" });
-              if (err instanceof McpToolError) throw err;
-              // Upstream text reaches the model only after redaction; it can
-              // carry connection strings or tokens.
-              throw new Error(
-                `错误 [MCP_TRANSPORT_ERROR]：调用 ${toolName} 失败：${errMsg}。` +
-                  "请求是否已在服务端执行未知；只读查询可稍后重试，写操作不要直接重试。"
-              );
-            }
-          },
-        });
-      }
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      logDiagnostic(`Failed to connect to MCP server '${server.name}' at ${server.url}: ${message}`, { level: "WARN" });
-    }
-  }
-
-  const close = async () => {
-    for (const client of clients) {
-      try {
-        await client.close();
-      } catch (err: unknown) {
-        logDiagnostic(`Error closing MCP client: ${err instanceof Error ? err.message : String(err)}`, { level: "WARN" });
-      }
-    }
-  };
-
-  return { tools: allTools, close };
 }

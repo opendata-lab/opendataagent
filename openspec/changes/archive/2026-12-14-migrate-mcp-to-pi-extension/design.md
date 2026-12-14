@@ -35,7 +35,7 @@ Pi 拥有服务连接、发现、分页、命名、注册、列表变更、进�
 
 ### 装载、可见性和关闭
 
-1. `kernel/sdk-session.ts` 沿用内存模型、设置、检查点、系统提示和显式技能。用同一内存设置创建 `DefaultResourceLoader`，指定 `extensionFactories`、`noExtensions/noSkills/noThemes/noContextFiles/noPromptTemplates`、空 `systemPrompt` 与空 `appendSystemPrompt` 数组。调用 `reload()`，仅将 `getExtensions()` 结果交给现有加载器，装载错误中止初始化（`C/resource-loader.js:432,594,898–912`）。
+1. `kernel/sdk-session.ts` 沿用内存模型、设置、检查点、系统提示和显式技能。将加载器和 SDK 的 `agentDir` 明确设为现有的逻辑工作目录 `/mnt/workspace`，避免使用宿主配置目录。用同一内存设置创建 `DefaultResourceLoader`，指定 `extensionFactories`、`noExtensions/noSkills/noThemes/noContextFiles/noPromptTemplates`、空 `systemPrompt` 与空 `appendSystemPrompt` 数组。调用 `reload()`，仅将 `getExtensions()` 结果交给现有加载器，装载错误中止初始化（`C/resource-loader.js:432,594,898–912`）。
 2. 保留原有沙箱和交互工具白名单，加 `mcp__*`，存在按需服务时加 `tool_search`。Pi 匹配后只自动激活可直接声明的工具。配置 `autoEnableCodemode: false`，不加载 codemode，不放行资源工具（`C/agent-session.js:3033–3046,3087–3119`）。一次 `session.bindExtensions({})` 启动后台发现。正常首轮由 Pi 等直接服务，默认最多 10 秒，搜索由 Pi 等待各服务。保留原生检查点中的加载记录，不伪造首轮或预热请求（`C/agent-session.js:2816–2839`、`E/index.js:1035–1062,1103–1149`）。
 3. 当前 Cell 直接覆盖 SDK 回调。改成先保留原回调，调用前先执行 Pi 就绪钩子并尊重阻断，再执行一次 Cell 权限与计数检查。新卡片用校验后的 `context.args` 保存实际执行参数，避免恢复时丢失 Pi 的类型纠正。调用后把 SDK 的结果修改合入后再做现有 UI 副本和折叠（`C/agent-session.js:393–445`）。保持串行执行。取消同时中止 Agent 和段信号。成功、停卡、失败和取消均在清理时先等待 `extensionRunner.emit({type:"session_shutdown", reason:"quit"})`，再在 `finally` 中 `dispose()`。后者单独调用会使上下文失效，不能替代扩展关闭（`E/index.js:1193–1200`、`C/agent-session.js:1087–1098`）。
 
@@ -59,7 +59,7 @@ Pi 定义有展示标签和风险注解，原名要到执行后才在结果中�
 
 - 已完成操作直接用已存结果。其余在绑定前按待批服务 ID、指纹和原名准备一次性等待，只在目标工具注册完成后唤醒。服务变更或不在选择内立即失败，缺失工具最多等 10 秒，并受段取消和剩余预算限制。不轮询、不要求激活工具。
 - 首次模型请求前再核对当前身份，用 `session.getToolDefinition(name)` 取定义，带原调用 ID、实参、段信号和 `extensionRunner.createToolContext(id, signal)` 执行同一 `execute`。无需搜索、二次审批或再次计数。找不到则报 `Approved MCP tool is no longer available`。事件参数脱敏，标题与正常路径一致（`C/agent-session.js:1204–1206`、`C/extensions/types.d.ts:554`）。
-- 沿用 `kernel/cell.ts:502–544`。确认成功或服务返回 `isError` 时先将脱敏结果经 `operation.result` 持久化并等 `operation.saved`，再完成和继续。传输异常、超时或取消无确认结果，保留未知状态和重启挂起语义，不自动补发。
+- 沿用 `kernel/cell.ts:502–544`。确认成功或服务返回 `isError` 时先将脱敏结果经 `operation.result` 持久化并等 `operation.saved`，再完成和继续。Pi 对抛出的异常把失败标在回调的 `context.isError`（`A/agent-loop.js:598–645`），循环内写失败据此停止。传输异常、超时或取消无确认结果，保留未知状态和重启挂起语义，不自动补发。
 
 ### 只包装参数、期限与结果
 

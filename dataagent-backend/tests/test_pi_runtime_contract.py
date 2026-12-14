@@ -76,6 +76,13 @@ def _stub_cell(body: str) -> list[str]:
         """
         import json, sys, time
 
+        def save_preview():
+            from pathlib import Path
+            import os
+            scratch = Path(os.environ["TMPDIR"])
+            (scratch / "preview").write_text("test")
+            Path("scratch-path").write_text(str(scratch))
+
         def send(frame_type, payload=None):
             sys.stdout.write(json.dumps(
                 {"protocol_version": 2, "type": frame_type, "payload": payload or {}}
@@ -111,6 +118,7 @@ async def test_happy_path_streams_events_and_reports_success(tmp_path: Path):
     writer = _RecordingWriter()
     cell = _stub_cell(
         """
+        save_preview()
         init = read()
         assert init["type"] == "cell.init", init
         # The init payload is the run spec itself, not a wrapper around it.
@@ -133,6 +141,7 @@ async def test_happy_path_streams_events_and_reports_success(tmp_path: Path):
 
     outcome = await execute_pi_run(_context(tmp_path), writer=writer, cell_command=cell)
 
+    assert not Path((tmp_path / "scratch-path").read_text()).exists()
     assert outcome.terminal_status == "success"
     # Reasoning deltas must not leak into the user-visible answer.
     assert outcome.answer == "hello"
@@ -327,6 +336,7 @@ async def test_total_timeout_terminates_a_wedged_cell(tmp_path: Path):
     writer = _RecordingWriter()
     cell = _stub_cell(
         """
+        save_preview()
         read()
         time.sleep(60)
         """
@@ -342,6 +352,7 @@ async def test_total_timeout_terminates_a_wedged_cell(tmp_path: Path):
         segment_handler=commit,
     )
 
+    assert not Path((tmp_path / "scratch-path").read_text()).exists()
     assert outcome.terminal_status == "failed"
     assert outcome.error_code == "PI_RUN_TIMEOUT"
     assert writer.events[-1]["type"] == "run.failed"
@@ -411,6 +422,7 @@ async def test_cancel_flag_sends_run_cancel_frame(tmp_path: Path, reason: str):
     writer = _RecordingWriter()
     cell = _stub_cell(
         """
+        save_preview()
         read()
         event(1, "run.started")
         frame = read()
@@ -432,6 +444,7 @@ async def test_cancel_flag_sends_run_cancel_frame(tmp_path: Path, reason: str):
         _context(tmp_path), writer=writer, cell_command=cell, cancel_reason=_cancelled, segment_handler=commit,
     )
 
+    assert not Path((tmp_path / "scratch-path").read_text()).exists()
     assert outcome.terminal_status == "cancelled"
     assert writer.events[-1]["type"] == "run.cancelled"
     assert writer.events[-1]["payload"]["reason"] == reason

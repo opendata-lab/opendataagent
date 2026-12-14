@@ -68,7 +68,7 @@ class RuntimeRegistryStore:
                     """
                     SELECT server_id, name, source, transport, url, headers_json,
                            command_name, args_json, env_json, enabled,
-                           tool_count, description, created_at, updated_at
+                           deferred, tool_count, description, created_at, updated_at
                     FROM da_mcp_server
                     ORDER BY name, server_id
                     """
@@ -87,7 +87,7 @@ class RuntimeRegistryStore:
                     """
                     SELECT server_id, name, source, transport, url, headers_json,
                            command_name, args_json, env_json, enabled,
-                           tool_count, description, created_at, updated_at
+                           deferred, tool_count, description, created_at, updated_at
                     FROM da_mcp_server WHERE server_id = %s LIMIT 1
                     """,
                     (server_id,),
@@ -106,7 +106,7 @@ class RuntimeRegistryStore:
                     """
                     SELECT server_id, name, source, transport, url, headers_json,
                            command_name, args_json, env_json, enabled,
-                           tool_count, description, created_at, updated_at
+                           deferred, tool_count, description, created_at, updated_at
                     FROM da_mcp_server WHERE name = %s LIMIT 1
                     """,
                     (name,),
@@ -127,7 +127,7 @@ class RuntimeRegistryStore:
                         name = VALUES(name), transport = VALUES(transport), url = VALUES(url),
                         headers_json = VALUES(headers_json), command_name = VALUES(command_name),
                         args_json = VALUES(args_json), env_json = VALUES(env_json),
-                        enabled = VALUES(enabled),
+                        enabled = VALUES(enabled), deferred = VALUES(deferred),
                         tool_count = VALUES(tool_count), description = VALUES(description),
                         updated_at = CURRENT_TIMESTAMP
                 """
@@ -135,8 +135,8 @@ class RuntimeRegistryStore:
                     f"""
                     {verb} INTO da_mcp_server (
                         server_id, name, source, transport, url, headers_json, command_name,
-                        args_json, env_json, enabled, tool_count, description
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        args_json, env_json, enabled, deferred, tool_count, description
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     {duplicate}
                     """,
                     (
@@ -144,7 +144,7 @@ class RuntimeRegistryStore:
                         payload.get("url", ""), _json_dump(payload.get("headers") or {}),
                         payload.get("command", ""), _json_dump(payload.get("args") or []),
                         _json_dump(payload.get("env") or {}), int(bool(payload.get("enabled", True))),
-                        int(payload.get("tool_count") or 0),
+                        int(bool(payload.get("deferred"))), int(payload.get("tool_count") or 0),
                         payload.get("description", ""),
                     ),
                 )
@@ -288,6 +288,7 @@ class RuntimeRegistryStore:
             "args": list(_json_load(row.get("args_json"), []) or []),
             "env": dict(_json_load(row.get("env_json"), {}) or {}),
             "enabled": bool(row.get("enabled")),
+            "deferred": bool(row.get("deferred")),
             "tool_count": int(row.get("tool_count") or 0),
             "description": str(row.get("description") or ""),
             "created_at": to_rfc3339(row.get("created_at")),
