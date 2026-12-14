@@ -326,6 +326,12 @@ export function createNl2SqlApiClient(options = {}) {
     },
     logs(scheduleId, data) {
       return runtimeRequest.post(`/message-schedule/${scheduleId}/logs`, data)
+    },
+    recentLogs(data = {}) {
+      return runtimeRequest.post('/message-schedule/logs/recent', data)
+    },
+    markLogRead(scheduleLogId) {
+      return runtimeRequest.post(`/message-schedule/logs/${encodeURIComponent(scheduleLogId)}/read`)
     }
   }
 

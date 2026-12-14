@@ -75,14 +75,21 @@ class MessageScheduleQueryRequest(BaseModel):
 class MessageScheduleUpsertRequest(BaseModel):
     topic_id: str
     name: str
-    message_type: str
+    message_type: str = "text"
     message_content: Any
     cron_expr: str
     enabled: bool = True
     timezone: Optional[str] = None
+    run_mode: Literal["current_topic", "new_topic"] = "current_topic"
 
 
 class MessageScheduleLogsQueryRequest(BaseModel):
+    page: int = 1
+    page_size: int = 50
+
+
+class MessageScheduleRecentLogsQueryRequest(BaseModel):
+    schedule_id: Optional[str] = None
     page: int = 1
     page_size: int = 50
 
@@ -260,6 +267,7 @@ class RuntimeConfigResponse(BaseModel):
     providers: List[RuntimeProviderConfig] = Field(default_factory=list)
     # Context window assumed for models without a configured one.
     default_context_window: int = 0
+    timezone: str = "Asia/Shanghai"
 
 
 class WidgetAllowedSite(BaseModel):
@@ -855,6 +863,7 @@ class MessageQueuePageResponse(BaseModel):
 class MessageScheduleRecord(BaseModel):
     schedule_id: str
     topic_id: str
+    topic_title: str = ""
     agent_id: str = ""
     agent: Optional[AgentSummary] = None
     name: str
@@ -863,9 +872,12 @@ class MessageScheduleRecord(BaseModel):
     cron_expr: str
     enabled: bool = True
     timezone: str = "Asia/Shanghai"
+    run_mode: str = "current_topic"
     last_task_id: Optional[str] = None
     last_queue_id: Optional[str] = None
     last_run_at: Optional[str] = None
+    last_run_status: Optional[str] = None
+    last_run_topic_id: Optional[str] = None
     next_run_at: Optional[str] = None
     last_error_message: Optional[str] = None
     created_at: str = ""
@@ -882,10 +894,18 @@ class MessageSchedulePageResponse(BaseModel):
 class MessageScheduleLogRecord(BaseModel):
     schedule_log_id: str
     schedule_id: str
+    schedule_name: str = ""
+    run_mode: str = "current_topic"
+    topic_id: Optional[str] = None
+    topic_title: str = ""
+    agent_id: str = ""
+    agent: Optional[AgentSummary] = None
     queue_id: Optional[str] = None
     task_id: Optional[str] = None
     status: str
     error_message: Optional[str] = None
+    is_read: bool = False
+    read_at: Optional[str] = None
     started_at: Optional[str] = None
     finished_at: Optional[str] = None
     created_at: str = ""
@@ -896,6 +916,14 @@ class MessageScheduleLogPageResponse(BaseModel):
     page: int = 1
     page_size: int = 50
     total: int = 0
+    list: List[MessageScheduleLogRecord] = Field(default_factory=list)
+
+
+class MessageScheduleRecentLogsResponse(BaseModel):
+    page: int = 1
+    page_size: int = 50
+    total: int = 0
+    unread_count: int = 0
     list: List[MessageScheduleLogRecord] = Field(default_factory=list)
 
 

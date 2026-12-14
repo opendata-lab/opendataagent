@@ -22,6 +22,11 @@
           <el-icon><User /></el-icon>
           <span>智能体</span>
         </el-menu-item>
+        <el-menu-item index="schedules">
+          <el-icon><Timer /></el-icon>
+          <span>定时任务</span>
+          <span v-if="unreadScheduleCount" class="pending-count" aria-label="未读定时执行">{{ unreadScheduleCount }}</span>
+        </el-menu-item>
         <el-menu-item v-if="authStore.isAdmin" index="feedback">
           <el-icon><ChatLineSquare /></el-icon>
           <span>用户反馈</span>
@@ -71,10 +76,11 @@
 <script setup>
 import { computed, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ChatLineSquare, Collection, MagicStick, Setting, User } from '@element-plus/icons-vue'
+import { ChatLineSquare, Collection, MagicStick, Setting, Timer, User } from '@element-plus/icons-vue'
 import { useAuthStore } from '@/stores/auth'
 import { withAgentContext } from '@/router/agentContext'
 import { pendingKnowledgeCount, refreshPendingKnowledgeCount, clearPendingKnowledgeCount } from '@/composables/experienceCounts'
+import { unreadScheduleCount, refreshUnreadScheduleCount, clearUnreadScheduleCount } from '@/composables/scheduleCounts'
 
 const route = useRoute()
 const router = useRouter()
@@ -100,13 +106,16 @@ const handleUserCommand = async (command) => {
 const MENU_TO_PATH = {
   'chat-v2': '/chat',
   agents: '/agents',
+  schedules: '/schedules',
   feedback: '/feedback',
   knowledge: '/knowledge'
 }
 
-watch(() => [authStore.isAdmin, route.fullPath], () => {
+watch(() => [authStore.isAdmin, Boolean(authStore.currentUser), route.fullPath], () => {
   if (authStore.isAdmin) refreshPendingKnowledgeCount()
   else clearPendingKnowledgeCount()
+  if (authStore.currentUser) refreshUnreadScheduleCount()
+  else clearUnreadScheduleCount()
 }, { immediate: true })
 
 const brandLogo = `${import.meta.env.BASE_URL}dataagent-icon.svg`

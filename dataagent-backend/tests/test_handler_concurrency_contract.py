@@ -54,6 +54,8 @@ MUST_BE_SYNC = {
         "api_delete_message_schedule",
         "api_get_message_schedule",
         "api_list_message_schedule_logs",
+        "api_list_recent_message_schedule_logs",
+        "api_mark_message_schedule_log_read",
     },
     "api/auth_routes.py": {
         # bcrypt verification is the single most expensive thing on this path.

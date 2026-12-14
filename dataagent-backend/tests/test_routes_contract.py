@@ -550,10 +550,10 @@ class _FakeStore:
             "page": page,
             "page_size": page_size,
             "total": len(items),
-            "items": items[:page_size],
+            "list": items[:page_size],
         }
 
-    def create_message_schedule(self, *, topic_id: str, name: str, message_type: str, message_content, cron_expr: str, enabled: bool, timezone: str, next_run_at):
+    def create_message_schedule(self, *, topic_id: str, name: str, message_type: str, message_content, cron_expr: str, enabled: bool, timezone: str, next_run_at, run_mode: str = "current_topic"):
         schedule_id = self._new_schedule()
         schedule = {
             "schedule_id": schedule_id,
@@ -563,6 +563,7 @@ class _FakeStore:
             "message_content": message_content,
             "cron_expr": cron_expr,
             "timezone": timezone,
+            "run_mode": run_mode,
             "enabled": enabled,
             "last_task_id": None,
             "last_queue_id": None,
@@ -576,7 +577,7 @@ class _FakeStore:
         self.schedule_logs[schedule_id] = []
         return dict(schedule)
 
-    def update_message_schedule(self, *, schedule_id: str, topic_id: str, name: str, message_type: str, message_content, cron_expr: str, enabled: bool, timezone: str, next_run_at):
+    def update_message_schedule(self, *, schedule_id: str, topic_id: str, name: str, message_type: str, message_content, cron_expr: str, enabled: bool, timezone: str, next_run_at, run_mode: str = "current_topic"):
         schedule = self.schedules.get(schedule_id)
         if not schedule:
             return None
@@ -588,6 +589,7 @@ class _FakeStore:
             "cron_expr": cron_expr,
             "enabled": enabled,
             "timezone": timezone,
+            "run_mode": run_mode,
             "next_run_at": next_run_at.isoformat() if next_run_at else None,
             "updated_at": _now(),
         })
@@ -623,7 +625,7 @@ class _FakeStore:
             "page": page,
             "page_size": page_size,
             "total": len(items),
-            "items": items[:page_size],
+            "list": items[:page_size],
         }
 
 

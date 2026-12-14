@@ -8,6 +8,7 @@ vi.mock('@/views/intelligence/IntelligentQueryView.vue', () => ({ default: { tem
 vi.mock('@/views/intelligence/NL2SqlChatV2.vue', () => ({ default: { template: '<div>chat</div>' } }))
 vi.mock('@/views/intelligence/AgentStudio.vue', () => ({ default: { template: '<div>agents</div>' } }))
 vi.mock('@/views/intelligence/AgentDetailView.vue', () => ({ default: { template: '<div>agent</div>' } }))
+vi.mock('@/views/intelligence/ScheduledTasksView.vue', () => ({ default: { template: '<div>schedules</div>' } }))
 vi.mock('@/views/settings/SettingsLayout.vue', () => ({ default: { template: '<div><router-view /></div>' } }))
 vi.mock('@/views/settings/SkillStudio.vue', () => ({ default: { template: '<div>skills</div>' } }))
 vi.mock('@/views/settings/SkillDetailView.vue', () => ({ default: { template: '<div>skill</div>' } }))
@@ -54,6 +55,7 @@ describe('DataAgent page routing', () => {
 
   it.each([
     ['/chat', 'IntelligentQueryChat'],
+    ['/schedules', 'ScheduledTasks'],
     ['/feedback', 'UserFeedback'],
     ['/knowledge', 'KnowledgeLibrary'],
     ['/settings/skills', 'IntelligentQuerySkills'],
