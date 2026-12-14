@@ -24,6 +24,7 @@
 
 ### Changed
 
+- 会话文件面板只显示产物（[#205](https://github.com/opendata-lab/opendataagent/pull/205)）：主聊天页右侧「文件」只列出 `output/`、`uploads/` 和助手回答里链接到的文件，临时脚本和中间文件不再显示。CSV、Excel（`.xlsx`，按 sheet 分页）以表格预览，Markdown 渲染显示并可切换源码，最多显示前 200 行；主聊天页与消息文件卡片（含 Widget）共用同一个预览组件。SQL 导出卡片可链接工作区内任意路径的文件。
 - 运行时 Pi 由 1.4.0 升级到 1.10.0（[#203](https://github.com/opendata-lab/opendataagent/pull/203)），带上上游修复：`tool_search` 支持中文等非 ASCII 检索、stdio MCP 子进程退出清理等；工具参数校验改用 pi-schema，会自动纠正数字字符串、单值数组等常见格式问题。
 - 失败、超时、输出截断或手动停止的一轮也保存会话记录，下一轮助手能看到上一轮做到哪里；运行超时时先通知运行时停止并收集记录，再按原错误码结束（[#167](https://github.com/opendata-lab/opendataagent/issues/167)，[#197](https://github.com/opendata-lab/opendataagent/pull/197)）。
 - Skill 包导入、导出都忽略 `__MACOSX`、`.DS_Store`、`__pycache__`、`.git`、`*.pyc` 等文件，导入改到后台线程执行，不再阻塞其他会话（[#152](https://github.com/opendata-lab/opendataagent/issues/152)，[#196](https://github.com/opendata-lab/opendataagent/pull/196)）。
