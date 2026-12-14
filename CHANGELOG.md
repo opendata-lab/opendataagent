@@ -4,10 +4,11 @@
 
 ## [Unreleased]
 
-对话组件包 `@opendataagent/agent-conversation` 与应用同版本发布（0.6.2）。
+对话组件包 `@opendataagent/agent-conversation` 与应用同版本发布（0.7.0）。
 
 ### Added
 
+- 智能体按服务勾选 MCP 工具（[#151](https://github.com/opendata-lab/opendataagent/issues/151)，[#200](https://github.com/opendata-lab/opendataagent/pull/200)）：智能体配置页在每个绑定的 MCP 服务下列出工具（名称、说明、只读/写入/破坏性标签）。默认「全部（含未来新增）」；切到「仅选中」后，只有勾选的工具交给模型，未勾选的工具模型看不到，服务以后新增的工具也不会自动加入。正在等待审批的任务按它开始时的选择执行。管理台「MCP 检测」结果新增工具说明。新增迁移 `20261213_000052`（`da_agent_profile` 只加一列），升级前先运行 `scripts/backup-db.sh`。
 - 对话组件与运行时新增自动压缩进行中提示：长会话触发上下文压缩期间，运行中状态行显示「正在压缩会话…」，压缩完成、恢复输出或运行结束后自动清除。运行时新增 `context.compaction_started` 与 `context.compaction_completed` 中性事件并同步事件契约（见[设计](docs/design/2026-12-09-context-compaction-small-window-design.md)）。
 - 知识修改历史：生效知识每次变化（新建、编辑、通过更新提案、停用/启用、恢复）都保存完整版本，知识抽屉底部「修改历史」可查看任一版本并恢复；升级前已有的知识在第一次变化时先保存原内容。新增迁移 `20261210_000051`（只新增一张表）。
 - 知识总结提质（[#124](https://github.com/opendata-lab/opendataagent/pull/124)，见[设计](docs/design/2026-12-09-knowledge-digest-design.md)）：
@@ -23,6 +24,11 @@
 
 ### Changed
 
+- 运行时 Pi 由 1.4.0 升级到 1.10.0（[#203](https://github.com/opendata-lab/opendataagent/pull/203)），带上上游修复：`tool_search` 支持中文等非 ASCII 检索、stdio MCP 子进程退出清理等；工具参数校验改用 pi-schema，会自动纠正数字字符串、单值数组等常见格式问题。
+- 失败、超时、输出截断或手动停止的一轮也保存会话记录，下一轮助手能看到上一轮做到哪里；运行超时时先通知运行时停止并收集记录，再按原错误码结束（[#167](https://github.com/opendata-lab/opendataagent/issues/167)，[#197](https://github.com/opendata-lab/opendataagent/pull/197)）。
+- Skill 包导入、导出都忽略 `__MACOSX`、`.DS_Store`、`__pycache__`、`.git`、`*.pyc` 等文件，导入改到后台线程执行，不再阻塞其他会话（[#152](https://github.com/opendata-lab/opendataagent/issues/152)，[#196](https://github.com/opendata-lab/opendataagent/pull/196)）。
+- 评测：去掉标准答案 SQL（`reference_query`），改为评判查询方法与结果一致性；评测集新增固定数字题。含 `reference_query` 的数据集会被拒绝并提示迁移；评测时间按 `DATAAGENT_TIMEZONE` 计算（[#160](https://github.com/opendata-lab/opendataagent/issues/160)，[#198](https://github.com/opendata-lab/opendataagent/pull/198)，[#192](https://github.com/opendata-lab/opendataagent/pull/192)）。
+- 智能体预览对话支持切换权限模式，与正式对话共用同一组选项（[#186](https://github.com/opendata-lab/opendataagent/pull/186)）。
 - MCP 工具命名与展示：Pi 运行时按 Pi 1.4.0 规则（`createMcpToolName`）将 MCP 工具以 `mcp__<服务名称>__<工具名>` 注册给模型，避免跨服务及与内置工具重名，调用服务端与审批/续执行仍按服务标识与原始工具名匹配，续执行参数同样先脱敏再发出；对话中的 MCP 工具行标题显示为「MCP · 服务 / 工具（或标题）」，审批卡片同时显示服务名与工具名；通用工具（含 MCP）展开面板在输出前显示已脱敏的格式化 JSON 参数（12 行预览可展开、支持复制完整 JSON）。**一次性升级影响**：升级前会话里「本会话内不再询问」的 MCP 批准记录会失效一次；升级时正在等待批准的 MCP 调用批准后无法续执行，需要重新发送。
 - 模型配置页：新增模型及编辑未配置上下文窗口的模型时，默认上下文窗口由 1,000,000 调整为 128000，输入框下限设为 65536（64k）并附压缩点说明（见[设计](docs/design/2026-12-09-context-compaction-small-window-design.md)）。
 - 发版：npm 包 `@opendataagent/agent-conversation` 与应用使用同一版本号，自 0.5.1 起由同一个 `v<版本>` tag 发布，不再使用 `sdk-v*` tag；版本不一致时 npm 发布失败。
@@ -36,6 +42,11 @@
 
 ### Fixed
 
+- 图表：工具输出带 stderr 警告时仍正常渲染图表；切换会话后迟到的计划批准不再改动当前权限模式（[#191](https://github.com/opendata-lab/opendataagent/pull/191)）。
+- 计划模式说明不再写「只读」；已完成的空深度思考块不再显示（[#190](https://github.com/opendata-lab/opendataagent/pull/190)）。
+- 沙箱结果文件写入失败时不再报告已保存；`grep` 工具按 `limit` 截断总行数（[#192](https://github.com/opendata-lab/opendataagent/pull/192)，[#193](https://github.com/opendata-lab/opendataagent/pull/193)）。
+- 智能体预览提交不再携带已删除的调试参数（[#184](https://github.com/opendata-lab/opendataagent/pull/184)）。
+- Widget 窄容器内联模式下历史侧栏可以收起（[#182](https://github.com/opendata-lab/opendataagent/pull/182)）。
 - 知识总结：整批候选被丢弃的三种情况也会记日志——模型没写候选文件（`experience.digest.no_candidates_file`）、文件既不是数组也不是带 `candidates` 的对象（`experience.digest.unexpected_shape`，附顶层字段名）、候选超过 10 条只保留前 10 条（`experience.digest.over_limit`）。
 - 知识目录：业务域和业务对象为可选字段，未填写的知识（包括 0.6.0 之前的全部存量知识）直接列在目录开头，不再归到「未分类」分组；知识全文中也不再写「业务域：未分类」。（[#126](https://github.com/opendata-lab/opendataagent/pull/126)）
 - 知识总结：模型没填业务域、业务对象或 `claim_key` 的候选不再被丢弃，照常进入待审核（这三项都缺时不参与去重）；候选因任何原因被跳过时都会记日志并写明原因。（[#128](https://github.com/opendata-lab/opendataagent/pull/128)）
