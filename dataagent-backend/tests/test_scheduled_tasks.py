@@ -16,12 +16,13 @@ if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
 from api import routes
-from core import task_coordinator
+from core import agent_profile_service, task_coordinator
 from core.accounts import AccountContext, AgentAccessDeniedError, ROLE_ADMIN, RoleRef, User, current_account_context
 from core.session_checkpoint import SessionCheckpointStore
 from core.task_coordinator import TaskCoordinator
 from core.time_utils import to_rfc3339
 from main import app
+from tests.account_test_helpers import install_fake_accounts
 
 
 def _user(user_id: int, username: str, *, is_admin: bool = False) -> User:
@@ -451,13 +452,34 @@ def test_recent_logs_and_read_state_u2(monkeypatch):
 
 
 def test_coordinator_fire_schedule_modes_and_failure(monkeypatch):
+    _acc_store, _admin, alice = install_fake_accounts()
     store = _ScheduleStore()
+    old_snapshot = {
+        "agent_id": "agent_sales",
+        "name": "销售助手 v1",
+        "description": "旧版本",
+        "system_prompt": "v1 prompt",
+        "sandbox_tools": ["ls"],
+        "mcp_server_ids": ["mcp_a"],
+        "mcp_tool_selection": {"mcp_a": ["read_a"]},
+        "skill_folders": [],
+        "max_turns": 10,
+        "plan_timeout_action": "park",
+        "env_vars": {},
+        "is_default": False,
+        "is_builtin": False,
+    }
     source_topic = store.create_topic(
         title="源会话",
-        agent_snapshot={"agent_id": "agent_sales", "name": "销售助手"},
+        agent_snapshot=old_snapshot,
         permission_mode="plan",
-        context={"user_id": 7, "source": "web", "website_id": ""},
+        context={"user_id": alice.id, "source": "web", "website_id": ""},
     )
+    published_profiles: dict[str, dict] = {
+        "agent_sales": {**old_snapshot, "visibility": {"mode": "all"}},
+    }
+    monkeypatch.setattr(agent_profile_service, "get_agent_profile", lambda aid: published_profiles.get(aid))
+
     submitted: list[dict] = []
 
     async def fake_submit(**kwargs):
@@ -465,12 +487,11 @@ def test_coordinator_fire_schedule_modes_and_failure(monkeypatch):
         return {"accepted": True, "task_id": "task_1"}
 
     monkeypatch.setattr(task_coordinator, "submit_message_task", fake_submit)
-    monkeypatch.setattr(task_coordinator, "_verify_topic_execution_access", lambda topic, agent_id: topic["user_id"])
     monkeypatch.setattr(task_coordinator, "utc_now", lambda: datetime(2026, 12, 13, 1, 0, tzinfo=UTC))
 
     coordinator = TaskCoordinator(store=store)
 
-    # 1) current_topic mode
+    # Create both schedules while v1 is published.
     sch_current = store.create_message_schedule(
         topic_id=source_topic["topic_id"],
         name="续接任务",
@@ -482,13 +503,6 @@ def test_coordinator_fire_schedule_modes_and_failure(monkeypatch):
         next_run_at=datetime(2026, 12, 13, 1, 0, tzinfo=UTC),
         run_mode="current_topic",
     )
-    asyncio.run(coordinator._fire_schedule(sch_current))
-    assert submitted[-1]["topic_id"] == source_topic["topic_id"]
-    current_logs = store.list_message_schedule_logs(schedule_id=sch_current["schedule_id"])["list"]
-    assert len(current_logs) == 1
-    assert current_logs[0]["topic_id"] == source_topic["topic_id"]
-
-    # 2) new_topic mode creates a new topic owned by the same user and agent
     sch_new = store.create_message_schedule(
         topic_id=source_topic["topic_id"],
         name="独立晨报",
@@ -500,26 +514,69 @@ def test_coordinator_fire_schedule_modes_and_failure(monkeypatch):
         next_run_at=datetime(2026, 12, 13, 1, 0, tzinfo=UTC),
         run_mode="new_topic",
     )
+
+    # Publish a new agent version (v2) AFTER the schedules were created.
+    published_profiles["agent_sales"] = {
+        **old_snapshot,
+        "name": "销售助手 v2",
+        "description": "新版本",
+        "system_prompt": "v2 prompt",
+        "sandbox_tools": ["ls", "grep"],
+        "mcp_tool_selection": {"mcp_a": ["read_a", "read_b"]},
+        "max_turns": 20,
+        "visibility": {"mode": "all"},
+    }
+
+    # 1) current_topic mode keeps source conversation and its frozen v1 snapshot.
+    asyncio.run(coordinator._fire_schedule(sch_current))
+    assert submitted[-1]["topic_id"] == source_topic["topic_id"]
+    assert store.topics[source_topic["topic_id"]]["agent_snapshot"]["name"] == "销售助手 v1"
+    current_logs = store.list_message_schedule_logs(schedule_id=sch_current["schedule_id"])["list"]
+    assert len(current_logs) == 1
+    assert current_logs[0]["topic_id"] == source_topic["topic_id"]
+
+    # 2) new_topic mode resolves the latest published v2 config for the new conversation.
     asyncio.run(coordinator._fire_schedule(sch_new))
     new_topic_id = submitted[-1]["topic_id"]
     assert new_topic_id != source_topic["topic_id"]
     new_topic = store.topics[new_topic_id]
-    assert new_topic["user_id"] == 7
+    assert new_topic["user_id"] == alice.id
     assert new_topic["agent_id"] == "agent_sales"
     assert new_topic["permission_mode"] == "plan"
     assert new_topic["title"].startswith("独立晨报 · 12-13 09:00")
+    assert new_topic["agent_snapshot"]["name"] == "销售助手 v2"
+    assert new_topic["agent_snapshot"]["system_prompt"] == "v2 prompt"
+    assert new_topic["agent_snapshot"]["sandbox_tools"] == ["ls", "grep"]
+    assert new_topic["agent_snapshot"]["mcp_tool_selection"] == {"mcp_a": ["read_a", "read_b"]}
+    assert new_topic["agent_snapshot"]["max_turns"] == 20
     new_logs = store.list_message_schedule_logs(schedule_id=sch_new["schedule_id"])["list"]
     assert new_logs[0]["topic_id"] == new_topic_id
 
-    # 3) Access failure marks log failed AND advances next_run_at
-    def deny(_topic, _agent_id):
-        raise AgentAccessDeniedError("权限已收回")
+    # 3) new_topic mode when agent is deleted/unpublished: fails with clear reason, creates NO topic, advances next_run_at.
+    published_profiles.pop("agent_sales")
+    topic_count_before = len(store.topics)
+    submitted_before = len(submitted)
+    asyncio.run(coordinator._fire_schedule(sch_new))
+    assert len(store.topics) == topic_count_before
+    assert len(submitted) == submitted_before
+    new_logs_after = store.list_message_schedule_logs(schedule_id=sch_new["schedule_id"])["list"]
+    assert new_logs_after[-1]["status"] == "failed"
+    assert "智能体已删除、未发布或当前用户已无访问权限" in (new_logs_after[-1]["error_message"] or "")
+    assert store.schedules[sch_new["schedule_id"]]["next_run_at"] == "2026-12-14T01:00:00Z"
 
-    monkeypatch.setattr(task_coordinator, "_verify_topic_execution_access", deny)
+    # 4) new_topic mode when owner loses access (restricted visibility): fails with clear reason, creates NO topic.
+    published_profiles["agent_sales"] = {**old_snapshot, "visibility": {"mode": "selected"}}
+    asyncio.run(coordinator._fire_schedule(sch_new))
+    assert len(store.topics) == topic_count_before
+    new_logs_denied = store.list_message_schedule_logs(schedule_id=sch_new["schedule_id"])["list"]
+    assert new_logs_denied[-1]["status"] == "failed"
+    assert "智能体已删除、未发布或当前用户已无访问权限" in (new_logs_denied[-1]["error_message"] or "")
+
+    # 5) current_topic mode when access is denied also fails and advances next_run_at.
     asyncio.run(coordinator._fire_schedule(sch_current))
     failed_logs = store.list_message_schedule_logs(schedule_id=sch_current["schedule_id"])["list"]
     assert failed_logs[-1]["status"] == "failed"
-    assert "权限已收回" in (failed_logs[-1]["error_message"] or "")
+    assert failed_logs[-1]["error_message"]
     assert store.schedules[sch_current["schedule_id"]]["next_run_at"] == "2026-12-14T01:00:00Z"
 
 

@@ -244,7 +244,7 @@ def main():
     wait_task(task,{'waiting_permission'})
     permission=card(task,'permission_request')
     assert write_count()==before
-    publish_tools(revision,['smoke_read_large'])
+    revision=publish_tools(revision,['smoke_read_large'])
     request('POST',API+f'/tasks/{task}/permission-decision',json={
         'request_id':permission['request_id'],'decision':'allow'})
     assert_finished(task,'selected-write-ok')
@@ -259,6 +259,9 @@ def main():
     request('PUT',ADMIN+'/settings',json={'provider_id':PROVIDER,'model':'smoke'})
     sched_topic=request('POST',API+'/topics',json={'title':'SMOKE:SCHEDULE_SRC','agent_id':agent_id})['topic_id']
     topics.append(sched_topic)
+    updated_agent_name='Runtime smoke v2 '+SUFFIX
+    saved_v2=request('PUT',AGENTS+f'/agents/{agent_id}',json={'expected_revision':revision,'name':updated_agent_name})
+    request('POST',AGENTS+f'/agents/{agent_id}/publish',json={'expected_revision':saved_v2['revision']})
     sch_current=request('POST',API+'/message-schedule',json={
         'topic_id':sched_topic,'name':'Smoke current '+SUFFIX,
         'message_type':'text','message_content':'SMOKE:LIVENESS',
@@ -295,8 +298,10 @@ def main():
     topics.append(log_new['topic_id'])
     assert 'smoke-ok' in request('GET',API+f"/tasks/{log_current['task_id']}/message")['content']
     assert 'smoke-ok' in request('GET',API+f"/tasks/{log_new['task_id']}/message")['content']
+    src_topic_detail=request('GET',API+f'/topics/{sched_topic}')
+    assert src_topic_detail['agent']['name']=='Runtime smoke '+SUFFIX,src_topic_detail
     new_topic_detail=request('GET',API+f"/topics/{log_new['topic_id']}")
-    assert new_topic_detail['agent_id']==agent_id,new_topic_detail
+    assert new_topic_detail['agent_id']==agent_id and new_topic_detail['agent']['name']==updated_agent_name,new_topic_detail
     new_msgs=request('GET',API+f"/topics/{log_new['topic_id']}/messages")['items']
     assert any(m['sender_type']=='assistant' and 'smoke-ok' in m['content'] for m in new_msgs),new_msgs
     recent=request('POST',API+'/message-schedule/logs/recent',json={'page':1,'page_size':20})

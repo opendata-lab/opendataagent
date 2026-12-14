@@ -14,6 +14,7 @@ import redis.asyncio as redis
 
 from config import get_settings
 from core.accounts import AgentAccessDeniedError, get_account_store, require_agent_access
+from core.agent_profile_service import build_agent_snapshot
 from core.experience import DIGEST_AGENT_ID, candidates_changed, collect_candidates, run_daily_digest
 from core.logging_config import task_id_var, topic_id_var
 from core.task_control import PARKED_TASK_STATUSES, CancelReason
@@ -602,14 +603,23 @@ class TaskCoordinator:
             schedule_topic = self.store.get_topic(source_topic_id)
             if not schedule_topic:
                 raise ValueError("topic not found")
-            exec_user_id = _verify_topic_execution_access(schedule_topic, str(schedule_topic.get("agent_id") or ""))
+            agent_id = str(schedule_topic.get("agent_id") or "")
             target_topic_id = source_topic_id
             if run_mode == "new_topic":
+                exec_user_id = _execution_user_id(schedule_topic)
+                if exec_user_id is None:
+                    raise AgentAccessDeniedError("会话缺少有效用户归属，无法执行任务")
+                try:
+                    profile = require_agent_access(exec_user_id, agent_id)
+                except AgentAccessDeniedError as exc:
+                    if str(exc) == "agent not found":
+                        raise AgentAccessDeniedError("智能体已删除、未发布或当前用户已无访问权限") from exc
+                    raise
                 fired_local = fired_at.astimezone(ZoneInfo(tz_name))
                 schedule_name = str(schedule.get("name") or "").strip() or "定时任务"
                 new_topic = self.store.create_topic(
                     title=f"{schedule_name} · {fired_local.strftime('%m-%d %H:%M')}",
-                    agent_snapshot=schedule_topic.get("agent_snapshot"),
+                    agent_snapshot=build_agent_snapshot(profile),
                     permission_mode=schedule_topic.get("permission_mode"),
                     context={
                         "source": str(schedule_topic.get("source") or "web"),
@@ -620,6 +630,8 @@ class TaskCoordinator:
                 target_topic_id = str(new_topic.get("topic_id") or "")
                 if not target_topic_id:
                     raise RuntimeError("failed to create topic for scheduled run")
+            else:
+                _verify_topic_execution_access(schedule_topic, agent_id)
             queue = self.store.create_message_queue(
                 topic_id=target_topic_id,
                 message_type=str(schedule.get("message_type") or "text"),

@@ -33,8 +33,8 @@
 - 定时计划仍绑定创建时的源 `topic_id`（继承其 `user_id`、`source`、`website_id`、`agent_id`、`permission_mode`）。
 - 触发时在 `_fire_schedule` 中：
   1. 先计算 `next_run_at`、创建 `schedule_log`（初始 `topic_id=source_topic_id`）并推进 `da_agent_message_schedule.next_run_at`，确保即使后续失败也不会在下次扫描（10s 后）死循环重试。
-  2. 读取源会话并调用 `_verify_topic_execution_access` 校验所有者账号与智能体权限。
-  3. 若 `run_mode == "new_topic"`，优先加载该 `agent_id` 的当前已发布配置构建最新 `agent_snapshot`（若已删除/不可取则回退源会话快照），用相同 `user_id`、`source`、`website_id`、`permission_mode` 创建新会话（标题为 `<计划名> · <MM-DD HH:mm>`，按计划时区格式化），并更新 `schedule_log.topic_id` 为新会话 ID。
+  2. 读取源会话并校验所有者账号与智能体权限。
+  3. 若 `run_mode == "new_topic"`，复用普通新建会话（`POST /api/v1/nl2sql/topics`）的同一路径调用 `require_agent_access` + `build_agent_snapshot`，加载该 `agent_id` 的最新已发布配置（若已删除、未发布或无访问权限则直接记录失败且不创建新会话），用相同 `user_id`、`source`、`website_id`、`permission_mode` 创建新会话（标题为 `<计划名> · <MM-DD HH:mm>`，按计划时区格式化），并更新 `schedule_log.topic_id` 为新会话 ID。`current_topic` 模式保持源会话既有快照不变。
   4. 写入 `message_queue` 并调用 `submit_message_task`，与手动发消息共享完全一致的投递、权限、沙箱与消息持久化链路。
 
 ### 3. 等待处理状态的同步
