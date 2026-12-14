@@ -54,17 +54,23 @@ describe('workspace file links attribute escaping', () => {
 })
 
 describe('html preview sandbox regression', () => {
-  it('keeps the artifact preview iframe sandboxed without scripts/same-origin', () => {
-    const source = readFileSync(
-      resolve(process.cwd(), 'src/views/intelligence/NL2SqlChatV2.vue'),
+  it('keeps the sole HTML preview iframe sandboxed without scripts/same-origin', () => {
+    const previewSource = readFileSync(
+      resolve(process.cwd(), 'packages/agent-conversation/src/ui/AttachmentPreview.vue'),
       'utf-8'
     )
-    const iframeTags = source.match(/<iframe[^>]*>/g) || []
-    expect(iframeTags.length).toBeGreaterThan(0)
-    for (const tag of iframeTags) {
+    const previewIframes = previewSource.match(/<iframe[\s\S]*?>/g) || []
+    expect(previewIframes.length).toBeGreaterThan(0)
+    for (const tag of previewIframes) {
       expect(tag).toMatch(/sandbox="[^"]*"/)
       expect(tag).not.toMatch(/allow-scripts/)
       expect(tag).not.toMatch(/allow-same-origin/)
     }
+
+    const chatSource = readFileSync(
+      resolve(process.cwd(), 'src/views/intelligence/NL2SqlChatV2.vue'),
+      'utf-8'
+    )
+    expect(chatSource.match(/<iframe[\s\S]*?>/g) || []).toEqual([])
   })
 })

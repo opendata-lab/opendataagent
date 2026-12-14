@@ -643,4 +643,62 @@ describe('ToolOutputRenderer', () => {
     expect(link.text()).toContain('result.csv')
     expect(wrapper.findComponent({ name: 'ResultDataTable' }).exists()).toBe(true)
   })
+
+  it.each([
+    ['exports/sales.csv', 'exports/sales.csv', 'sales.csv'],
+    ['./work/q1/report.xlsx', 'work/q1/report.xlsx', 'report.xlsx'],
+    ['/mnt/workspace/work/sales.csv', 'work/sales.csv', 'sales.csv'],
+    ['/dataagent_runtime/topic-1/workspace/reports/q1.xlsx', 'reports/q1.xlsx', 'q1.xlsx'],
+  ])('links sql_export files outside output/ (%s -> %s)', async (filePath, expectedRelPath, expectedName) => {
+    const resolver = vi.fn((relPath) => `/api/v1/nl2sql/topics/topic-1/files/${relPath}?download=1`)
+    const wrapper = mountRenderer(
+      {
+        name: 'SQLExport',
+        status: 'success',
+        output: {
+          kind: 'sql_export',
+          sql: 'select * from t',
+          file_path: filePath,
+          columns: ['a'],
+          preview_rows: [{ a: 1 }]
+        }
+      },
+      { fileUrlResolver: resolver }
+    )
+    await wrapper.find('.tool-output-head').trigger('click')
+
+    const link = wrapper.find('.tool-export-download')
+    expect(link.exists()).toBe(true)
+    expect(resolver).toHaveBeenCalledWith(expectedRelPath)
+    expect(link.attributes('href')).toBe(`/api/v1/nl2sql/topics/topic-1/files/${expectedRelPath}?download=1`)
+    expect(link.attributes('data-dac-file-path')).toBe(expectedRelPath)
+    expect(link.text()).toContain(expectedName)
+  })
+
+  it.each([
+    '../secret.csv',
+    '.claude/state.json',
+    '/etc/passwd',
+    '/mnt/workspace/.hidden/secret.csv',
+  ])('does not link unsafe or non-workspace sql_export paths (%s)', async (filePath) => {
+    const resolver = vi.fn((relPath) => `/files/${relPath}`)
+    const wrapper = mountRenderer(
+      {
+        name: 'SQLExport',
+        status: 'success',
+        output: {
+          kind: 'sql_export',
+          sql: 'select * from t',
+          file_path: filePath,
+          columns: ['a'],
+          preview_rows: [{ a: 1 }]
+        }
+      },
+      { fileUrlResolver: resolver }
+    )
+    await wrapper.find('.tool-output-head').trigger('click')
+
+    expect(wrapper.find('.tool-export-download').exists()).toBe(false)
+    expect(resolver).not.toHaveBeenCalled()
+  })
 })

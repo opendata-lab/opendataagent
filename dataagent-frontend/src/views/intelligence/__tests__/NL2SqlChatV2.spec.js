@@ -21,7 +21,10 @@ const apiMocks = vi.hoisted(() => ({
     createTopic: vi.fn(),
     listTopics: vi.fn(),
     getTopic: vi.fn(),
-    getTopicMessages: vi.fn()
+    getTopicMessages: vi.fn(),
+    listFiles: vi.fn(),
+    fetchFileBlob: vi.fn(),
+    fileUrl: vi.fn()
   },
   taskApi: {
     deliverMessage: vi.fn(),
@@ -329,6 +332,9 @@ describe('NL2SqlChatV2 URL location', () => {
       total: topicMessages[topicId]?.length || 0,
       items: topicMessages[topicId] || []
     }))
+    apiMocks.topicApi.listFiles.mockResolvedValue({ files: [] })
+    apiMocks.topicApi.fetchFileBlob.mockResolvedValue(new Blob(['']))
+    apiMocks.topicApi.fileUrl.mockImplementation((topicId, relPath) => `/api/v1/nl2sql/topics/${topicId}/files/${relPath}`)
     apiMocks.taskApi.getTask.mockResolvedValue({ task_status: 'success' })
     apiMocks.taskApi.cancelTask.mockResolvedValue({ status: 'ok' })
   })
@@ -923,5 +929,126 @@ describe('NL2SqlChatV2 URL location', () => {
       desc: el.querySelector('.dac-option-desc')?.textContent,
     }))
     expect(rendered).toEqual(PERMISSION_MODE_OPTIONS.map(({ value, label, desc }) => ({ value, label, desc })))
+  })
+
+  it('shows only deliverables in the file panel and previews them through the SDK AttachmentPreview', async () => {
+    localStorage.removeItem('nl2sql.artifactsPanelOpen')
+    routeState.query = { agent_id: 'agent_default', topic_id: 'topic-1' }
+    apiMocks.topicApi.getTopicMessages.mockResolvedValue({
+      topic_id: 'topic-1',
+      page: 1,
+      page_size: 500,
+      order: 'asc',
+      total: 2,
+      items: [
+        {
+          message_id: 'u1',
+          topic_id: 'topic-1',
+          sender_type: 'user',
+          content: '帮我分析 [用户提及](scratch/user-note.py)',
+          created_at: '2026-05-30T02:00:00Z'
+        },
+        {
+          message_id: 'a1',
+          topic_id: 'topic-1',
+          sender_type: 'assistant',
+          content: '分析已完成，见 [分析报告](work/report.md)。代码样例 `[临时](scratch/tmp.py)`。',
+          created_at: '2026-05-30T02:01:00Z'
+        }
+      ]
+    })
+    apiMocks.topicApi.listFiles.mockResolvedValue({
+      files: [
+        { name: 'a.xlsx', rel_path: 'output/a.xlsx', size: 1024, kind: 'output' },
+        { name: 'b.csv', rel_path: 'uploads/b.csv', size: 512, kind: 'input' },
+        { name: 'tmp.py', rel_path: 'scratch/tmp.py', size: 256, kind: 'output' },
+        { name: 'user-note.py', rel_path: 'scratch/user-note.py', size: 128, kind: 'output' },
+        { name: 'report.md', rel_path: 'work/report.md', size: 300, kind: 'output' }
+      ]
+    })
+    const mdBlob = new Blob(['# 最终报告\n\n- 交付完成'], { type: 'text/markdown' })
+    if (typeof mdBlob.text !== 'function') {
+      mdBlob.text = async () => '# 最终报告\n\n- 交付完成'
+    }
+    apiMocks.topicApi.fetchFileBlob.mockResolvedValue(mdBlob)
+
+    const wrapper = mountChat()
+    await flushPromises()
+    await nextTick()
+
+    await wrapper.get('.v2-artifacts-toggle').trigger('click')
+    await flushPromises()
+    await nextTick()
+
+    const names = wrapper.findAll('.v2-artifact-name').map((node) => node.text())
+    expect(names).toEqual(['a.xlsx', 'b.csv', 'report.md'])
+    expect(names).not.toContain('tmp.py')
+    expect(names).not.toContain('user-note.py')
+
+    // Clicking a deliverable opens the SDK's shared AttachmentPreview (no duplicate light-DOM modal).
+    const reportRow = wrapper.findAll('.v2-artifact-file').find((row) => row.text().includes('report.md'))
+    await reportRow.trigger('click')
+    await vi.waitFor(() => {
+      const preview = conversation(wrapper).shadowRoot.querySelector('.dac-preview-markdown')
+      expect(preview).toBeTruthy()
+      expect(preview.querySelector('h1')?.textContent).toBe('最终报告')
+    })
+    expect(document.body.querySelector('.v2-artifact-modal')).toBeNull()
+    expect(apiMocks.topicApi.fetchFileBlob).toHaveBeenCalledWith('topic-1', 'work/report.md')
+    localStorage.removeItem('nl2sql.artifactsPanelOpen')
+  })
+
+  it('adds files linked by the answer of a run that just finished', async () => {
+    localStorage.removeItem('nl2sql.artifactsPanelOpen')
+    routeState.query = { agent_id: 'agent_default', topic_id: 'topic-1' }
+    apiMocks.topicApi.listFiles.mockResolvedValue({
+      files: [{ name: 'a.xlsx', rel_path: 'output/a.xlsx', size: 1024, kind: 'output' }]
+    })
+    const wrapper = mountChat()
+    await flushPromises()
+    await wrapper.get('.v2-artifacts-toggle').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('.v2-artifact-name').map((node) => node.text())).toEqual(['a.xlsx'])
+
+    const element = conversation(wrapper)
+    element.dispatchEvent(new CustomEvent('dataagent-run-change', { detail: { taskId: 'task-new', status: 'running' } }))
+    await flushPromises()
+    apiMocks.topicApi.getTopicMessages.mockResolvedValue({
+      topic_id: 'topic-1', page: 1, page_size: 4, order: 'desc', total: 1,
+      items: [{ message_id: 'a2', topic_id: 'topic-1', sender_type: 'assistant', content: '结果见 [明细](work/new.md)。', created_at: '2026-05-30T03:00:00Z' }]
+    })
+    apiMocks.topicApi.listFiles.mockResolvedValue({
+      files: [
+        { name: 'a.xlsx', rel_path: 'output/a.xlsx', size: 1024, kind: 'output' },
+        { name: 'new.md', rel_path: 'work/new.md', size: 64, kind: 'output' },
+        { name: 'tmp.py', rel_path: 'work/tmp.py', size: 32, kind: 'output' }
+      ]
+    })
+    element.dispatchEvent(new CustomEvent('dataagent-complete', { detail: { taskId: 'task-new', status: 'completed' } }))
+    await vi.waitFor(() => {
+      expect(wrapper.findAll('.v2-artifact-name').map((node) => node.text())).toEqual(['a.xlsx', 'new.md'])
+    })
+    expect(apiMocks.topicApi.getTopicMessages).toHaveBeenCalledWith('topic-1', { page: 1, page_size: 4, order: 'desc' })
+    localStorage.removeItem('nl2sql.artifactsPanelOpen')
+  })
+
+  it('shows empty state in the file panel when workspace only contains non-deliverable files', async () => {
+    localStorage.removeItem('nl2sql.artifactsPanelOpen')
+    routeState.query = { agent_id: 'agent_default', topic_id: 'topic-1' }
+    apiMocks.topicApi.listFiles.mockResolvedValue({
+      files: [{ name: 'tmp.py', rel_path: 'scratch/tmp.py', size: 256, kind: 'output' }]
+    })
+
+    const wrapper = mountChat()
+    await flushPromises()
+    await nextTick()
+
+    await wrapper.get('.v2-artifacts-toggle').trigger('click')
+    await flushPromises()
+    await nextTick()
+
+    expect(wrapper.findAll('.v2-artifact-file')).toHaveLength(0)
+    expect(wrapper.get('.v2-artifacts-empty').text()).toContain('暂无文件')
+    localStorage.removeItem('nl2sql.artifactsPanelOpen')
   })
 })

@@ -1,8 +1,11 @@
 const IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg'])
 const HTML_EXTENSIONS = new Set(['html', 'htm'])
+const MARKDOWN_EXTENSIONS = new Set(['md', 'markdown'])
+const CSV_EXTENSIONS = new Set(['csv'])
+const XLSX_EXTENSIONS = new Set(['xlsx'])
 // Shown as plain text, never in a frame: these are readable as-is, and giving
 // them a document context would only invite markup in them to be interpreted.
-const TEXT_EXTENSIONS = new Set(['txt', 'csv', 'json', 'md', 'log', 'yaml', 'yml'])
+const TEXT_EXTENSIONS = new Set(['txt', 'json', 'log', 'yaml', 'yml'])
 
 /**
  * How the SDK can show a file in place, or '' when it can only be downloaded.
@@ -15,9 +18,14 @@ const TEXT_EXTENSIONS = new Set(['txt', 'csv', 'json', 'md', 'log', 'yaml', 'yml
  * execute script in it. The same bytes in an `<iframe>` would.
  */
 export function previewKindFor(name) {
-  const extension = String(name || '').split('.').pop()?.toLowerCase() || ''
+  const base = String(name || '').split('/').pop() || ''
+  const dot = base.lastIndexOf('.')
+  const extension = dot > 0 ? base.slice(dot + 1).toLowerCase() : ''
   if (IMAGE_EXTENSIONS.has(extension)) return 'image'
   if (HTML_EXTENSIONS.has(extension)) return 'html'
+  if (MARKDOWN_EXTENSIONS.has(extension)) return 'markdown'
+  if (CSV_EXTENSIONS.has(extension)) return 'csv'
+  if (XLSX_EXTENSIONS.has(extension)) return 'xlsx'
   if (TEXT_EXTENSIONS.has(extension)) return 'text'
   return ''
 }

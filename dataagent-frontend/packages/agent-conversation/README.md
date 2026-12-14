@@ -234,6 +234,7 @@ Access methods via DOM reference (`ref` or `document.getElementById`):
 | `cancel()` | `() => Promise<void>` | Cancels the currently executing agent task. No-op if idle. |
 | `focus()` | `() => void` | Focuses the composer textarea. |
 | `focusMessage(messageId)` | `(messageId: string) => Promise<boolean>` | Scrolls one message into view and highlights it briefly. Returns `false` when that message is not in this conversation. Use this for deep links instead of querying the shadow root, which couples the host to internal markup. |
+| `previewFile(file)` | `(file: ConversationAttachment \| null) => boolean` | Opens the built-in preview overlay for a workspace file (or passes `null` to close it). Requires `transport.readFile`. |
 
 ### Optional Transport Capabilities
 
@@ -247,7 +248,7 @@ is rendered that would silently discard the user's action.
 | `setPermissionMode(mode)` | The permission picker persists the choice, rolling back if the call rejects | The picker still works; the mode only travels with each message |
 | `submitFeedback({ messageId, feedback })` | 👍 / 👎 appear under finished answers; applied optimistically and rolled back if the call rejects | No rating buttons |
 | `uploadFiles(files)` | The composer gets an attach button, upload state, and removable chips; references ride with the next message | No attach button |
-| `readFile(relPath)` | Attachments get **预览** and **下载**, and workspace links in Markdown, thinking blocks, attachment cards and tool exports download through this method so auth headers apply; images preview through a revoked object URL, HTML inside `sandbox=""`, text files as plain text | Attachments and workspace links stay plain `<a href>` links via `fileUrl` |
+| `readFile(relPath)` | Attachments get **预览** and **下载**, and workspace links in Markdown, thinking blocks, attachment cards and tool exports download through this method so auth headers apply; images preview through a revoked object URL, HTML inside `sandbox=""`, CSV/Excel (`.xlsx`) as tables (with sheet tabs and row cap), Markdown rendered with a source toggle, and other text files as plain text | Attachments and workspace links stay plain `<a href>` links via `fileUrl` |
 
 `uploadFiles` and message history use the same attachment shape:
 

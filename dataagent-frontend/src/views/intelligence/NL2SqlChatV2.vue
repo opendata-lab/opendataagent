@@ -275,7 +275,7 @@
       <el-scrollbar class="v2-artifacts-scroll">
         <div v-if="artifactsLoading" class="v2-artifacts-empty">加载中…</div>
         <div v-else-if="artifactsError" class="v2-artifacts-empty" role="alert">{{ artifactsError }}</div>
-        <div v-else-if="!artifacts.length" class="v2-artifacts-empty">暂无文件</div>
+        <div v-else-if="!deliverableArtifacts.length" class="v2-artifacts-empty">暂无文件</div>
         <div v-else class="v2-artifact-tree">
           <div
             v-for="row in artifactRows"
@@ -328,52 +328,11 @@
         </div>
       </el-scrollbar>
     </aside>
-
-    <!-- Preview modal: the sole preview surface, opened directly from either
-         the chat message attachment cards or the artifact tree panel. -->
-    <Teleport to="body">
-      <div
-        v-if="previewArtifact"
-        class="v2-artifact-modal"
-        @click.self="closeArtifactPreview"
-      >
-        <div class="v2-artifact-modal-card">
-          <div class="v2-artifact-modal-head">
-            <span class="v2-artifact-modal-name" :title="previewArtifact.name">{{ previewArtifact.name }}</span>
-            <span class="v2-artifact-modal-actions">
-              <a class="v2-artifact-dl-link" href="#" @click.prevent="downloadArtifact(previewArtifact)">下载</a>
-              <button type="button" class="v2-artifact-modal-close" title="关闭" @click="closeArtifactPreview">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><line x1="6" y1="6" x2="18" y2="18" /><line x1="18" y1="6" x2="6" y2="18" /></svg>
-              </button>
-            </span>
-          </div>
-          <div class="v2-artifact-modal-body">
-            <div v-if="previewLoading" class="v2-artifact-empty">正在加载预览…</div>
-            <div v-else-if="previewError" class="v2-artifact-empty" role="alert">{{ previewError }}</div>
-            <iframe
-              v-else-if="isHtmlArtifact(previewArtifact)"
-              class="v2-artifact-modal-frame"
-              sandbox=""
-              referrerpolicy="no-referrer"
-              :srcdoc="previewText"
-            ></iframe>
-            <img
-              v-else-if="isImageArtifact(previewArtifact) && previewImageUrl"
-              class="v2-artifact-modal-img"
-              :src="previewImageUrl"
-              :alt="previewArtifact.name"
-            />
-            <pre v-else-if="isTextArtifact(previewArtifact)" class="v2-artifact-modal-text">{{ previewText }}</pre>
-            <div v-else class="v2-artifact-empty">该文件不支持预览，请下载查看。</div>
-          </div>
-        </div>
-      </div>
-    </Teleport>
   </div>
 </template>
 
 <script setup>
-import { computed, h, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, h, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { MoreFilled } from '@element-plus/icons-vue'
@@ -389,6 +348,7 @@ import { normalizeTopic } from './chatMessage'
 import { TOPIC_SOURCE_LABELS } from './topicHelpers.js'
 import { PERMISSION_MODE_OPTIONS } from './permissionModes'
 import { createNl2SqlAuditTransport, createNl2SqlTransport } from './nl2sqlTransport'
+import { extractLinkedWorkspacePaths, filterDeliverableFiles } from './deliverableFiles'
 import AgentSelector from './AgentSelector.vue'
 import ChatMcpConfigDialog from './ChatMcpConfigDialog.vue'
 import { buildCommands } from '@opendataagent/agent-conversation'
@@ -1090,9 +1050,19 @@ const conversationComposerConfig = computed(() => ({
 }))
 
 function conversationTransportFactory(topicId) {
-  return isTopicReadonly(topicId)
+  const transport = isTopicReadonly(topicId)
     ? createNl2SqlAuditTransport(dataagentApi, topicId)
     : createNl2SqlTransport(api, topicId, { getAgentId: () => agentSelectValue.value })
+  return {
+    ...transport,
+    async loadConversation() {
+      const snapshot = await transport.loadConversation()
+      if (topicId === activeTopicId.value) {
+        linkedWorkspacePaths.value = extractLinkedWorkspacePaths(snapshot?.messages)
+      }
+      return snapshot
+    },
+  }
 }
 
 async function resolveConversationEndpoint(context = {}) {
@@ -1159,12 +1129,14 @@ function handleConversationReady() {
 const ARTIFACTS_PREF_KEY = 'nl2sql.artifactsPanelOpen'
 const artifactsPanelOpen = ref(readArtifactsPref())
 const artifacts = ref([])
+const linkedWorkspacePaths = ref(new Set())
+const deliverableArtifacts = computed(() => filterDeliverableFiles(artifacts.value, linkedWorkspacePaths.value))
 const collapsedArtifactDirs = ref(new Set())
-// Nested tree built from each file's rel_path segments; root-level files
-// (no '/') stay as depth-0 leaves rather than a synthetic '/' folder.
+// Nested tree built from each deliverable file's rel_path segments; root-level
+// files (no '/') stay as depth-0 leaves rather than a synthetic '/' folder.
 const artifactTree = computed(() => {
   const root = { children: new Map() }
-  for (const file of artifacts.value) {
+  for (const file of deliverableArtifacts.value) {
     const parts = String(file.rel_path || '').split('/')
     let node = root
     let path = ''
@@ -1211,13 +1183,7 @@ function toggleArtifactDir(path) {
 }
 const artifactsLoading = ref(false)
 const artifactsError = ref('')
-const previewArtifact = ref(null)
-const previewLoading = ref(false)
-const previewText = ref('')
-const previewError = ref('')
-const previewImageUrl = ref('')
 let artifactListSequence = 0
-let previewSequence = 0
 
 function readArtifactsPref() {
   try { return localStorage.getItem(ARTIFACTS_PREF_KEY) === '1' } catch (_e) { return false }
@@ -1277,54 +1243,17 @@ function downloadArtifact(file) {
   return downloadArtifactBlob(file?.rel_path, file?.name)
 }
 
-function isHtmlArtifact(file) {
-  return /text\/html/.test(file?.content_type || '') || /\.html?$/i.test(file?.name || '')
-}
-function isImageArtifact(file) {
-  return /^image\//.test(file?.content_type || '') || /\.(png|jpe?g|gif|svg|webp)$/i.test(file?.name || '')
-}
-function isTextArtifact(file) {
-  return /^text\/|application\/json|csv/.test(file?.content_type || '') || /\.(txt|csv|json|md|log|yaml|yml)$/i.test(file?.name || '')
-}
-async function openArtifact(file) {
-  const seq = ++previewSequence
-  const topicId = activeTopicId.value
-  previewArtifact.value = file
-  previewLoading.value = false
-  previewText.value = ''
-  previewError.value = ''
-  releasePreviewImage()
-  const image = isImageArtifact(file)
-  if (!topicId || !(image || isHtmlArtifact(file) || isTextArtifact(file))) return
-  previewLoading.value = true
-  try {
-    const blob = await readArtifactBlob(topicId, file.rel_path)
-    if (image) {
-      if (seq !== previewSequence) return
-      previewImageUrl.value = URL.createObjectURL(blob)
-    } else {
-      const content = await blob.text()
-      if (seq === previewSequence) previewText.value = content
-    }
-  } catch (error) {
-    if (seq === previewSequence) previewError.value = String(error?.message || '加载失败')
-  } finally {
-    if (seq === previewSequence) previewLoading.value = false
-  }
-}
-function releasePreviewImage() {
-  if (previewImageUrl.value) {
-    URL.revokeObjectURL(previewImageUrl.value)
-    previewImageUrl.value = ''
-  }
+function openArtifact(file) {
+  if (!activeTopicId.value || !file) return
+  conversationRef.value?.previewFile?.({
+    name: file.name,
+    relPath: file.rel_path,
+    mediaType: file.content_type,
+    size: file.size,
+  })
 }
 function closeArtifactPreview() {
-  ++previewSequence
-  previewArtifact.value = null
-  previewLoading.value = false
-  previewText.value = ''
-  previewError.value = ''
-  releasePreviewImage()
+  conversationRef.value?.previewFile?.(null)
 }
 
 function formatBytes(size) {
@@ -1337,14 +1266,31 @@ function formatBytes(size) {
 // Refresh artifacts when a run finishes (new files may have been generated) and
 // reset the panel when switching conversations.
 watch(isStreaming, (now, prev) => {
-  if (prev && !now && artifactsPanelOpen.value) refreshArtifacts()
+  if (!prev || now) return
+  addLinksFromLatestAnswers()
+  if (artifactsPanelOpen.value) refreshArtifacts()
 })
+
+// The streamed answer is not re-read through loadConversation, so pick up the
+// files it links from the latest stored messages once the run ends.
+async function addLinksFromLatestAnswers() {
+  const topicId = activeTopicId.value
+  if (!topicId || isTopicReadonly(topicId)) return
+  try {
+    const page = await topicApi.getTopicMessages(topicId, { page: 1, page_size: 4, order: 'desc' })
+    if (topicId !== activeTopicId.value) return
+    const linked = extractLinkedWorkspacePaths(Array.isArray(page?.items) ? page.items : [])
+    if (linked.size) linkedWorkspacePaths.value = new Set([...linkedWorkspacePaths.value, ...linked])
+  } catch {
+    // Links from earlier loads stay; output/ and uploads/ files are listed regardless.
+  }
+}
 watch(activeTopicId, () => {
   closeArtifactPreview()
   artifacts.value = []
+  linkedWorkspacePaths.value = new Set()
   if (artifactsPanelOpen.value) refreshArtifacts()
 })
-onBeforeUnmount(closeArtifactPreview)
 
 // Following the stream and resizing the composer now belong to the element:
 // it owns the scroll container and the textarea, so the shell has nothing to
@@ -1562,43 +1508,6 @@ watch(
   background: transparent; color: #6B7280; cursor: pointer;
 }
 .v2-artifact-row-btn:hover { background: #E6EAF0; color: #111827; }
-.v2-artifact-dl-link { font-size: 13px; color: #4F46E5; text-decoration: none; }
-
-/* ── Artifact preview (modal) ─────────────────────────────────────────────── */
-.v2-artifact-modal {
-  position: fixed; inset: 0; z-index: 3000;
-  display: flex; align-items: center; justify-content: center;
-  padding: 24px; background: rgba(15, 23, 42, 0.45);
-}
-.v2-artifact-modal-card {
-  display: flex; flex-direction: column;
-  width: min(1200px, 92vw); height: min(88vh, 100%);
-  background: #fff; border-radius: 14px; overflow: hidden;
-  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.3);
-}
-.v2-artifact-modal-head {
-  flex: none; display: flex; align-items: center; gap: 12px;
-  padding: 12px 16px; border-bottom: 1px solid #EDF0F4;
-}
-.v2-artifact-modal-name {
-  flex: 1; min-width: 0; font-size: 14px; font-weight: 600; color: #1F2937;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-.v2-artifact-modal-actions { display: flex; align-items: center; gap: 12px; }
-.v2-artifact-modal-close {
-  display: inline-flex; align-items: center; justify-content: center;
-  width: 28px; height: 28px; border: none; border-radius: 8px;
-  background: #F2F4F7; color: #6B7280; cursor: pointer;
-}
-.v2-artifact-modal-close:hover { background: #E6EAF0; color: #111827; }
-.v2-artifact-modal-body { flex: 1; min-height: 0; overflow: auto; background: #fff; }
-.v2-artifact-modal-frame { width: 100%; height: 100%; border: none; background: #fff; }
-.v2-artifact-modal-img { display: block; max-width: 100%; margin: 0 auto; }
-.v2-artifact-modal-text {
-  margin: 0; padding: 16px 18px; font-size: 13px; line-height: 1.6;
-  white-space: pre-wrap; word-break: break-word;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-}
 
 /* ── Message attachments (generated files: preview + download) ───────────── */
 .v2-msg-attachments { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
