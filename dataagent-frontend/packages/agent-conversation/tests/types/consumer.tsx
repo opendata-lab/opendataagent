@@ -48,6 +48,8 @@ export function Consumer({ endpoint }: { endpoint: string }) {
     void el.cancel()
     void el.reload()
     el.focus()
+    el.previewFile({ name: 'report.xlsx', relPath: 'output/report.xlsx' })
+    el.previewFile(null)
   }, [endpoint])
 
   return (

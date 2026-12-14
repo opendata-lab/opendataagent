@@ -257,7 +257,8 @@ export interface ConversationTransport {
    * Optional. When absent attachments stay download-only links.
    *
    * Supplying it lets the SDK preview an attachment in place: images through a
-   * revoked object URL, HTML inside a sandboxed iframe. It returns bytes rather
+   * revoked object URL, HTML inside a sandboxed iframe, CSV/Excel (.xlsx) as
+   * tables, and Markdown rendered with a source toggle. It returns bytes rather
    * than a URL so the host keeps control of authentication.
    */
   readFile?(relPath: string): Promise<Blob>
@@ -344,6 +345,12 @@ export interface AgentConversationElement extends HTMLElement {
    * the shadow root, which couples the host to internal markup.
    */
   focusMessage(messageId: string): Promise<boolean>
+  /**
+   * Open the built-in preview overlay for a workspace file (or pass `null` to
+   * close it). Requires the transport to implement `readFile`; returns false
+   * when preview is unavailable or the file descriptor is empty.
+   */
+  previewFile(file: ConversationAttachment | null): boolean
 }
 
 /**

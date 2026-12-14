@@ -27,6 +27,14 @@ const manualChunks = (id) => {
     return 'vendor-echarts'
   }
 
+  if (
+    id.includes('/node_modules/read-excel-file/') ||
+    id.includes('/node_modules/fflate/') ||
+    id.includes('/node_modules/saxen/')
+  ) {
+    return 'vendor-xlsx'
+  }
+
   if (id.includes('/node_modules/dayjs/') || id.includes('/node_modules/axios/') || id.includes('/node_modules/marked/')) {
     return 'vendor-utils'
   }

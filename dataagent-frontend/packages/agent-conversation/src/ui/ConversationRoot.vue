@@ -13,7 +13,7 @@
       @answer="onAnswer"
       @retry="(message) => conversation.retry(message, { settings, clearDraft: false, source: 'retry' }, send)"
       @feedback="({ message, value }) => conversation.submitFeedback(message, value)"
-      @preview="(file) => { previewFile = file }"
+      @preview="(file) => { activePreviewFile = file }"
       @download="downloadFile"
       @copied="(detail) => emit({ name: 'message-copied', detail })"
       @copy-error="() => emit({ name: 'error', detail: { code: 'COPY_FAILED', message: '复制失败，请手动复制' } })"
@@ -22,10 +22,10 @@
     </MessageList>
 
     <AttachmentPreview
-      v-if="previewFile && canPreviewFiles"
-      :file="previewFile"
+      v-if="activePreviewFile && canPreviewFiles"
+      :file="activePreviewFile"
       :read-file="endpointApi.transport.value.readFile"
-      @close="previewFile = null"
+      @close="activePreviewFile = null"
     />
 
     <!-- Openers the host supplies, offered only while there is nothing to read.
@@ -123,7 +123,7 @@ let disposed = false
 const composerRef = ref(null)
 const composerUploading = computed(() => Boolean(composerRef.value?.uploading))
 const messageListRef = ref(null)
-const previewFile = ref(null)
+const activePreviewFile = ref(null)
 const host = useHost()
 let settings = {}
 
@@ -145,7 +145,7 @@ const endpointApi = useEndpoint({
   endpointResolver: toRef(props, 'endpointResolver'),
   transportFactory: toRef(props, 'transportFactory'),
   onReset: (reason) => {
-    previewFile.value = null
+    activePreviewFile.value = null
     // Files staged for a message belong to the conversation they were staged
     // in. Keep them on lazy creation ('resolve'), because the upload itself
     // may have triggered the creation.
@@ -466,12 +466,26 @@ if (endpointApi.ready.value && props.active) conversation.load()
 
 onBeforeUnmount(() => { disposed = true; conversation.stopStream() })
 
+const openPreviewFile = (file) => {
+  if (file === null) {
+    activePreviewFile.value = null
+    return true
+  }
+  if (!canPreviewFiles.value || !file) return false
+  const relPath = String(file.relPath || file.rel_path || '')
+  const name = String(file.name || relPath.split('/').pop() || '')
+  if (!relPath && !name) return false
+  activePreviewFile.value = { ...file, name, relPath }
+  return true
+}
+
 defineExpose({
   reload: () => endpointApi.reload(),
   sendMessage: (content, options) => send(content, { source: 'api', ...(options || {}) }),
   cancel: () => conversation.cancel(),
   focus: () => composerRef.value?.focus(),
   focusMessage: (messageId) => messageListRef.value?.focusMessage(messageId),
+  previewFile: openPreviewFile,
   getValue: () => conversation.draft.value,
   setValue: (value) => onDraft(String(value ?? ''))
 })

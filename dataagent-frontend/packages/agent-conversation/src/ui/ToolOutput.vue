@@ -573,17 +573,29 @@ const resultTableMeta = computed(() => ({
   notice: outputPayload.value.notice
 }))
 
-// sql_export 的 file_path 是工作区绝对路径；文件服务接口只认相对路径，
-// 因此从 output/ 或 uploads/ 起截取。
+// sql_export 的 file_path 可能是工作区相对路径或工作区绝对路径（如 /mnt/workspace/...、
+// /dataagent_runtime/<id>/workspace/...、/workspace/<id>/output/...）。文件服务只认
+// 合法的工作区相对路径，拒绝父目录穿越、隐藏段和非工作区宿主绝对路径。
+const sanitizeExportRelPath = (candidate) => {
+  const cleaned = String(candidate || '').trim().replace(/\\/g, '/').replace(/^(\.\/)+/, '')
+  if (!cleaned || cleaned.startsWith('/') || /^[a-z][a-z0-9+.-]*:/i.test(cleaned)) return ''
+  const parts = cleaned.split('/').filter((seg) => seg && seg !== '.')
+  if (!parts.length) return ''
+  if (parts.some((seg) => seg === '..' || seg.startsWith('.'))) return ''
+  return parts.join('/')
+}
+
 const exportFileRelPath = computed(() => {
   if (kind.value !== 'sql_export') return ''
-  const filePath = String(outputPayload.value.file_path || '').trim()
-  if (!filePath) return ''
+  const filePath = String(outputPayload.value.file_path || '').trim().replace(/\\/g, '/')
+  if (!filePath || /^[a-z][a-z0-9+.-]*:/i.test(filePath)) return ''
+  if (!filePath.startsWith('/')) return sanitizeExportRelPath(filePath)
   for (const root of ['output/', 'uploads/']) {
     const index = filePath.lastIndexOf(`/${root}`)
-    if (index >= 0) return filePath.slice(index + 1)
-    if (filePath.startsWith(root)) return filePath
+    if (index >= 0) return sanitizeExportRelPath(filePath.slice(index + 1))
   }
+  const wsIndex = filePath.lastIndexOf('/workspace/')
+  if (wsIndex >= 0) return sanitizeExportRelPath(filePath.slice(wsIndex + '/workspace/'.length))
   return ''
 })
 const exportFileUrl = computed(() => {
