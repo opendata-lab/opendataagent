@@ -57,6 +57,22 @@ widget 会话按宿主上报的用户名绑定同名账号，所以就是宿主�
 
 topic 文件位于宿主机 `DATAAGENT_HOST_ROOT/<topic_id>/`；workspace 供上传和产物使用，results 保存未经预览截断的原始 JSON/文本，沙箱只读路径为 `/mnt/results`。具体 MCP 写操作批准绑定服务、工具和原参数，只领取一次；结果未知时中止并等待核查，不自动重放。
 
+## 前端图表渲染边界
+
+图表由内置 `chart-visualization` 技能的 `build_chart_spec.py` 生成 `chart_spec` 契约 JSON，前端会话组件（`dataagent-frontend/packages/agent-conversation/src/core/chartSpec.js` 与 `ChartSpecView.vue`）按以下边界校验并渲染：
+
+- 前端是唯一图表渲染器；后端和脚本不生成 PNG、SVG 或静态图片 URL。
+- `table` 必须显式提供 `columns`。
+- `bar` / `line` / `area` / `scatter` / `combo` / `radar` 必须显式提供 `x_field` 和 `series`。
+- `pie` / `funnel` 必须且只能提供 1 个 `series`。
+- `gauge` 必须且只能提供 1 个 `series`，`x_field` 可选（取首行单值）。
+- `combo` 的 `series[].axis` 取 `left`/`right`，`series[].type` 取 `bar`/`line`。
+- `scatter` 的 `x_field` 必须是数值字段。
+- `dataset` 顺序由技能决定，前端按原顺序渲染。
+- 数值为 `null` 时前端画成断点，不当作 0。
+- 系列超过 3 个时图例移到底部并可滚动；调色板 12 色，与系列上限一致。
+- `version` 当前固定为 `1`。
+
 ## 相关文档
 
 - [会话 API](api.md)

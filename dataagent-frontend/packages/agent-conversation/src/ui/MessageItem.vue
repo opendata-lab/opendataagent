@@ -200,12 +200,12 @@ const shownEntries = computed(() => (
 ))
 const foldedCharts = computed(() => {
   if (!collapsible.value || processOpen.value) return []
-  const conclusion = blockEntries.value.slice(splitAt.value)
-  if (conclusion.some(({ block }) => extractChartSpecsFromText(block.content).length)) return []
-  return blockEntries.value.slice(0, splitAt.value)
-    .filter(({ block }) => block.type === 'tool_use')
-    .map(({ block, key }) => ({ key, spec: extractChartSpec(toolFor(block).output) }))
-    .filter((chart) => chart.spec)
+  if (shownEntries.value.some(({ block }) => extractChartSpecsFromText(block.content).length)) return []
+  return blockEntries.value.slice(0, splitAt.value).flatMap(({ block, key }) => {
+    if (block.type !== 'tool_use') return []
+    const spec = extractChartSpec(block.output)
+    return spec && !spec.error ? [{ key, spec }] : []
+  })
 })
 const workedLabel = computed(() => (
   formatWorkedDuration(props.message.createdAt, props.message.finishedAt) || '查看工作过程'

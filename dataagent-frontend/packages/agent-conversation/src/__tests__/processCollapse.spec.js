@@ -141,4 +141,25 @@ describe('MessageItem process collapse', () => {
     await nextTick()
     expect(both.findAll('.dac-folded-chart')).toHaveLength(0)
   })
+
+  it('promotes only successful tool charts when folded and keeps failed chart errors inside expanded process', async () => {
+    const failedSpec = { kind: 'chart_spec', version: 1, chart_type: '', dataset: [], series: [], error: '输入中缺少 rows' }
+    const okSpec = { kind: 'chart_spec', version: 1, chart_type: 'bar', title: '发布次数', x_field: 'd',
+      series: [{ name: 'n', field: 'n', type: 'bar' }], dataset: [{ d: '12-01', n: 3 }, { d: '12-02', n: 5 }], error: null }
+    const failedTool = { type: 'tool_use', tool_id: 'c-fail', tool_name: 'bash', input: { command: 'build_chart_spec.py' },
+      output: [{ type: 'text', text: JSON.stringify(failedSpec) }] }
+    const okTool = { type: 'tool_use', tool_id: 'c-ok', tool_name: 'bash', input: { command: 'build_chart_spec.py' },
+      output: [{ type: 'text', text: JSON.stringify(okSpec) }] }
+
+    const wrapper = mountItem(answer({ blocks: [BLOCKS[0], failedTool, okTool, BLOCKS[2]] }))
+    await nextTick()
+    const folded = wrapper.findAll('.dac-folded-chart')
+    expect(folded).toHaveLength(1)
+    expect(folded[0].find('.chart-spec-canvas').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('输入中缺少 rows')
+
+    await wrapper.find('.dac-process-toggle').trigger('click')
+    expect(wrapper.findAll('.dac-folded-chart')).toHaveLength(0)
+    expect(wrapper.text()).toContain('输入中缺少 rows')
+  })
 })
