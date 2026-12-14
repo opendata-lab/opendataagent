@@ -52,11 +52,7 @@ tools: [bash, read]
 
 ## 硬规则
 
-- 必须通过 bash 工具实际调用脚本。不得凭记忆把契约 JSON 写进回答，也不得用 ASCII 或 Unicode 字符模拟图表。
-- 回答中出现的 `chart_spec` JSON 只能是本轮脚本实际运行后 stdout 的原样内容，不加标签、不加代码块包裹。
-- 严禁手写 `<chart_spec>` / `</chart_spec>` 标签、` ```chart ` 代码块，或 `type=bar` 之类自创的图表配置块。
-- 严禁用 Markdown 图片语法（`![](...)`）、图片链接、`chart_spec://`、`sandbox:`、`attachment:`
-  等伪 URL 渲染图表。脚本从不生成图片，前端是唯一渲染器，写出图片链接只会让用户看到裂图。
+- 图表只能通过 bash 实际运行脚本产出，前端会自动显示脚本的结果；不要在回答里用任何方式自己画图（手写 JSON、标签、代码块、图片链接、伪 URL 或字符画）。
 - 图表必须基于真实且完整的数据构建，不得捏造、抽样或只截取前 N 个数据点。
   数据已被 `has_more`、`truncated_by_size` 或 `result_truncated` 标记为不完整时不得出图，
   应先把取数收敛到完整有界的结果。
