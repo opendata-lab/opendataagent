@@ -998,6 +998,40 @@ describe('NL2SqlChatV2 URL location', () => {
     localStorage.removeItem('nl2sql.artifactsPanelOpen')
   })
 
+  it('adds files linked by the answer of a run that just finished', async () => {
+    localStorage.removeItem('nl2sql.artifactsPanelOpen')
+    routeState.query = { agent_id: 'agent_default', topic_id: 'topic-1' }
+    apiMocks.topicApi.listFiles.mockResolvedValue({
+      files: [{ name: 'a.xlsx', rel_path: 'output/a.xlsx', size: 1024, kind: 'output' }]
+    })
+    const wrapper = mountChat()
+    await flushPromises()
+    await wrapper.get('.v2-artifacts-toggle').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('.v2-artifact-name').map((node) => node.text())).toEqual(['a.xlsx'])
+
+    const element = conversation(wrapper)
+    element.dispatchEvent(new CustomEvent('dataagent-run-change', { detail: { taskId: 'task-new', status: 'running' } }))
+    await flushPromises()
+    apiMocks.topicApi.getTopicMessages.mockResolvedValue({
+      topic_id: 'topic-1', page: 1, page_size: 4, order: 'desc', total: 1,
+      items: [{ message_id: 'a2', topic_id: 'topic-1', sender_type: 'assistant', content: '结果见 [明细](work/new.md)。', created_at: '2026-05-30T03:00:00Z' }]
+    })
+    apiMocks.topicApi.listFiles.mockResolvedValue({
+      files: [
+        { name: 'a.xlsx', rel_path: 'output/a.xlsx', size: 1024, kind: 'output' },
+        { name: 'new.md', rel_path: 'work/new.md', size: 64, kind: 'output' },
+        { name: 'tmp.py', rel_path: 'work/tmp.py', size: 32, kind: 'output' }
+      ]
+    })
+    element.dispatchEvent(new CustomEvent('dataagent-complete', { detail: { taskId: 'task-new', status: 'completed' } }))
+    await vi.waitFor(() => {
+      expect(wrapper.findAll('.v2-artifact-name').map((node) => node.text())).toEqual(['a.xlsx', 'new.md'])
+    })
+    expect(apiMocks.topicApi.getTopicMessages).toHaveBeenCalledWith('topic-1', { page: 1, page_size: 4, order: 'desc' })
+    localStorage.removeItem('nl2sql.artifactsPanelOpen')
+  })
+
   it('shows empty state in the file panel when workspace only contains non-deliverable files', async () => {
     localStorage.removeItem('nl2sql.artifactsPanelOpen')
     routeState.query = { agent_id: 'agent_default', topic_id: 'topic-1' }

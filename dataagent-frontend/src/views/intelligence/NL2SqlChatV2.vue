@@ -1266,8 +1266,25 @@ function formatBytes(size) {
 // Refresh artifacts when a run finishes (new files may have been generated) and
 // reset the panel when switching conversations.
 watch(isStreaming, (now, prev) => {
-  if (prev && !now && artifactsPanelOpen.value) refreshArtifacts()
+  if (!prev || now) return
+  addLinksFromLatestAnswers()
+  if (artifactsPanelOpen.value) refreshArtifacts()
 })
+
+// The streamed answer is not re-read through loadConversation, so pick up the
+// files it links from the latest stored messages once the run ends.
+async function addLinksFromLatestAnswers() {
+  const topicId = activeTopicId.value
+  if (!topicId || isTopicReadonly(topicId)) return
+  try {
+    const page = await topicApi.getTopicMessages(topicId, { page: 1, page_size: 4, order: 'desc' })
+    if (topicId !== activeTopicId.value) return
+    const linked = extractLinkedWorkspacePaths(Array.isArray(page?.items) ? page.items : [])
+    if (linked.size) linkedWorkspacePaths.value = new Set([...linkedWorkspacePaths.value, ...linked])
+  } catch {
+    // Links from earlier loads stay; output/ and uploads/ files are listed regardless.
+  }
+}
 watch(activeTopicId, () => {
   closeArtifactPreview()
   artifacts.value = []
