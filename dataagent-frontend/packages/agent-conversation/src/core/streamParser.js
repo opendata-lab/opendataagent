@@ -18,6 +18,28 @@ import { reducePiEvent } from './agentEvents/reducer.js'
 
 const SKILL_LAUNCH_OUTPUT_RE = /^Launching skill(?::\s*(.+))?$/i
 
+export const DEFAULT_ACTIVITY_LABEL = '正在处理…'
+
+const STARTUP_PHASE_LABELS = Object.freeze({
+  preparing: '正在准备环境…',
+  connecting: '正在连接工具…',
+  thinking: '正在思考…',
+})
+
+/**
+ * Activity copy while a streaming turn has produced no content yet.
+ * Priority: retry notice > compaction notice > non-default host label > startup phase > default label.
+ */
+export function resolveInitialActivityLabel(state, activityLabel = DEFAULT_ACTIVITY_LABEL) {
+  if (state?.retryText) return state.retryText
+  if (state?.compactionText) return state.compactionText
+  if (activityLabel && activityLabel !== DEFAULT_ACTIVITY_LABEL) return activityLabel
+  const phase = state && Object.prototype.hasOwnProperty.call(state, 'startupPhase')
+    ? state.startupPhase
+    : 'preparing'
+  return STARTUP_PHASE_LABELS[phase] || activityLabel || DEFAULT_ACTIVITY_LABEL
+}
+
 /**
  * Create a fresh chat state for one assistant message.
  * One state object maps to one user question + all AI reply turns.
@@ -38,6 +60,8 @@ export function createChatState() {
     retryText: '',
     /** Context compaction notice while earlier messages are being summarized. */
     compactionText: '',
+    /** Startup phase before the first block: 'preparing' | 'connecting' | 'thinking' | '' */
+    startupPhase: 'preparing',
   }
 }
 
@@ -70,10 +94,13 @@ export function processV2Record(state, record) {
     _handleQuestionAnswer(state, record.data || {})
   } else if (record.record_type === 'done') {
     state.status = (record.data || {}).is_error ? 'error' : 'done'
+    state.startupPhase = ''
   } else if (record.record_type === 'error') {
     state.status = 'error'
     state.errorText = String((record.data || {}).message || '未知错误')
+    state.startupPhase = ''
   }
+  if (state.blocks.length) state.startupPhase = ''
 }
 
 function _handlePermissionRequest(state, data) {
@@ -169,6 +196,7 @@ function _handleStreamEvent(state, evt) {
 
   if (etype === 'message_start') {
     state.status = 'streaming'
+    if (!state.blocks.length) state.startupPhase = 'thinking'
     state.turns.push({ turnIndex: state.turns.length, blocks: [], status: 'streaming' })
     return
   }

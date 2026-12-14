@@ -276,7 +276,10 @@ export function buildV2StateFromStoredBlocks(item) {
   }
   // Do not invent an empty turn before the first streamed message_start:
   // that would offset every live coordinate from its eventual record replay.
-  if (turn.blocks.length) v2state.turns.push(turn)
+  if (turn.blocks.length) {
+    v2state.turns.push(turn)
+    v2state.startupPhase = ''
+  }
   // A failed run persists status === 'error' (+ error). Surface it through
   // _v2state so the error card renders on reload, not just during live streaming.
   if (['error', 'failed'].includes(String(item?.status || ''))) {

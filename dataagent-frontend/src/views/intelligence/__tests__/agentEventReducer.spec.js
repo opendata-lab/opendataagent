@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { createChatState, processV2Record } from '../v2StreamParser'
 import { AgentEventType } from '../../../../packages/agent-conversation/src/core/agentEvents/reducer.js'
+import { DEFAULT_ACTIVITY_LABEL, resolveInitialActivityLabel } from '../../../../packages/agent-conversation/src/core/streamParser.js'
 
 // Behaviours specific to the Pi data plane that the shared projection fixture
 // does not cover. The fixture pins the SDK/Pi equivalence; this pins the parts
@@ -249,6 +250,35 @@ describe('Pi agent event reducer', () => {
     expect(state.turns[0].blocks[0].status).toBe('done')
     expect(state.turns[1].status).toBe('streaming')
     expect(state.turns[1].blocks[0].status).toBe('streaming')
+  })
+
+  it('tracks startup phase across queued -> run.started -> turn.started -> first content and respects priority', () => {
+    const state = createChatState()
+    expect(state.startupPhase).toBe('preparing')
+    expect(resolveInitialActivityLabel(state)).toBe('正在准备环境…')
+    expect(resolveInitialActivityLabel(state, DEFAULT_ACTIVITY_LABEL)).toBe('正在准备环境…')
+    expect(resolveInitialActivityLabel(state, '正在推断本体…')).toBe('正在推断本体…')
+
+    processV2Record(state, piEvent(AgentEventType.RUN_STARTED))
+    expect(state.startupPhase).toBe('connecting')
+    expect(resolveInitialActivityLabel(state)).toBe('正在连接工具…')
+    expect(resolveInitialActivityLabel(state, '正在推断本体…')).toBe('正在推断本体…')
+
+    processV2Record(state, piEvent(AgentEventType.RUN_RETRYING, { attempt: 1, max_attempts: 3 }))
+    expect(resolveInitialActivityLabel(state)).toContain('正在重试（1/3）')
+    expect(resolveInitialActivityLabel(state, '正在推断本体…')).toContain('正在重试（1/3）')
+
+    processV2Record(state, piEvent(AgentEventType.CONTEXT_COMPACTION_STARTED, { reason: 'threshold' }))
+    expect(resolveInitialActivityLabel(state)).toBe('正在压缩会话…')
+
+    processV2Record(state, piEvent(AgentEventType.TURN_STARTED, { turn_id: 'turn-1' }))
+    expect(state.startupPhase).toBe('thinking')
+    expect(resolveInitialActivityLabel(state)).toBe('正在思考…')
+
+    processV2Record(state, piEvent(AgentEventType.CONTENT_DELTA, {
+      turn_id: 'turn-1', content_id: 'c-0', kind: 'answer', delta: 'hello'
+    }))
+    expect(state.startupPhase).toBe('')
   })
 
   it('records usage', () => {

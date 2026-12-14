@@ -707,7 +707,13 @@ watch(() => traceKind.value === 'shell' && ['pending', 'streaming'].includes(pro
   statusTimer = running ? setInterval(() => { nowTick.value = Date.now() }, 1000) : 0
 }, { immediate: true })
 
-watch(() => toolInstanceKey.value, () => { panelOpen.value = false })
+watch(() => toolInstanceKey.value, () => { panelOpen.value = hasError.value })
+
+// Failed tool calls auto-expand so the user sees the error detail immediately,
+// while successful steps stay closed and the user can still collapse a failed one.
+watch(hasError, (failed) => {
+  if (failed) panelOpen.value = true
+}, { immediate: true })
 
 onBeforeUnmount(() => {
   if (statusTimer && typeof window !== 'undefined') {

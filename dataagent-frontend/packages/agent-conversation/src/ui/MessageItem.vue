@@ -113,7 +113,7 @@
            conversation shows an empty bubble for however long the agent
            spends before its first token, which reads as a stall. -->
       <p v-else-if="isStreaming(message)" class="dac-activity" part="activity">
-        <span class="dac-activity-dot" aria-hidden="true" />{{ message._v2state?.retryText || message._v2state?.compactionText || activityLabel }}
+        <span class="dac-activity-dot" aria-hidden="true" />{{ initialActivityText }}
       </p>
 
       <div v-else class="dac-bubble" part="bubble assistant-bubble">
@@ -159,8 +159,8 @@
 import { computed, ref } from 'vue'
 import { extractErrorText } from '../core/message.js'
 import { blocksOf } from '../core/blockPresentation.js'
-import { conclusionStart, formatWorkedDuration, isCompletedAnswer } from '../core/processCollapse.js'
-import { blockToToolProp } from '../core/streamParser.js'
+import { conclusionStart, countProcessSteps, formatProcessSummary, isCardToolBlock, isCompletedAnswer } from '../core/processCollapse.js'
+import { DEFAULT_ACTIVITY_LABEL, blockToToolProp, resolveInitialActivityLabel } from '../core/streamParser.js'
 import { extractChartSpec, extractChartSpecsFromText } from '../core/chartSpec.js'
 import MarkdownText from './MarkdownText.vue'
 import ChartSpecView from './ChartSpecView.vue'
@@ -182,7 +182,7 @@ const props = defineProps({
   /** Hosts that surface generated files elsewhere turn the cards off. */
   showAttachments: { type: Boolean, default: true },
   /** Shown while an open turn has produced nothing yet. */
-  activityLabel: { type: String, default: '正在处理…' },
+  activityLabel: { type: String, default: DEFAULT_ACTIVITY_LABEL },
 })
 
 defineEmits(['decide', 'answer', 'retry', 'feedback', 'preview', 'download', 'copied', 'copy-error', 'rendered'])
@@ -208,8 +208,12 @@ const foldedCharts = computed(() => {
   })
 })
 const workedLabel = computed(() => (
-  formatWorkedDuration(props.message.createdAt, props.message.finishedAt) || '查看工作过程'
+  formatProcessSummary(props.message.createdAt, props.message.finishedAt, countProcessSteps(blockEntries.value))
 ))
+const initialActivityText = computed(() => {
+  props.renderVersion
+  return resolveInitialActivityLabel(props.message?._v2state, props.activityLabel)
+})
 // Keep unchanged tools stable when another block in this message streams.
 const toolProps = new WeakMap()
 const toolFor = (block) => {
@@ -230,11 +234,6 @@ const errorOf = (message) => {
   }
   return ''
 }
-
-// These tools surface as their own cards (question / plan); a raw tool row
-// beside the card would only repeat it.
-const CARD_TOOLS = new Set(['AskUserQuestion', 'ExitPlanMode'])
-const isCardToolBlock = (block) => CARD_TOOLS.has(String(block?.name || ''))
 
 const isBlockActivelyProgressing = (block) => {
   if (!block) return false

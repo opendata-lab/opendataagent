@@ -20,6 +20,7 @@ describe('createChatState', () => {
       errorText: null,
       retryText: '',
       compactionText: '',
+      startupPhase: 'preparing',
     })
   })
 })

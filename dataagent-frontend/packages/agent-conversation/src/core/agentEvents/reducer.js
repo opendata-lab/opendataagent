@@ -110,6 +110,7 @@ export function reducePiEvent(state, record) {
 
     case AgentEventType.RUN_STARTED: {
       state.status = 'streaming'
+      if (!state.blocks.length) state.startupPhase = 'connecting'
       break
     }
 
@@ -120,6 +121,7 @@ export function reducePiEvent(state, record) {
       state.turns.push(turn)
       if (turnId) state._piTurns[turnId] = turn
       state._piContentBlocks = {}
+      if (!state.blocks.length) state.startupPhase = 'thinking'
       break
     }
 
@@ -254,7 +256,10 @@ export function reducePiEvent(state, record) {
       break
   }
 
+  if (state.blocks.length) state.startupPhase = ''
+
   if (TERMINAL_TYPES.has(type)) {
+    state.startupPhase = ''
     // A suspended run is terminal too: leaving it 'streaming' would spin the
     // UI forever waiting for events that will never arrive.
     if (type !== AgentEventType.RUN_FAILED) {
