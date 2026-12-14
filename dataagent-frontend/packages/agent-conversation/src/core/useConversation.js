@@ -133,6 +133,7 @@ export function useConversation({ transport, generation, emit, settings }) {
     const assistant = assistantFor(taskId)
     if (!assistant) return
     assistant.status = status
+    assistant._v2state.startupPhase = ''
     // The collapsed answer reads its working time from this; a terminal
     // event without a timestamp falls back to when the client saw it end.
     assistant.finishedAt = finishedAt || assistant.finishedAt || new Date().toISOString()

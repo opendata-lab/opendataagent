@@ -292,4 +292,50 @@ describe('MCP tool display, arguments panel, permission card, and card tool hidi
     expect(outputs[0].find('.shell-trace-summary-text').text()).toBe('MCP · s / AskUserQuestion')
     wrapper.unmount()
   })
+
+  it('auto-expands failed tool steps while keeping successful ones closed, and lets the user collapse failed steps', async () => {
+    const message = normalizeConversationMessage({
+      id: 'msg-err',
+      role: 'assistant',
+      status: 'failed',
+      blocks: [
+        { type: 'tool_use', tool_id: 'ok-1', tool_name: 'bash', input: { command: 'ls' }, output: 'a.csv', is_error: false },
+        { type: 'tool_use', tool_id: 'err-1', tool_name: 'bash', input: { command: 'cat missing.csv' }, output: 'No such file', is_error: true },
+      ],
+    })
+    const wrapper = mount(MessageItem, { props: { message, presentation: createBlockPresentation() } })
+    const outputs = wrapper.findAllComponents(ToolOutput)
+    expect(outputs).toHaveLength(2)
+
+    // Successful step stays collapsed
+    expect(outputs[0].find('button.shell-trace-summary').attributes('aria-expanded')).toBe('false')
+    expect(outputs[0].find('.shell-trace-panel').exists()).toBe(false)
+
+    // Failed step starts expanded with error output visible
+    expect(outputs[1].find('button.shell-trace-summary').attributes('aria-expanded')).toBe('true')
+    expect(outputs[1].find('.shell-trace-panel').exists()).toBe(true)
+    expect(outputs[1].find('.shell-trace-panel').text()).toContain('No such file')
+
+    // User can still collapse the failed step
+    await outputs[1].find('button.shell-trace-summary').trigger('click')
+    expect(outputs[1].find('button.shell-trace-summary').attributes('aria-expanded')).toBe('false')
+    expect(outputs[1].find('.shell-trace-panel').exists()).toBe(false)
+    wrapper.unmount()
+
+    // Live tool call that transitions from streaming -> failed auto-expands
+    const live = mount(ToolOutput, {
+      props: {
+        tool: { id: 'live-1', name: 'bash', input: { command: 'run.sh' }, status: 'streaming', _callComplete: true, _runtimeStarted: false },
+      },
+    })
+    expect(live.find('.shell-trace-panel').exists()).toBe(false)
+    await live.setProps({
+      tool: { id: 'live-1', name: 'bash', input: { command: 'run.sh' }, output: 'exit code 1', status: 'failed', _callComplete: true, _runtimeStarted: true },
+    })
+    expect(live.find('.shell-trace-panel').exists()).toBe(true)
+    expect(live.find('.shell-trace-panel').text()).toContain('exit code 1')
+    await live.find('button.shell-trace-summary').trigger('click')
+    expect(live.find('.shell-trace-panel').exists()).toBe(false)
+    live.unmount()
+  })
 })

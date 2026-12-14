@@ -100,25 +100,90 @@ describe('answer text', () => {
 
     const activity = el.shadowRoot.querySelector('.dac-activity')
     expect(activity).toBeTruthy()
-    expect(activity.textContent).toContain('正在处理')
+    expect(activity.textContent).toContain('正在准备环境…')
     release?.()
     el.remove()
   })
 
-  it('lets the host word the waiting state', async () => {
-    let release
+  it('steps through startup phases until the first content block arrives', async () => {
+    let stepRun
+    let stepTurn
+    let stepText
+    let finish
     const transport = makeTransport([], {
       streamEvents: async function* () {
-        await new Promise((resolve) => { release = resolve })
+        await new Promise((resolve) => { stepRun = resolve })
+        yield { type: 'event', seqId: 1, event: { record_type: 'pi_event', event_type: 'run.started', data: {} } }
+        await new Promise((resolve) => { stepTurn = resolve })
+        yield { type: 'event', seqId: 2, event: { record_type: 'pi_event', event_type: 'turn.started', data: { turn_id: 'turn-1' } } }
+        await new Promise((resolve) => { stepText = resolve })
+        yield {
+          type: 'event',
+          seqId: 3,
+          event: { record_type: 'pi_event', event_type: 'content.delta', data: { turn_id: 'turn-1', content_id: 'c-0', kind: 'answer', delta: '首段内容' } }
+        }
+        await new Promise((resolve) => { finish = resolve })
+      }
+    })
+    const el = await mount(transport)
+    const waitFrame = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      await settle()
+    }
+
+    await el.sendMessage('开始分析')
+    await settle()
+    expect(el.shadowRoot.querySelector('.dac-activity').textContent).toContain('正在准备环境…')
+
+    stepRun?.()
+    await waitFrame()
+    expect(el.shadowRoot.querySelector('.dac-activity').textContent).toContain('正在连接工具…')
+
+    stepTurn?.()
+    await waitFrame()
+    expect(el.shadowRoot.querySelector('.dac-activity').textContent).toContain('正在思考…')
+
+    stepText?.()
+    await waitFrame()
+    expect(el.shadowRoot.querySelector('.dac-activity')).toBeNull()
+    expect(text(el)).toContain('首段内容')
+
+    finish?.()
+    el.remove()
+  })
+
+  it('lets the host word the waiting state across startup phases', async () => {
+    let stepRun
+    let stepTurn
+    let finish
+    const transport = makeTransport([], {
+      streamEvents: async function* () {
+        await new Promise((resolve) => { stepRun = resolve })
+        yield { type: 'event', seqId: 1, event: { record_type: 'pi_event', event_type: 'run.started', data: {} } }
+        await new Promise((resolve) => { stepTurn = resolve })
+        yield { type: 'event', seqId: 2, event: { record_type: 'pi_event', event_type: 'turn.started', data: { turn_id: 'turn-1' } } }
+        await new Promise((resolve) => { finish = resolve })
       }
     })
     const el = await mount(transport, { activityLabel: '正在推断本体…' })
+    const waitFrame = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      await settle()
+    }
 
     await el.sendMessage('开始建模')
     await settle()
+    expect(el.shadowRoot.querySelector('.dac-activity').textContent).toContain('正在推断本体…')
 
-    expect(el.shadowRoot.querySelector('.dac-activity').textContent).toContain('正在推断本体')
-    release?.()
+    stepRun?.()
+    await waitFrame()
+    expect(el.shadowRoot.querySelector('.dac-activity').textContent).toContain('正在推断本体…')
+
+    stepTurn?.()
+    await waitFrame()
+    expect(el.shadowRoot.querySelector('.dac-activity').textContent).toContain('正在推断本体…')
+
+    finish?.()
     el.remove()
   })
 
@@ -155,7 +220,41 @@ describe('answer text', () => {
 
     advance?.()
     await waitFrame()
-    expect(el.shadowRoot.querySelector('.dac-activity').textContent).toContain('正在处理')
+    expect(el.shadowRoot.querySelector('.dac-activity').textContent).toContain('正在连接工具…')
+
+    finish?.()
+    el.remove()
+  })
+
+  it('keeps retry notice priority over startup copy until the next turn starts', async () => {
+    let resume
+    let finish
+    const transport = makeTransport([], {
+      streamEvents: async function* () {
+        yield { type: 'event', seqId: 1, event: { record_type: 'pi_event', event_type: 'run.started', data: {} } }
+        yield {
+          type: 'event',
+          seqId: 2,
+          event: { record_type: 'pi_event', event_type: 'run.retrying', data: { attempt: 1, max_attempts: 3 } }
+        }
+        await new Promise((resolve) => { resume = resolve })
+        yield { type: 'event', seqId: 3, event: { record_type: 'pi_event', event_type: 'turn.started', data: { turn_id: 'turn-1' } } }
+        await new Promise((resolve) => { finish = resolve })
+      }
+    })
+    const el = await mount(transport)
+    const waitFrame = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      await settle()
+    }
+
+    await el.sendMessage('继续分析')
+    await waitFrame()
+    expect(el.shadowRoot.querySelector('.dac-activity').textContent).toContain('正在重试（1/3）')
+
+    resume?.()
+    await waitFrame()
+    expect(el.shadowRoot.querySelector('.dac-activity').textContent).toContain('正在思考…')
 
     finish?.()
     el.remove()

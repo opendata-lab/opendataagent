@@ -4,7 +4,13 @@ import { nextTick } from 'vue'
 import MessageItem from '../ui/MessageItem.vue'
 import { normalizeConversationMessage } from '../core/message.js'
 import { createBlockPresentation } from '../core/blockPresentation.js'
-import { conclusionStart, formatWorkedDuration, isCompletedAnswer } from '../core/processCollapse.js'
+import {
+  conclusionStart,
+  countProcessSteps,
+  formatProcessSummary,
+  formatWorkedDuration,
+  isCompletedAnswer,
+} from '../core/processCollapse.js'
 
 // ECharts' canvas renderer schedules zrender animation frames that fail in jsdom
 // (no canvas 2D context) and can fire after a test finishes. These tests only
@@ -71,6 +77,28 @@ describe('process collapse helpers', () => {
     expect(conclusionStart([])).toBe(-1)
   })
 
+  it('counts tool calls as steps and formats the summary with and without duration', () => {
+    const e = (type, name) => ({ block: { type, name } })
+    expect(countProcessSteps([e('thinking'), e('text')])).toBe(0)
+    expect(countProcessSteps([e('thinking'), e('tool_use', 'bash'), e('text')])).toBe(1)
+    expect(countProcessSteps([
+      e('thinking'),
+      e('tool_use', 'bash'),
+      e('tool_use', 'read'),
+      e('tool_use', 'AskUserQuestion'),
+      e('tool_use', 'ExitPlanMode'),
+      e('tool_use', 'grep'),
+      e('text'),
+    ])).toBe(3)
+
+    expect(formatProcessSummary('2026-12-08T10:00:00Z', '2026-12-08T10:02:10Z', 0)).toBe('已工作 2 分 10 秒')
+    expect(formatProcessSummary('2026-12-08T10:00:00Z', '2026-12-08T10:02:10Z', 1)).toBe('已工作 2 分 10 秒 · 1 步')
+    expect(formatProcessSummary('2026-12-08T10:00:00Z', '2026-12-08T10:02:10Z', 6)).toBe('已工作 2 分 10 秒 · 6 步')
+    expect(formatProcessSummary('', '', 0)).toBe('查看工作过程')
+    expect(formatProcessSummary('', '', 1)).toBe('查看工作过程 · 1 步')
+    expect(formatProcessSummary('', '', 6)).toBe('查看工作过程 · 6 步')
+  })
+
   it('folds only answers that ended normally', () => {
     expect(isCompletedAnswer(answer())).toBe(true)
     expect(isCompletedAnswer(answer({ status: 'failed' }))).toBe(false)
@@ -84,7 +112,7 @@ describe('MessageItem process collapse', () => {
     const wrapper = mountItem(answer())
     await nextTick()
     const toggle = wrapper.find('.dac-process-toggle')
-    expect(toggle.text()).toBe('已工作 2 分 5 秒')
+    expect(toggle.text()).toBe('已工作 2 分 5 秒 · 1 步')
     expect(toggle.attributes('aria-expanded')).toBe('false')
     expect(wrapper.find('.dac-thinking').exists()).toBe(false)
     expect(wrapper.text()).toContain('最近 30 天共发布 42 次。')
@@ -120,9 +148,52 @@ describe('MessageItem process collapse', () => {
   })
 
   it('falls back to a plain label when the timing is unknown', async () => {
-    const wrapper = mountItem(answer({ createdAt: '', finishedAt: '' }))
+    const oneStep = mountItem(answer({ createdAt: '', finishedAt: '' }))
     await nextTick()
-    expect(wrapper.find('.dac-process-toggle').text()).toBe('查看工作过程')
+    expect(oneStep.find('.dac-process-toggle').text()).toBe('查看工作过程 · 1 步')
+
+    const zeroSteps = mountItem(answer({
+      createdAt: '',
+      finishedAt: '',
+      blocks: [BLOCKS[0], BLOCKS[2]],
+    }))
+    await nextTick()
+    expect(zeroSteps.find('.dac-process-toggle').text()).toBe('查看工作过程')
+  })
+
+  it('shows step counts for 0, 1, and N tool calls with and without duration', async () => {
+    const makeTool = (idx) => ({
+      type: 'tool_use',
+      tool_id: `t-${idx}`,
+      tool_name: 'bash',
+      input: { command: `echo ${idx}` },
+      output: [{ type: 'text', text: String(idx) }],
+    })
+
+    const zero = mountItem(answer({
+      createdAt: '2026-12-08T10:00:00Z',
+      finishedAt: '2026-12-08T10:02:10Z',
+      blocks: [BLOCKS[0], BLOCKS[2]],
+    }))
+    await nextTick()
+    expect(zero.find('.dac-process-toggle').text()).toBe('已工作 2 分 10 秒')
+
+    const sixBlocks = [BLOCKS[0], ...Array.from({ length: 6 }, (_, i) => makeTool(i + 1)), BLOCKS[2]]
+    const sixTimed = mountItem(answer({
+      createdAt: '2026-12-08T10:00:00Z',
+      finishedAt: '2026-12-08T10:02:10Z',
+      blocks: sixBlocks,
+    }))
+    await nextTick()
+    expect(sixTimed.find('.dac-process-toggle').text()).toBe('已工作 2 分 10 秒 · 6 步')
+
+    const sixUntimed = mountItem(answer({
+      createdAt: '',
+      finishedAt: '',
+      blocks: sixBlocks,
+    }))
+    await nextTick()
+    expect(sixUntimed.find('.dac-process-toggle').text()).toBe('查看工作过程 · 6 步')
   })
 
   it('keeps a tool chart visible with the folded conclusion, once', async () => {

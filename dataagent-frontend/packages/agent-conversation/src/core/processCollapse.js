@@ -8,6 +8,30 @@
  */
 const COLLAPSIBLE_STATUSES = new Set(['finished', 'success', 'done'])
 
+// These tools surface as their own cards (question / plan); a raw tool row
+// beside the card would only repeat it.
+const CARD_TOOLS = new Set(['AskUserQuestion', 'ExitPlanMode'])
+
+export function isCardToolBlock(block) {
+  return CARD_TOOLS.has(String(block?.name || ''))
+}
+
+/**
+ * Count "步" (steps) in an answer's working process.
+ * A "步" is defined as one tool call in that answer (excluding card-only tools
+ * like AskUserQuestion / ExitPlanMode that render as dedicated cards rather
+ * than tool rows).
+ */
+export function countProcessSteps(entries) {
+  const list = Array.isArray(entries) ? entries : []
+  let count = 0
+  for (const entry of list) {
+    const block = entry?.block ?? entry
+    if (block?.type === 'tool_use' && !isCardToolBlock(block)) count += 1
+  }
+  return count
+}
+
 /** Index of the first conclusion entry, or -1 when nothing should fold. */
 export function conclusionStart(entries) {
   const list = Array.isArray(entries) ? entries : []
@@ -38,4 +62,11 @@ export function formatWorkedDuration(startedAt, finishedAt) {
   if (hours) return `已工作 ${hours} 小时 ${minutes} 分`
   if (minutes) return `已工作 ${minutes} 分 ${seconds} 秒`
   return `已工作 ${seconds} 秒`
+}
+
+/** 「已工作 X 分 Y 秒 · N 步」 (or 「查看工作过程 · N 步」); omits step suffix when 0. */
+export function formatProcessSummary(startedAt, finishedAt, stepCount = 0) {
+  const base = formatWorkedDuration(startedAt, finishedAt) || '查看工作过程'
+  const steps = Number(stepCount) || 0
+  return steps > 0 ? `${base} · ${steps} 步` : base
 }
