@@ -1,10 +1,24 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import MessageItem from '../ui/MessageItem.vue'
 import { normalizeConversationMessage } from '../core/message.js'
 import { createBlockPresentation } from '../core/blockPresentation.js'
 import { conclusionStart, formatWorkedDuration, isCompletedAnswer } from '../core/processCollapse.js'
+
+// ECharts' canvas renderer schedules zrender animation frames that fail in jsdom
+// (no canvas 2D context) and can fire after a test finishes. These tests only
+// check whether chart containers are folded or shown.
+vi.mock('../ui/echartsRuntime.js', () => ({
+  loadECharts: vi.fn(async () => ({
+    init: () => ({
+      on: vi.fn(),
+      setOption: vi.fn(),
+      resize: vi.fn(),
+      dispose: vi.fn(),
+    }),
+  })),
+}))
 
 const BLOCKS = [
   { type: 'thinking', text: '先看表结构。' },
@@ -23,8 +37,19 @@ const answer = (overrides = {}) => normalizeConversationMessage({
   ...overrides,
 })
 
-const mountItem = (message) => mount(MessageItem, {
-  props: { message, presentation: createBlockPresentation() },
+const wrappers = []
+const mountItem = (message) => {
+  const wrapper = mount(MessageItem, {
+    props: { message, presentation: createBlockPresentation() },
+  })
+  wrappers.push(wrapper)
+  return wrapper
+}
+
+afterEach(() => {
+  for (const wrapper of wrappers.splice(0)) {
+    wrapper.unmount()
+  }
 })
 
 describe('process collapse helpers', () => {

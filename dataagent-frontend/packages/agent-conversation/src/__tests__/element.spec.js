@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeAll } from 'vitest'
+import { describe, it, expect, beforeAll, afterEach } from 'vitest'
+import { nextTick } from 'vue'
 import { defineAgentConversation, DEFAULT_TAG } from '../element.js'
 
 // Every test needs a registered tag, and registration is global + irreversible
@@ -7,12 +8,22 @@ beforeAll(() => {
   defineAgentConversation()
 })
 
+const hosts = []
 function mount(tag = DEFAULT_TAG, lightDom = '') {
   const host = document.createElement('div')
   host.innerHTML = `<${tag}>${lightDom}</${tag}>`
   document.body.appendChild(host)
+  hosts.push(host)
   return host.firstElementChild
 }
+
+afterEach(async () => {
+  for (const host of hosts.splice(0)) {
+    host.remove()
+  }
+  // Let Vue unmount the custom elements before jsdom tears down the document.
+  await nextTick()
+})
 
 describe('defineAgentConversation', () => {
   it('is idempotent for the same tag name', () => {
