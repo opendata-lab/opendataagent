@@ -80,6 +80,7 @@ This repo uses [OpenSpec](https://github.com/Fission-AI/OpenSpec) (CLI `openspec
   - start the required local services for the touched path, typically MySQL, `dataagent-backend`, and the frontend when UI behavior changed
   - submit one real NL2SQL request through the actual entrypoint affected by the change
   - verify task creation, event streaming or polling, terminal status persistence, and result rendering or topic recovery for the changed path
+- For pre-release real-model smoke validation (only with the user's explicit approval for that run), use `dataagent-backend/tests/real_model_smoke.py` against a non-`dataagent` schema and throwaway Redis.
 - If the change specifically affects async or background execution, the smoke flow must cover:
   - request accepted with `task_id`
   - coordinator pickup and execution
