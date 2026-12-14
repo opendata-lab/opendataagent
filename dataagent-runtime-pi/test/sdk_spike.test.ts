@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Type, InMemoryCredentialStore, createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
+import { InMemoryCredentialStore, createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
 import { getModel } from "@earendil-works/pi-ai/compat";
 import {
   createAgentSession, createExtensionRuntime, ModelRuntime,
@@ -31,7 +32,7 @@ async function makeSession(tools: string[], customTools?: ToolDefinition[], mana
   await modelRuntime.setRuntimeApiKey("anthropic", "sdk-probe-placeholder");
   return createAgentSession({
     cwd: process.cwd(),
-    model: getModel("anthropic", "claude-sonnet-4-5"),
+    model: getModel("anthropic", "claude-sonnet-5-5"),
     modelRuntime,
     sessionManager: manager,
     settingsManager: SettingsManager.inMemory({ compaction: { enabled: false } }),

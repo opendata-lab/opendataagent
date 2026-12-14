@@ -3,7 +3,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { Type } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { createHash } from "node:crypto";
 import { logDiagnostic } from "../protocol/channel.js";
 import type { McpServerConfig } from "../protocol/frames.js";
