@@ -63,6 +63,10 @@ class SessionCheckpointStore:
                     status = "waiting_input" if card["record_type"] == "question_request" else "waiting_permission"
                     cur.execute("UPDATE da_agent_task SET task_status=%s,heartbeat_at=NULL WHERE task_id=%s", (status,task_id))
                     cur.execute("UPDATE da_agent_topic SET current_task_status=%s WHERE topic_id=%s AND current_task_id=%s", (status,topic_id,task_id))
+                    cur.execute(
+                        "UPDATE da_agent_message_schedule_log SET status=%s WHERE task_id=%s AND finished_at IS NULL",
+                        (status, task_id),
+                    )
             conn.commit()
         except BaseException:
             conn.rollback()

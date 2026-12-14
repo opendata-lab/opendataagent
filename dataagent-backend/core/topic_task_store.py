@@ -1722,6 +1722,14 @@ class TopicTaskStore(SessionCheckpointStore):
                     (task_id,),
                 )
                 topic_affected = cur.rowcount
+                cur.execute(
+                    """
+                    UPDATE da_agent_message_schedule_log
+                    SET status = 'running'
+                    WHERE task_id = %s AND finished_at IS NULL
+                    """,
+                    (task_id,),
+                )
             conn.commit()
         finally:
             conn.close()
@@ -1938,6 +1946,10 @@ class TopicTaskStore(SessionCheckpointStore):
                 cur.execute("UPDATE da_agent_session_checkpoint SET state_json=%s WHERE topic_id=%s", (_json_dump(state),checkpoint["topic_id"]))
                 cur.execute("UPDATE da_agent_task SET task_status='waiting' WHERE task_id=%s", (task_id,))
                 cur.execute("UPDATE da_agent_topic SET current_task_status='waiting' WHERE current_task_id=%s", (task_id,))
+                cur.execute(
+                    "UPDATE da_agent_message_schedule_log SET status='running' WHERE task_id=%s AND finished_at IS NULL",
+                    (task_id,),
+                )
             conn.commit()
         except Exception:
             conn.rollback()
@@ -2526,6 +2538,15 @@ class TopicTaskStore(SessionCheckpointStore):
                     """,
                     (task_id, queue_id),
                 )
+                cur.execute(
+                    """
+                    UPDATE da_agent_message_schedule s
+                    JOIN da_agent_message_queue q ON q.source_schedule_id = s.schedule_id
+                    SET s.last_task_id = %s
+                    WHERE q.queue_id = %s
+                    """,
+                    (task_id, queue_id),
+                )
             conn.commit()
         finally:
             conn.close()
@@ -2562,6 +2583,33 @@ class TopicTaskStore(SessionCheckpointStore):
             conn.close()
         return self.get_message_queue(queue_id)
 
+    _SCHEDULE_SELECT_SQL = """
+                    SELECT s.schedule_id, s.topic_id, s.name, s.message_type, s.message_content_json,
+                           s.cron_expr, s.timezone, s.run_mode, s.enabled, s.last_task_id, s.last_queue_id,
+                           s.last_run_at, s.next_run_at, s.last_error_message,
+                           (SELECT l.status FROM da_agent_message_schedule_log l
+                            WHERE l.schedule_id = s.schedule_id ORDER BY l.created_at DESC LIMIT 1) AS last_run_status,
+                           (SELECT COALESCE(l.topic_id, s.topic_id) FROM da_agent_message_schedule_log l
+                            WHERE l.schedule_id = s.schedule_id ORDER BY l.created_at DESC LIMIT 1) AS last_run_topic_id,
+                           t.title AS topic_title, t.agent_id, t.agent_snapshot_json, s.created_at, s.updated_at
+                    FROM da_agent_message_schedule s
+                    JOIN da_agent_topic t ON t.topic_id = s.topic_id
+    """
+
+    _SCHEDULE_LOG_SELECT_SQL = """
+                    SELECT l.schedule_log_id, l.schedule_id,
+                           COALESCE(l.topic_id, s.topic_id) AS topic_id,
+                           l.queue_id, l.task_id, l.status, l.error_message,
+                           l.read_at, l.started_at, l.finished_at, l.created_at,
+                           s.name AS schedule_name, s.run_mode,
+                           COALESCE(lt.title, st.title) AS topic_title,
+                           st.agent_id, st.agent_snapshot_json
+                    FROM da_agent_message_schedule_log l
+                    JOIN da_agent_message_schedule s ON s.schedule_id = l.schedule_id
+                    JOIN da_agent_topic st ON st.topic_id = s.topic_id
+                    LEFT JOIN da_agent_topic lt ON lt.topic_id = l.topic_id
+    """
+
     def get_message_schedule(self, schedule_id: str, context: dict[str, Any] | None = None) -> dict[str, Any] | None:
         self._ensure_ready()
         context_sql, context_params = self._topic_context_predicate(context, alias="t")
@@ -2569,17 +2617,7 @@ class TopicTaskStore(SessionCheckpointStore):
         try:
             with conn.cursor() as cur:
                 cur.execute(
-                    f"""
-                    SELECT s.schedule_id, s.topic_id, s.name, s.message_type, s.message_content_json,
-                           s.cron_expr, s.timezone, s.enabled, s.last_task_id, s.last_queue_id,
-                           s.last_run_at, s.next_run_at, s.last_error_message,
-                           t.agent_id, t.agent_snapshot_json, s.created_at, s.updated_at
-                    FROM da_agent_message_schedule s
-                    JOIN da_agent_topic t ON t.topic_id = s.topic_id
-                    WHERE s.schedule_id = %s
-                      AND {context_sql}
-                    LIMIT 1
-                    """,
+                    f"{self._SCHEDULE_SELECT_SQL} WHERE s.schedule_id = %s AND {context_sql} LIMIT 1",
                     [schedule_id, *context_params],
                 )
                 row = cur.fetchone()
@@ -2610,27 +2648,12 @@ class TopicTaskStore(SessionCheckpointStore):
         try:
             with conn.cursor() as cur:
                 cur.execute(
-                    f"""
-                    SELECT COUNT(*) AS total
-                    FROM da_agent_message_schedule s
-                    JOIN da_agent_topic t ON t.topic_id = s.topic_id
-                    {where_sql}
-                    """,
+                    f"SELECT COUNT(*) AS total FROM da_agent_message_schedule s JOIN da_agent_topic t ON t.topic_id = s.topic_id {where_sql}",
                     tuple(params),
                 )
                 total_row = cur.fetchone() or {}
                 cur.execute(
-                    f"""
-                    SELECT s.schedule_id, s.topic_id, s.name, s.message_type, s.message_content_json,
-                           s.cron_expr, s.timezone, s.enabled, s.last_task_id, s.last_queue_id,
-                           s.last_run_at, s.next_run_at, s.last_error_message,
-                           t.agent_id, t.agent_snapshot_json, s.created_at, s.updated_at
-                    FROM da_agent_message_schedule s
-                    JOIN da_agent_topic t ON t.topic_id = s.topic_id
-                    {where_sql}
-                    ORDER BY s.updated_at DESC, s.created_at DESC
-                    LIMIT %s OFFSET %s
-                    """,
+                    f"{self._SCHEDULE_SELECT_SQL} {where_sql} ORDER BY s.updated_at DESC, s.created_at DESC LIMIT %s OFFSET %s",
                     tuple([*params, safe_page_size, offset]),
                 )
                 rows = cur.fetchall() or []
@@ -2654,10 +2677,12 @@ class TopicTaskStore(SessionCheckpointStore):
         enabled: bool,
         timezone: str,
         next_run_at: datetime | None,
+        run_mode: str = "current_topic",
     ) -> dict[str, Any]:
         self._ensure_ready()
         schedule_id = _new_id("schedule")
         payload_json = json.dumps(message_content, ensure_ascii=False, default=_json_default)
+        normalized_mode = "new_topic" if str(run_mode or "").strip() == "new_topic" else "current_topic"
         conn = self._connect(database=self._schema_name())
         try:
             with conn.cursor() as cur:
@@ -2665,8 +2690,8 @@ class TopicTaskStore(SessionCheckpointStore):
                     """
                     INSERT INTO da_agent_message_schedule (
                         schedule_id, topic_id, name, message_type, message_content_json,
-                        cron_expr, timezone, enabled, next_run_at
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        cron_expr, timezone, run_mode, enabled, next_run_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         schedule_id,
@@ -2676,6 +2701,7 @@ class TopicTaskStore(SessionCheckpointStore):
                         payload_json,
                         cron_expr,
                         timezone,
+                        normalized_mode,
                         1 if enabled else 0,
                         next_run_at,
                     ),
@@ -2697,9 +2723,11 @@ class TopicTaskStore(SessionCheckpointStore):
         enabled: bool,
         timezone: str,
         next_run_at: datetime | None,
+        run_mode: str = "current_topic",
     ) -> dict[str, Any] | None:
         self._ensure_ready()
         payload_json = json.dumps(message_content, ensure_ascii=False, default=_json_default)
+        normalized_mode = "new_topic" if str(run_mode or "").strip() == "new_topic" else "current_topic"
         conn = self._connect(database=self._schema_name())
         try:
             with conn.cursor() as cur:
@@ -2712,6 +2740,7 @@ class TopicTaskStore(SessionCheckpointStore):
                         message_content_json = %s,
                         cron_expr = %s,
                         timezone = %s,
+                        run_mode = %s,
                         enabled = %s,
                         next_run_at = %s,
                         last_error_message = NULL,
@@ -2725,6 +2754,7 @@ class TopicTaskStore(SessionCheckpointStore):
                         payload_json,
                         cron_expr,
                         timezone,
+                        normalized_mode,
                         1 if enabled else 0,
                         next_run_at,
                         schedule_id,
@@ -2755,7 +2785,7 @@ class TopicTaskStore(SessionCheckpointStore):
                 cur.execute(
                     """
                     SELECT schedule_id, topic_id, name, message_type, message_content_json,
-                           cron_expr, timezone, enabled, last_task_id, last_queue_id,
+                           cron_expr, timezone, run_mode, enabled, last_task_id, last_queue_id,
                            last_run_at, next_run_at, last_error_message, created_at, updated_at
                     FROM da_agent_message_schedule
                     WHERE enabled = 1
@@ -2775,7 +2805,7 @@ class TopicTaskStore(SessionCheckpointStore):
         self,
         *,
         schedule_id: str,
-        queue_id: str,
+        queue_id: str | None,
         fired_at: datetime,
         next_run_at: datetime | None,
     ) -> dict[str, Any] | None:
@@ -2786,7 +2816,7 @@ class TopicTaskStore(SessionCheckpointStore):
                 cur.execute(
                     """
                     UPDATE da_agent_message_schedule
-                    SET last_queue_id = %s,
+                    SET last_queue_id = COALESCE(%s, last_queue_id),
                         last_run_at = %s,
                         next_run_at = %s,
                         last_error_message = NULL,
@@ -2819,7 +2849,14 @@ class TopicTaskStore(SessionCheckpointStore):
             conn.close()
         return self.get_message_schedule(schedule_id)
 
-    def create_message_schedule_log(self, *, schedule_id: str, status: str = "running", started_at: datetime | None = None) -> dict[str, Any]:
+    def create_message_schedule_log(
+        self,
+        *,
+        schedule_id: str,
+        topic_id: str | None = None,
+        status: str = "running",
+        started_at: datetime | None = None,
+    ) -> dict[str, Any]:
         self._ensure_ready()
         log_id = _new_id("schedule_log")
         conn = self._connect(database=self._schema_name())
@@ -2828,10 +2865,10 @@ class TopicTaskStore(SessionCheckpointStore):
                 cur.execute(
                     """
                     INSERT INTO da_agent_message_schedule_log (
-                        schedule_log_id, schedule_id, status, started_at
-                    ) VALUES (%s, %s, %s, %s)
+                        schedule_log_id, schedule_id, topic_id, status, started_at
+                    ) VALUES (%s, %s, %s, %s, %s)
                     """,
-                    (log_id, schedule_id, status, started_at),
+                    (log_id, schedule_id, topic_id, status, started_at),
                 )
             conn.commit()
         finally:
@@ -2843,33 +2880,20 @@ class TopicTaskStore(SessionCheckpointStore):
         conn = self._connect(database=self._schema_name())
         try:
             with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT schedule_log_id, schedule_id, queue_id, task_id, status,
-                           error_message, started_at, finished_at, created_at
-                    FROM da_agent_message_schedule_log
-                    WHERE schedule_log_id = %s
-                    LIMIT 1
-                    """,
-                    (schedule_log_id,),
-                )
+                cur.execute(f"{self._SCHEDULE_LOG_SELECT_SQL} WHERE l.schedule_log_id = %s LIMIT 1", (schedule_log_id,))
                 row = cur.fetchone()
         finally:
             conn.close()
         return self._normalize_schedule_log_row(row) if row else None
 
-    def attach_queue_to_schedule_log(self, *, schedule_log_id: str, queue_id: str) -> dict[str, Any] | None:
+    def attach_queue_to_schedule_log(self, *, schedule_log_id: str, queue_id: str, topic_id: str | None = None) -> dict[str, Any] | None:
         self._ensure_ready()
         conn = self._connect(database=self._schema_name())
         try:
             with conn.cursor() as cur:
                 cur.execute(
-                    """
-                    UPDATE da_agent_message_schedule_log
-                    SET queue_id = %s
-                    WHERE schedule_log_id = %s
-                    """,
-                    (queue_id, schedule_log_id),
+                    "UPDATE da_agent_message_schedule_log SET queue_id = %s, topic_id = COALESCE(%s, topic_id) WHERE schedule_log_id = %s",
+                    (queue_id, topic_id, schedule_log_id),
                 )
             conn.commit()
         finally:
@@ -2904,13 +2928,7 @@ class TopicTaskStore(SessionCheckpointStore):
             conn.close()
         return self.get_message_schedule_log(schedule_log_id)
 
-    def list_message_schedule_logs(
-        self,
-        *,
-        schedule_id: str,
-        page: int = 1,
-        page_size: int = 50,
-    ) -> dict[str, Any]:
+    def list_message_schedule_logs(self, *, schedule_id: str, page: int = 1, page_size: int = 50) -> dict[str, Any]:
         self._ensure_ready()
         safe_page = max(1, int(page or 1))
         safe_page_size = max(1, min(500, int(page_size or 50)))
@@ -2918,24 +2936,10 @@ class TopicTaskStore(SessionCheckpointStore):
         conn = self._connect(database=self._schema_name())
         try:
             with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT COUNT(*) AS total
-                    FROM da_agent_message_schedule_log
-                    WHERE schedule_id = %s
-                    """,
-                    (schedule_id,),
-                )
+                cur.execute("SELECT COUNT(*) AS total FROM da_agent_message_schedule_log WHERE schedule_id = %s", (schedule_id,))
                 total_row = cur.fetchone() or {}
                 cur.execute(
-                    """
-                    SELECT schedule_log_id, schedule_id, queue_id, task_id, status,
-                           error_message, started_at, finished_at, created_at
-                    FROM da_agent_message_schedule_log
-                    WHERE schedule_id = %s
-                    ORDER BY created_at DESC
-                    LIMIT %s OFFSET %s
-                    """,
+                    f"{self._SCHEDULE_LOG_SELECT_SQL} WHERE l.schedule_id = %s ORDER BY l.created_at DESC LIMIT %s OFFSET %s",
                     (schedule_id, safe_page_size, offset),
                 )
                 rows = cur.fetchall() or []
@@ -2948,6 +2952,82 @@ class TopicTaskStore(SessionCheckpointStore):
             "total": int(total_row.get("total") or 0),
             "list": [self._normalize_schedule_log_row(row) for row in rows],
         }
+
+    def list_recent_message_schedule_logs(
+        self,
+        *,
+        schedule_id: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+        context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        self._ensure_ready()
+        safe_page = max(1, int(page or 1))
+        safe_page_size = max(1, min(500, int(page_size or 50)))
+        offset = (safe_page - 1) * safe_page_size
+        context_sql, context_params = self._topic_context_predicate(context, alias="st")
+        filters = [context_sql]
+        params: list[Any] = [*context_params]
+        if schedule_id:
+            filters.append("l.schedule_id = %s")
+            params.append(schedule_id)
+        where_sql = f"WHERE {' AND '.join(filters)}"
+        conn = self._connect(database=self._schema_name())
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""
+                    SELECT COUNT(*) AS total, SUM(CASE WHEN l.read_at IS NULL THEN 1 ELSE 0 END) AS unread_count
+                    FROM da_agent_message_schedule_log l
+                    JOIN da_agent_message_schedule s ON s.schedule_id = l.schedule_id
+                    JOIN da_agent_topic st ON st.topic_id = s.topic_id
+                    {where_sql}
+                    """,
+                    tuple(params),
+                )
+                counts_row = cur.fetchone() or {}
+                cur.execute(
+                    f"{self._SCHEDULE_LOG_SELECT_SQL} {where_sql} ORDER BY l.created_at DESC LIMIT %s OFFSET %s",
+                    tuple([*params, safe_page_size, offset]),
+                )
+                rows = cur.fetchall() or []
+        finally:
+            conn.close()
+        return {
+            "page": safe_page,
+            "page_size": safe_page_size,
+            "total": int(counts_row.get("total") or 0),
+            "unread_count": int(counts_row.get("unread_count") or 0),
+            "list": [self._normalize_schedule_log_row(row) for row in rows],
+        }
+
+    def mark_message_schedule_log_read(self, *, schedule_log_id: str, context: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        self._ensure_ready()
+        context_sql, context_params = self._topic_context_predicate(context, alias="st")
+        conn = self._connect(database=self._schema_name())
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""
+                    SELECT l.schedule_log_id
+                    FROM da_agent_message_schedule_log l
+                    JOIN da_agent_message_schedule s ON s.schedule_id = l.schedule_id
+                    JOIN da_agent_topic st ON st.topic_id = s.topic_id
+                    WHERE l.schedule_log_id = %s AND {context_sql}
+                    LIMIT 1
+                    """,
+                    [schedule_log_id, *context_params],
+                )
+                if not cur.fetchone():
+                    return None
+                cur.execute(
+                    "UPDATE da_agent_message_schedule_log SET read_at = COALESCE(read_at, CURRENT_TIMESTAMP) WHERE schedule_log_id = %s",
+                    (schedule_log_id,),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+        return self.get_message_schedule_log(schedule_log_id)
 
     def _normalize_topic_row(self, row: dict[str, Any], *, include_messages: bool) -> dict[str, Any]:
         snapshot = normalize_agent_snapshot(row.get("agent_snapshot_json") or row.get("agent_snapshot") or default_agent_payload())
@@ -3137,9 +3217,11 @@ class TopicTaskStore(SessionCheckpointStore):
 
     def _normalize_schedule_row(self, row: dict[str, Any]) -> dict[str, Any]:
         snapshot = normalize_agent_snapshot(row.get("agent_snapshot_json") or row.get("agent_snapshot") or default_agent_payload())
+        run_mode = "new_topic" if str(row.get("run_mode") or "").strip() == "new_topic" else "current_topic"
         return {
             "schedule_id": str(row.get("schedule_id") or ""),
             "topic_id": str(row.get("topic_id") or ""),
+            "topic_title": str(row.get("topic_title") or ""),
             "agent_id": str(row.get("agent_id") or snapshot.get("agent_id") or DEFAULT_AGENT_ID),
             "agent": agent_summary_from_snapshot(snapshot),
             "name": str(row.get("name") or ""),
@@ -3147,10 +3229,13 @@ class TopicTaskStore(SessionCheckpointStore):
             "message_content": _safe_json_load(row.get("message_content_json")),
             "cron_expr": str(row.get("cron_expr") or ""),
             "timezone": str(row.get("timezone") or "Asia/Shanghai"),
+            "run_mode": run_mode,
             "enabled": bool(row.get("enabled")),
             "last_task_id": str(row.get("last_task_id") or "") or None,
             "last_queue_id": str(row.get("last_queue_id") or "") or None,
             "last_run_at": to_rfc3339(row.get("last_run_at")) or None,
+            "last_run_status": str(row.get("last_run_status") or "") or None,
+            "last_run_topic_id": str(row.get("last_run_topic_id") or "") or None,
             "next_run_at": to_rfc3339(row.get("next_run_at")) or None,
             "last_error_message": str(row.get("last_error_message") or "") or None,
             "created_at": to_rfc3339(row.get("created_at")),
@@ -3158,13 +3243,24 @@ class TopicTaskStore(SessionCheckpointStore):
         }
 
     def _normalize_schedule_log_row(self, row: dict[str, Any]) -> dict[str, Any]:
+        snapshot = normalize_agent_snapshot(row.get("agent_snapshot_json") or row.get("agent_snapshot") or default_agent_payload())
+        run_mode = "new_topic" if str(row.get("run_mode") or "").strip() == "new_topic" else "current_topic"
+        read_at = to_rfc3339(row.get("read_at")) or None
         return {
             "schedule_log_id": str(row.get("schedule_log_id") or ""),
             "schedule_id": str(row.get("schedule_id") or ""),
+            "schedule_name": str(row.get("schedule_name") or ""),
+            "run_mode": run_mode,
+            "topic_id": str(row.get("topic_id") or "") or None,
+            "topic_title": str(row.get("topic_title") or ""),
+            "agent_id": str(row.get("agent_id") or snapshot.get("agent_id") or DEFAULT_AGENT_ID),
+            "agent": agent_summary_from_snapshot(snapshot),
             "queue_id": str(row.get("queue_id") or "") or None,
             "task_id": str(row.get("task_id") or "") or None,
             "status": str(row.get("status") or "running"),
             "error_message": str(row.get("error_message") or "") or None,
+            "is_read": bool(read_at),
+            "read_at": read_at,
             "started_at": to_rfc3339(row.get("started_at")) or None,
             "finished_at": to_rfc3339(row.get("finished_at")) or None,
             "created_at": to_rfc3339(row.get("created_at")),

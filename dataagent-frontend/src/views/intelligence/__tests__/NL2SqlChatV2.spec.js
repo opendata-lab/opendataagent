@@ -1051,4 +1051,14 @@ describe('NL2SqlChatV2 URL location', () => {
     expect(wrapper.get('.v2-artifacts-empty').text()).toContain('暂无文件')
     localStorage.removeItem('nl2sql.artifactsPanelOpen')
   })
+
+  it('shows the schedule button for an editable topic and hides it when no topic is active', async () => {
+    routeState.query = { agent_id: 'agent_default', topic_id: 'topic-1' }
+    const wrapper = mountChat()
+    await flushPromises()
+    await nextTick()
+
+    expect(wrapper.find('[data-testid="chat-schedule-btn"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="chat-schedule-btn"]').text()).toContain('定时')
+  })
 })

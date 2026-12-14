@@ -111,6 +111,12 @@ export const routes = [
         meta: { tab: 'agents', title: '智能体' }
       },
       {
+        path: 'schedules',
+        name: 'ScheduledTasks',
+        component: () => import('@/views/intelligence/ScheduledTasksView.vue'),
+        meta: { tab: 'schedules', title: '定时任务' }
+      },
+      {
         path: 'agents/:agentId',
         name: 'IntelligentQueryAgentDetail',
         component: () => import('@/views/intelligence/AgentDetailView.vue'),

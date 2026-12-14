@@ -32,6 +32,8 @@ LOGS=Path(tempfile.mkdtemp(prefix='dataagent-http-smoke-',dir='/tmp'))
 STATE=LOGS/'writes.json'
 processes=[]
 topics=[]
+schedules=[]
+saved_default_provider=None
 agent_id=None
 backend=None
 client=httpx.Client(base_url=BASE,timeout=20)
@@ -76,7 +78,8 @@ def start_backend():
         SKILLS_ROOT_DIR=str(ROOT/'.claude/skills'),DATAAGENT_HOST_ROOT=str(ROOT),
         DATAAGENT_RUNTIME_PI_DIR=str(ROOT/'dataagent-runtime-pi'),DATAAGENT_SANDBOX_IMAGE=env.get('DATAAGENT_SANDBOX_IMAGE','oda-sandbox:test'),
         DATAAGENT_NODE_BIN=os.environ.get('DATAAGENT_NODE_BIN',str(Path.home()/'.nvm/versions/node/v22.22.0/bin/node')),
-        AGENT_TIMEOUT_SECONDS='60',AGENT_BASH_TIMEOUT_SECONDS='2',DATAAGENT_RUN_IDLE_TIMEOUT_SECONDS='5')
+        AGENT_TIMEOUT_SECONDS='60',AGENT_BASH_TIMEOUT_SECONDS='2',DATAAGENT_RUN_IDLE_TIMEOUT_SECONDS='5',
+        SCHEDULE_SCAN_INTERVAL_SECONDS='5')
     backend=spawn('backend',[sys.executable,'-m','uvicorn','main:app','--host','127.0.0.1','--port',PORT],env)
     wait_http(BASE+API+'/health')
     subprocess.run(
@@ -241,7 +244,7 @@ def main():
     wait_task(task,{'waiting_permission'})
     permission=card(task,'permission_request')
     assert write_count()==before
-    publish_tools(revision,['smoke_read_large'])
+    revision=publish_tools(revision,['smoke_read_large'])
     request('POST',API+f'/tasks/{task}/permission-decision',json={
         'request_id':permission['request_id'],'decision':'allow'})
     assert_finished(task,'selected-write-ok')
@@ -249,15 +252,79 @@ def main():
     _,task=submit('MCP_READ_ONLY')
     assert_finished(task,'selected-read-only-ok')
 
+    global saved_default_provider
+    prev_settings=request('GET',ADMIN+'/settings')
+    if prev_settings.get('provider_id') and prev_settings.get('model') and prev_settings['provider_id']!=PROVIDER:
+        saved_default_provider=(prev_settings['provider_id'],prev_settings['model'])
+    request('PUT',ADMIN+'/settings',json={'provider_id':PROVIDER,'model':'smoke'})
+    sched_topic=request('POST',API+'/topics',json={'title':'SMOKE:SCHEDULE_SRC','agent_id':agent_id})['topic_id']
+    topics.append(sched_topic)
+    updated_agent_name='Runtime smoke v2 '+SUFFIX
+    saved_v2=request('PUT',AGENTS+f'/agents/{agent_id}',json={'expected_revision':revision,'name':updated_agent_name})
+    request('POST',AGENTS+f'/agents/{agent_id}/publish',json={'expected_revision':saved_v2['revision']})
+    sch_current=request('POST',API+'/message-schedule',json={
+        'topic_id':sched_topic,'name':'Smoke current '+SUFFIX,
+        'message_type':'text','message_content':'SMOKE:LIVENESS',
+        'cron_expr':'* * * * *','timezone':'UTC','run_mode':'current_topic','enabled':True})
+    sch_new=request('POST',API+'/message-schedule',json={
+        'topic_id':sched_topic,'name':'Smoke standalone '+SUFFIX,
+        'message_type':'text','message_content':'SMOKE:LIVENESS',
+        'cron_expr':'* * * * *','timezone':'UTC','run_mode':'new_topic','enabled':True})
+    schedules.extend([sch_current['schedule_id'],sch_new['schedule_id']])
+    queried=request('POST',API+'/message-schedule/queries',json={'topic_id':sched_topic,'page':1,'page_size':20})
+    assert {item['schedule_id'] for item in queried['list']}>={sch_current['schedule_id'],sch_new['schedule_id']},queried
+
+    def wait_schedule_completed(schedule_id,seconds=95):
+        until=time.monotonic()+seconds
+        last=None
+        while time.monotonic()<until:
+            logs=request('POST',API+f'/message-schedule/{schedule_id}/logs',json={'page':1,'page_size':10})['list']
+            if logs:
+                last=logs[0]
+                if last['status']=='completed': return last
+                if last['status'] in {'failed','suspended'}: raise AssertionError(f'schedule {schedule_id} failed: {last}')
+            time.sleep(1)
+        raise TimeoutError(f'schedule {schedule_id} did not complete: {last}')
+
+    log_current=wait_schedule_completed(sch_current['schedule_id'])
+    log_new=wait_schedule_completed(sch_new['schedule_id'])
+    for sch in (sch_current,sch_new):
+        request('PUT',API+f"/message-schedule/{sch['schedule_id']}",json={
+            'topic_id':sched_topic,'name':sch['name'],'message_type':'text',
+            'message_content':'SMOKE:LIVENESS','cron_expr':'* * * * *','timezone':'UTC',
+            'run_mode':sch['run_mode'],'enabled':False})
+    assert log_current['topic_id']==sched_topic and log_current['task_id'],log_current
+    assert log_new['topic_id'] and log_new['topic_id']!=sched_topic and log_new['task_id'],log_new
+    topics.append(log_new['topic_id'])
+    assert 'smoke-ok' in request('GET',API+f"/tasks/{log_current['task_id']}/message")['content']
+    assert 'smoke-ok' in request('GET',API+f"/tasks/{log_new['task_id']}/message")['content']
+    src_topic_detail=request('GET',API+f'/topics/{sched_topic}')
+    assert src_topic_detail['agent']['name']=='Runtime smoke '+SUFFIX,src_topic_detail
+    new_topic_detail=request('GET',API+f"/topics/{log_new['topic_id']}")
+    assert new_topic_detail['agent_id']==agent_id and new_topic_detail['agent']['name']==updated_agent_name,new_topic_detail
+    new_msgs=request('GET',API+f"/topics/{log_new['topic_id']}/messages")['items']
+    assert any(m['sender_type']=='assistant' and 'smoke-ok' in m['content'] for m in new_msgs),new_msgs
+    recent=request('POST',API+'/message-schedule/logs/recent',json={'page':1,'page_size':20})
+    assert recent['unread_count']>=2,recent
+    marked=request('POST',API+f"/message-schedule/logs/{log_new['schedule_log_id']}/read")
+    assert marked['is_read'] is True and marked['read_at'],marked
+    print('PASS scheduled tasks: current_topic and new_topic modes fired, logged, persisted, and marked read',flush=True)
+
 
 if __name__=='__main__':
     try:
         main()
     finally:
         if backend and backend.poll() is None:
+            for sid in schedules:
+                try: request('DELETE',API+'/message-schedule/'+sid)
+                except Exception as error: print('cleanup schedule:',error,file=sys.stderr)
             for topic in topics:
                 try: request('DELETE',API+'/topics/'+topic)
                 except Exception as error: print('cleanup topic:',error,file=sys.stderr)
+            if saved_default_provider:
+                try: request('PUT',ADMIN+'/settings',json={'provider_id':saved_default_provider[0],'model':saved_default_provider[1]})
+                except Exception as error: print('restore default provider:',error,file=sys.stderr)
             for path in ([AGENTS+f'/agents/{agent_id}'] if agent_id else [])+[AGENTS+'/mcp/servers/'+MCP,ADMIN+'/providers/'+PROVIDER]:
                 try: request('DELETE',path)
                 except Exception: pass

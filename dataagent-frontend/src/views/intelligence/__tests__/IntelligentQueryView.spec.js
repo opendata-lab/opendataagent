@@ -20,7 +20,15 @@ vi.mock('vue-router', async (importOriginal) => ({
 }))
 
 const listExperiences = vi.hoisted(() => vi.fn().mockResolvedValue({ total: 3 }))
+const recentLogs = vi.hoisted(() => vi.fn().mockResolvedValue({ unread_count: 2, list: [] }))
 vi.mock('@/api/dataagent', () => ({ dataagentApi: { listExperiences } }))
+vi.mock('@/api/nl2sql', () => ({
+  createNl2SqlApiClient: () => ({
+    scheduleApi: { recentLogs },
+    authApi: { getAuthConfig: vi.fn(), me: vi.fn(), login: vi.fn(), logout: vi.fn() }
+  }),
+  DATAAGENT_CLIENT_HEADERS: Object.freeze({ 'X-DataAgent-Client': 'dataagent' })
+}))
 
 import IntelligentQueryView from '../IntelligentQueryView.vue'
 import { useAuthStore } from '@/stores/auth'
@@ -161,19 +169,21 @@ describe('IntelligentQueryView', () => {
   it('shows admin work menus with a pending knowledge count', async () => {
     const wrapper = mountView({}, { display_name: 'Admin', is_admin: true })
     await flushPromises()
-    for (const label of ['用户反馈', '知识']) expect(wrapper.text()).toContain(label)
+    for (const label of ['定时任务', '用户反馈', '知识']) expect(wrapper.text()).toContain(label)
     expect(wrapper.text()).not.toContain('记忆')
-    expect(wrapper.find('.pending-count').text()).toBe('3')
+    expect(wrapper.find('[aria-label="待审核知识"]').text()).toBe('3')
+    expect(wrapper.find('[aria-label="未读定时执行"]').text()).toBe('2')
     expect(listExperiences).toHaveBeenCalledWith({ status: 'pending', page_size: 1 })
   })
 
   it('shows readable menus without a role label for regular users', () => {
     const wrapper = mountView({}, { display_name: 'Alice', is_admin: false })
 
-    // The work is Chat and 智能体; configuration moved behind the gear into
+    // The work is Chat, 智能体 and 定时任务; configuration moved behind the gear into
     // /settings, where SettingsLayout decides what a non-admin may see.
     expect(wrapper.text()).toContain('Chat')
     expect(wrapper.text()).toContain('智能体')
+    expect(wrapper.text()).toContain('定时任务')
     expect(wrapper.text()).not.toContain('Skills')
     expect(wrapper.text()).not.toContain('模型管理')
     expect(wrapper.text()).not.toContain('Widget 接入')

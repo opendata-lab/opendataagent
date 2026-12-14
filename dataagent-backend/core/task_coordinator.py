@@ -8,11 +8,13 @@ import uuid
 from contextlib import suppress
 from datetime import datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import redis.asyncio as redis
 
 from config import get_settings
 from core.accounts import AgentAccessDeniedError, get_account_store, require_agent_access
+from core.agent_profile_service import build_agent_snapshot
 from core.experience import DIGEST_AGENT_ID, candidates_changed, collect_candidates, run_daily_digest
 from core.logging_config import task_id_var, topic_id_var
 from core.task_control import PARKED_TASK_STATUSES, CancelReason
@@ -566,55 +568,104 @@ class TaskCoordinator:
         schedule_id = str(schedule.get("schedule_id") or "")
         if not schedule_id:
             return
+        source_topic_id = str(schedule.get("topic_id") or "")
+        run_mode = "new_topic" if str(schedule.get("run_mode") or "").strip() == "new_topic" else "current_topic"
+        tz_name = str(schedule.get("timezone") or "Asia/Shanghai")
         fired_at = utc_now()
         schedule_log = None
         queue = None
         try:
             logger.info(
-                "task.schedule.fire_start schedule_id=%s topic_id=%s message_type=%s",
+                "task.schedule.fire_start schedule_id=%s topic_id=%s run_mode=%s message_type=%s",
                 schedule_id,
-                str(schedule.get("topic_id") or ""),
+                source_topic_id,
+                run_mode,
                 str(schedule.get("message_type") or "text"),
             )
             next_run_at = compute_next_run_at(
                 str(schedule.get("cron_expr") or ""),
-                str(schedule.get("timezone") or "Asia/Shanghai"),
+                tz_name,
                 base_utc=fired_at,
             )
-            schedule_log = self.store.create_message_schedule_log(schedule_id=schedule_id, status="running", started_at=fired_at)
-            queue = self.store.create_message_queue(
-                topic_id=str(schedule.get("topic_id") or ""),
-                message_type=str(schedule.get("message_type") or "text"),
-                message_content=schedule.get("message_content"),
-                source_schedule_id=schedule_id,
-                source_schedule_log_id=str(schedule_log.get("schedule_log_id") or ""),
+            schedule_log = self.store.create_message_schedule_log(
+                schedule_id=schedule_id,
+                topic_id=source_topic_id or None,
+                status="running",
+                started_at=fired_at,
             )
-            self.store.attach_queue_to_schedule_log(
-                schedule_log_id=str(schedule_log.get("schedule_log_id") or ""),
-                queue_id=str(queue.get("queue_id") or ""),
-            )
+            log_id = str(schedule_log.get("schedule_log_id") or "")
             self.store.mark_message_schedule_triggered(
                 schedule_id=schedule_id,
-                queue_id=str(queue.get("queue_id") or ""),
+                queue_id=None,
                 fired_at=fired_at,
                 next_run_at=next_run_at,
             )
-            schedule_topic = self.store.get_topic(str(schedule.get("topic_id") or "")) or {}
-            _verify_topic_execution_access(schedule_topic, str(schedule_topic.get("agent_id") or ""))
+            schedule_topic = self.store.get_topic(source_topic_id)
+            if not schedule_topic:
+                raise ValueError("topic not found")
+            agent_id = str(schedule_topic.get("agent_id") or "")
+            target_topic_id = source_topic_id
+            if run_mode == "new_topic":
+                exec_user_id = _execution_user_id(schedule_topic)
+                if exec_user_id is None:
+                    raise AgentAccessDeniedError("会话缺少有效用户归属，无法执行任务")
+                try:
+                    profile = require_agent_access(exec_user_id, agent_id)
+                except AgentAccessDeniedError as exc:
+                    if str(exc) == "agent not found":
+                        raise AgentAccessDeniedError("智能体已删除、未发布或当前用户已无访问权限") from exc
+                    raise
+                fired_local = fired_at.astimezone(ZoneInfo(tz_name))
+                schedule_name = str(schedule.get("name") or "").strip() or "定时任务"
+                new_topic = self.store.create_topic(
+                    title=f"{schedule_name} · {fired_local.strftime('%m-%d %H:%M')}",
+                    agent_snapshot=build_agent_snapshot(profile),
+                    permission_mode=schedule_topic.get("permission_mode"),
+                    context={
+                        "source": str(schedule_topic.get("source") or "web"),
+                        "website_id": str(schedule_topic.get("website_id") or ""),
+                        "user_id": exec_user_id,
+                    },
+                )
+                target_topic_id = str(new_topic.get("topic_id") or "")
+                if not target_topic_id:
+                    raise RuntimeError("failed to create topic for scheduled run")
+            else:
+                _verify_topic_execution_access(schedule_topic, agent_id)
+            queue = self.store.create_message_queue(
+                topic_id=target_topic_id,
+                message_type=str(schedule.get("message_type") or "text"),
+                message_content=schedule.get("message_content"),
+                source_schedule_id=schedule_id,
+                source_schedule_log_id=log_id,
+            )
+            queue_id = str(queue.get("queue_id") or "")
+            self.store.attach_queue_to_schedule_log(
+                schedule_log_id=log_id,
+                queue_id=queue_id,
+                topic_id=target_topic_id,
+            )
+            self.store.mark_message_schedule_triggered(
+                schedule_id=schedule_id,
+                queue_id=queue_id,
+                fired_at=fired_at,
+                next_run_at=next_run_at,
+            )
             logger.info(
-                "task.schedule.queue_created schedule_id=%s schedule_log_id=%s queue_id=%s next_run_at=%s",
+                "task.schedule.queue_created schedule_id=%s schedule_log_id=%s queue_id=%s target_topic_id=%s next_run_at=%s",
                 schedule_id,
-                str(schedule_log.get("schedule_log_id") or ""),
-                str(queue.get("queue_id") or ""),
+                log_id,
+                queue_id,
+                target_topic_id,
                 next_run_at,
             )
             await submit_message_task(
-                topic_id=str(schedule.get("topic_id") or ""),
+                topic_id=target_topic_id,
                 message_type=str(schedule.get("message_type") or "text"),
                 message_content=schedule.get("message_content"),
-                source_queue_id=str(queue.get("queue_id") or ""),
+                source_queue_id=queue_id,
                 source_schedule_id=schedule_id,
-                source_schedule_log_id=str(schedule_log.get("schedule_log_id") or ""),
+                source_schedule_log_id=log_id,
                 store=self.store,
                 coordinator=self,
             )

@@ -26,7 +26,7 @@ from core.task_status import TERMINAL_TASK_STATUSES
 from core.skill_admin_service import resolved_chat_settings_payload
 from core.permission_gate import normalize_permission_decision
 from core.task_coordinator import get_task_coordinator
-from core.task_submission_service import compute_next_run_at, submit_message_task
+from core.task_submission_service import compute_next_run_at, normalize_message_prompt, submit_message_task
 from core.topic_files import TopicFileError, list_files, save_upload
 from core.topic_task_store import get_topic_task_store
 from models.schemas import (
@@ -42,9 +42,12 @@ from models.schemas import (
     MessageQueueRecord,
     MessageQueueUpsertRequest,
     MessageScheduleLogPageResponse,
+    MessageScheduleLogRecord,
     MessageScheduleLogsQueryRequest,
     MessageSchedulePageResponse,
     MessageScheduleQueryRequest,
+    MessageScheduleRecentLogsQueryRequest,
+    MessageScheduleRecentLogsResponse,
     MessageScheduleRecord,
     MessageScheduleUpsertRequest,
     RuntimeConfigResponse,
@@ -116,6 +119,7 @@ def api_runtime_config(_ctx: AccountContext = Depends(current_account_context)):
         providers=providers,
         # Pi uses this when a model has no configured window (cell.ts).
         default_context_window=max_context_tokens(get_settings()),
+        timezone=str(getattr(get_settings(), "dataagent_timezone", None) or "Asia/Shanghai"),
     )
 
 
@@ -686,14 +690,54 @@ def api_query_message_schedules(payload: MessageScheduleQueryRequest, request: R
     if payload.topic_id:
         _require_topic(str(payload.topic_id), store_ctx)
     page = _get_store().query_message_schedules(topic_id=payload.topic_id, page=payload.page, page_size=payload.page_size, context=store_ctx)
+    items = page.get("list") if "list" in page else (page.get("items") or [])
     return MessageSchedulePageResponse.model_validate(
         {
             "page": int(page.get("page") or payload.page),
             "page_size": int(page.get("page_size") or payload.page_size),
             "total": int(page.get("total") or 0),
-            "list": [MessageScheduleRecord.model_validate(item) for item in page.get("items") or []],
+            "list": [MessageScheduleRecord.model_validate(item) for item in items],
         }
     )
+
+
+@schedule_router.post("/logs/recent", response_model=MessageScheduleRecentLogsResponse)
+def api_list_recent_message_schedule_logs(payload: MessageScheduleRecentLogsQueryRequest, request: Request):
+    store = _get_store()
+    store_ctx = current_account_context(request).to_store_context()
+    if payload.schedule_id:
+        schedule = store.get_message_schedule(str(payload.schedule_id), context=store_ctx)
+        if not schedule:
+            raise HTTPException(status_code=404, detail="Message schedule not found")
+    page_payload = store.list_recent_message_schedule_logs(
+        schedule_id=str(payload.schedule_id or "").strip() or None,
+        page=payload.page,
+        page_size=payload.page_size,
+        context=store_ctx,
+    )
+    items = page_payload.get("list") if "list" in page_payload else (page_payload.get("items") or [])
+    return MessageScheduleRecentLogsResponse.model_validate(
+        {
+            "page": int(page_payload.get("page") or payload.page),
+            "page_size": int(page_payload.get("page_size") or payload.page_size),
+            "total": int(page_payload.get("total") or 0),
+            "unread_count": int(page_payload.get("unread_count") or 0),
+            "list": items,
+        }
+    )
+
+
+@schedule_router.post("/logs/{schedule_log_id}/read", response_model=MessageScheduleLogRecord)
+def api_mark_message_schedule_log_read(schedule_log_id: str, request: Request):
+    ctx = current_account_context(request)
+    _require_writable_user(ctx)
+    updated = _get_store().mark_message_schedule_log_read(
+        schedule_log_id=schedule_log_id,
+        context=ctx.to_store_context(),
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Message schedule log not found")
+    return MessageScheduleLogRecord.model_validate(updated)
 
 
 @schedule_router.post("", response_model=MessageScheduleRecord)
@@ -702,6 +746,12 @@ def api_create_message_schedule(payload: MessageScheduleUpsertRequest, request: 
     topic_id = str(payload.topic_id or "").strip()
     if not topic_id:
         raise HTTPException(status_code=400, detail="topic_id is required")
+    name = str(payload.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="name is required")
+    message_type = str(payload.message_type or "").strip() or "text"
+    if not normalize_message_prompt(message_type, payload.message_content):
+        raise HTTPException(status_code=400, detail="message_content is required")
     _require_writable_topic(topic_id, ctx, check_agent_access=True)
     schedule_tz = str(payload.timezone or "").strip() or get_settings().dataagent_timezone
     try:
@@ -710,13 +760,14 @@ def api_create_message_schedule(payload: MessageScheduleUpsertRequest, request: 
         raise HTTPException(status_code=400, detail=f"invalid cron_expr or timezone: {exc}") from exc
     created = _get_store().create_message_schedule(
         topic_id=topic_id,
-        name=str(payload.name or "").strip(),
-        message_type=str(payload.message_type or "").strip() or "text",
+        name=name,
+        message_type=message_type,
         message_content=payload.message_content,
         cron_expr=str(payload.cron_expr or "").strip(),
         enabled=bool(payload.enabled),
         timezone=schedule_tz,
         next_run_at=next_run_at,
+        run_mode=payload.run_mode,
     )
     return MessageScheduleRecord.model_validate(created)
 
@@ -726,11 +777,20 @@ def api_update_message_schedule(schedule_id: str, payload: MessageScheduleUpsert
     ctx = current_account_context(request)
     store_ctx = ctx.to_store_context()
     store = _get_store()
-    topic_id = str(payload.topic_id or "").strip()
-    _require_writable_topic(topic_id, ctx, check_agent_access=True)
     existing = store.get_message_schedule(schedule_id, context=store_ctx)
     if not existing:
         raise HTTPException(status_code=404, detail="Message schedule not found")
+    existing_topic_id = str(existing.get("topic_id") or "")
+    _require_writable_topic(existing_topic_id, ctx, check_agent_access=True)
+    topic_id = str(payload.topic_id or "").strip() or existing_topic_id
+    if topic_id != existing_topic_id:
+        _require_writable_topic(topic_id, ctx, check_agent_access=True)
+    name = str(payload.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="name is required")
+    message_type = str(payload.message_type or "").strip() or "text"
+    if not normalize_message_prompt(message_type, payload.message_content):
+        raise HTTPException(status_code=400, detail="message_content is required")
     schedule_tz = (
         str(payload.timezone or "").strip()
         or str(existing.get("timezone") or "").strip()
@@ -743,13 +803,14 @@ def api_update_message_schedule(schedule_id: str, payload: MessageScheduleUpsert
     updated = store.update_message_schedule(
         schedule_id=schedule_id,
         topic_id=topic_id,
-        name=str(payload.name or "").strip(),
-        message_type=str(payload.message_type or "").strip() or "text",
+        name=name,
+        message_type=message_type,
         message_content=payload.message_content,
         cron_expr=str(payload.cron_expr or "").strip(),
         enabled=bool(payload.enabled),
         timezone=schedule_tz,
         next_run_at=next_run_at,
+        run_mode=payload.run_mode,
     )
     if not updated:
         raise HTTPException(status_code=404, detail="Message schedule not found")
@@ -791,13 +852,14 @@ def api_list_message_schedule_logs(schedule_id: str, payload: MessageScheduleLog
         page=payload.page,
         page_size=payload.page_size,
     )
+    items = page_payload.get("list") if "list" in page_payload else (page_payload.get("items") or [])
     return MessageScheduleLogPageResponse.model_validate(
         {
             "schedule_id": schedule_id,
             "page": int(page_payload.get("page") or payload.page),
             "page_size": int(page_payload.get("page_size") or payload.page_size),
             "total": int(page_payload.get("total") or 0),
-            "list": page_payload.get("items") or [],
+            "list": items,
         }
     )
 

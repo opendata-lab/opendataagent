@@ -206,6 +206,17 @@
             </template>
           </el-dropdown>
           <button
+            v-if="canScheduleCurrentTopic"
+            type="button"
+            class="v2-schedule-btn"
+            data-testid="chat-schedule-btn"
+            title="为当前会话创建定时任务"
+            @click="scheduleDialogOpen = true"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14" aria-hidden="true"><circle cx="12" cy="12" r="9" /><polyline points="12 7 12 12 15 14" /></svg>
+            <span>定时</span>
+          </button>
+          <button
             v-if="activeTopicId"
             type="button"
             class="v2-artifacts-toggle"
@@ -256,6 +267,13 @@
       v-if="mcpConfigOpen"
       v-model="mcpConfigOpen"
       :agent-id="agentSelectValue"
+    />
+    <ScheduleFormDialog
+      v-if="scheduleDialogOpen"
+      v-model="scheduleDialogOpen"
+      :topic="currentScheduleTopic"
+      :default-timezone="settings.timezone"
+      :schedule-api="api.scheduleApi"
     />
 
     <!-- Right-side conversation artifact panel -->
@@ -351,6 +369,7 @@ import { createNl2SqlAuditTransport, createNl2SqlTransport } from './nl2sqlTrans
 import { extractLinkedWorkspacePaths, filterDeliverableFiles } from './deliverableFiles'
 import AgentSelector from './AgentSelector.vue'
 import ChatMcpConfigDialog from './ChatMcpConfigDialog.vue'
+import ScheduleFormDialog from './ScheduleFormDialog.vue'
 import { buildCommands } from '@opendataagent/agent-conversation'
 
 const route = useRoute()
@@ -375,7 +394,7 @@ const { topicApi, agentApi } = api
 
 // ── State ────────────────────────────────────────────────────────────────────
 const agents = ref([])
-const settings = reactive({ providers: [], default_provider_id: '', default_model: '', default_context_window: 0 })
+const settings = reactive({ providers: [], default_provider_id: '', default_model: '', default_context_window: 0, timezone: 'Asia/Shanghai' })
 const agentSelectValue = ref('')
 const agentLoading = ref(true)
 const agentLoadError = ref('')
@@ -388,6 +407,7 @@ const searchKeyword = ref('')
 const topics = ref([])
 const activeTopicId = ref('')
 const mcpConfigOpen = ref(false)
+const scheduleDialogOpen = ref(false)
 const digestingTopic = ref(false)
 const activeTaskId = ref('')
 const isStreaming = computed(() => Boolean(activeTaskId.value))
@@ -397,6 +417,12 @@ const pendingMessageId = ref('')
 const usesAdminList = computed(() => authStore.isAdmin)
 const canDigestCurrentTopic = computed(() => Boolean(
   authStore.isAdmin && activeTopicId.value && agentSelectValue.value !== DIGEST_AGENT_ID
+))
+const canScheduleCurrentTopic = computed(() => Boolean(activeTopicId.value && !isReadonlyTopic.value))
+const currentScheduleTopic = computed(() => (
+  activeTopicId.value
+    ? { topic_id: activeTopicId.value, title: currentTopic.value?.title || '', agent_name: currentAgentName.value }
+    : null
 ))
 // Sources are metadata. Administrators list everyone's conversations; each row's
 // can_continue decides whether it opens as a chat or read-only, so there is no
@@ -665,6 +691,7 @@ async function loadSettings() {
     settings.default_provider_id = String(config?.default_provider_id || enabledProviders[0]?.provider_id || '')
     settings.default_model = String(config?.default_model || enabledProviders[0]?.default_model || enabledProviders[0]?.models?.[0] || '')
     settings.default_context_window = Number(config?.default_context_window) || 0
+    settings.timezone = String(config?.timezone || 'Asia/Shanghai')
   } catch {
     // non-fatal
   }
@@ -1564,6 +1591,7 @@ watch(
   gap: 6px;
 }
 
+.v2-schedule-btn,
 .v2-artifacts-toggle,
 .v2-more-actions {
   display: inline-flex; align-items: center; justify-content: center; gap: 5px;
@@ -1573,6 +1601,7 @@ watch(
 .v2-more-actions { width: 32px; padding: 0; }
 .v2-more-actions svg { width: 16px; height: 16px; }
 .v2-more-actions:disabled { opacity: 0.5; cursor: default; }
+.v2-schedule-btn:hover,
 .v2-artifacts-toggle:hover,
 .v2-more-actions:hover:not(:disabled) { background: #F4F6F9; }
 .v2-more-actions:focus-visible { outline: 2px solid #4338CA; outline-offset: 2px; }
