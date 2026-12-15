@@ -590,6 +590,7 @@ class TopicTaskStore(SessionCheckpointStore):
         is_agent_preview: bool = False,
         digest_target_agent_id: str | None = None,
         digest_context: dict[str, Any] | None = None,
+        daily_digest_key: str | None = None,
     ) -> dict[str, Any]:
         self._ensure_ready()
         normalized_context = self._normalize_context(context)
@@ -597,6 +598,7 @@ class TopicTaskStore(SessionCheckpointStore):
         agent_id = str(snapshot.get("agent_id") or DEFAULT_AGENT_ID)
         target_agent_id = str(digest_target_agent_id or "").strip() or None
         digest_context_json = _json_dump(digest_context) if isinstance(digest_context, dict) else None
+        resolved_daily_digest_key = str(daily_digest_key or "").strip() or None
         resolved_permission_mode = normalize_permission_mode(permission_mode)
         topic_id = _new_id("topic")
         conn = self._connect(database=self._schema_name())
@@ -611,8 +613,8 @@ class TopicTaskStore(SessionCheckpointStore):
                         agent_id, agent_snapshot_json, permission_mode,
                         source, website_id, user_id, external_user_id, visitor_id,
                         auth_user_id, auth_username, is_agent_preview, digest_target_agent_id,
-                        digest_context_json
-                    ) VALUES (%s, %s, NULL, NULL, 0, %s, %s, %s, %s, %s, %s, %s, '', '', '', %s, %s, %s)
+                        digest_context_json, daily_digest_key
+                    ) VALUES (%s, %s, NULL, NULL, 0, %s, %s, %s, %s, %s, %s, %s, '', '', '', %s, %s, %s, %s)
                     """,
                     (
                         topic_id,
@@ -627,6 +629,7 @@ class TopicTaskStore(SessionCheckpointStore):
                         1 if is_agent_preview else 0,
                         target_agent_id,
                         digest_context_json,
+                        resolved_daily_digest_key,
                     ),
                 )
             conn.commit()

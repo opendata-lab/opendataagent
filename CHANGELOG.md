@@ -43,6 +43,7 @@
 
 ### Fixed
 
+- 非交互运行（远程 MCP、知识总结）不再继承会话已记住的「本会话不再询问」工具批准，知识总结任务改为以非交互模式提交；每日知识总结防重改为 `da_agent_topic.daily_digest_key` 按 `(agent_id, day)` 的唯一索引，助手改名或并发调度不会重复发起，提交失败时自动清理空会话以便同日重试（[#142](https://github.com/opendata-lab/opendataagent/issues/142)）。新增迁移 `20261215_000055`（仅新增一可空列及唯一索引）。
 - 图表：工具输出带 stderr 警告时仍正常渲染图表；切换会话后迟到的计划批准不再改动当前权限模式（[#191](https://github.com/opendata-lab/opendataagent/pull/191)）。
 - 计划模式说明不再写「只读」；已完成的空深度思考块不再显示（[#190](https://github.com/opendata-lab/opendataagent/pull/190)）。
 - 沙箱结果文件写入失败时不再报告已保存；`grep` 工具按 `limit` 截断总行数（[#192](https://github.com/opendata-lab/opendataagent/pull/192)，[#193](https://github.com/opendata-lab/opendataagent/pull/193)）。

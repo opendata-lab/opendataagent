@@ -190,6 +190,7 @@ def mem_db(monkeypatch):
             current_task_status TEXT,
             digest_target_agent_id TEXT,
             digest_context_json TEXT,
+            daily_digest_key TEXT UNIQUE,
             created_at TEXT DEFAULT CURRENT_TIMESTAMP
         );
         CREATE TABLE da_agent_task (
@@ -2195,3 +2196,126 @@ def test_whole_batch_drops_are_logged(mem_db, monkeypatch, tmp_path, caplog):
     assert any("no_candidates_file" in m and "t_missing" in m for m in messages)
     assert any("unexpected_shape" in m and "payload=dict" in m and "'items'" in m for m in messages)
     assert any("over_limit" in m and f"candidates={experience.MAX_CANDIDATES + 2}" in m for m in messages)
+
+
+def test_daily_digest_key_migration_is_idempotent_and_allows_nulls():
+    import importlib.util
+    import sqlalchemy as sa
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    mig_path = Path(__file__).parents[1] / "alembic/versions/20261215_000055_topic_daily_digest_key.py"
+    spec = importlib.util.spec_from_file_location("mig_000055", mig_path)
+    assert spec and spec.loader
+    mig = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mig)
+
+    engine = sa.create_engine("sqlite:///:memory:")
+    with engine.begin() as conn:
+        conn.execute(sa.text("CREATE TABLE da_agent_topic (topic_id VARCHAR(64) PRIMARY KEY, title VARCHAR(255))"))
+        ctx = MigrationContext.configure(conn)
+        with Operations.context(ctx):
+            mig.upgrade()
+            mig.upgrade()
+
+        insp = sa.inspect(conn)
+        assert "daily_digest_key" in {c["name"] for c in insp.get_columns("da_agent_topic")}
+        assert "uq_da_agent_topic_daily_digest_key" in {i["name"] for i in insp.get_indexes("da_agent_topic")}
+        # Multiple NULLs (normal/manual topics) are allowed; duplicate non-NULL keys fail.
+        conn.execute(sa.text("INSERT INTO da_agent_topic (topic_id, title, daily_digest_key) VALUES ('t1', 'm1', NULL)"))
+        conn.execute(sa.text("INSERT INTO da_agent_topic (topic_id, title, daily_digest_key) VALUES ('t2', 'm2', NULL)"))
+        conn.execute(sa.text("INSERT INTO da_agent_topic (topic_id, title, daily_digest_key) VALUES ('t3', 'd1', 'a1:2026-12-15')"))
+        with pytest.raises(sa.exc.IntegrityError):
+            conn.execute(sa.text("INSERT INTO da_agent_topic (topic_id, title, daily_digest_key) VALUES ('t4', 'd2', 'a1:2026-12-15')"))
+
+
+def _seed_day_task(mem_db, day: date, suffix: str) -> None:
+    day_start, _ = business_day_bounds(day)
+    in_day = (day_start + timedelta(hours=2)).astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")
+    mem_db.execute("INSERT INTO da_agent_topic (topic_id, agent_id, title, is_agent_preview) VALUES (?, ?, 'q', 0)", (f"t_{suffix}", AGENT))
+    mem_db.execute("INSERT INTO da_agent_task (task_id, topic_id, agent_id, task_status, finished_at) VALUES (?, ?, ?, 'finished', ?)", (f"k_{suffix}", f"t_{suffix}", AGENT, in_day))
+    mem_db.execute("INSERT INTO da_agent_message (message_id, topic_id, task_id, sender_type, seq_id, content) VALUES (?, ?, ?, 'user', 1, '问题')", (f"mu_{suffix}", f"t_{suffix}", f"k_{suffix}"))
+    mem_db.execute("INSERT INTO da_agent_message (message_id, topic_id, task_id, sender_type, seq_id, content) VALUES (?, ?, ?, 'assistant', 2, '回答')", (f"ma_{suffix}", f"t_{suffix}", f"k_{suffix}"))
+    mem_db.commit()
+
+
+def test_digest_submission_is_non_interactive_and_guard_handles_rename_concurrency_and_retry(mem_db, monkeypatch):
+    from core import agent_profile_service, task_submission_service, topic_files
+
+    import pymysql
+
+    d_rename, d_conc, d_retry = date(2026, 12, 10), date(2026, 12, 11), date(2026, 12, 12)
+    for d, s in ((d_rename, "r"), (d_conc, "c"), (d_retry, "f")):
+        _seed_day_task(mem_db, d, s)
+
+    seq, agent_name, submitted, should_fail = {"n": 0}, {"v": "交易助手"}, [], {"v": False}
+
+    def fake_create_topic(**kw):
+        seq["n"] += 1
+        tid = f"dt_{seq['n']}"
+        try:
+            mem_db.execute(
+                "INSERT INTO da_agent_topic (topic_id, agent_id, title, digest_target_agent_id, digest_context_json, daily_digest_key) VALUES (?, ?, ?, ?, ?, ?)",
+                (tid, experience.DIGEST_AGENT_ID, kw["title"], kw.get("digest_target_agent_id"), json.dumps(kw.get("digest_context")), kw.get("daily_digest_key")),
+            )
+            mem_db.commit()
+        except sqlite3.IntegrityError as exc:
+            mem_db.rollback()
+            raise pymysql.err.IntegrityError(
+                1062,
+                f"Duplicate entry '{kw.get('daily_digest_key')}' for key 'da_agent_topic.uq_da_agent_topic_daily_digest_key'",
+            ) from exc
+        return {"topic_id": tid}
+
+    def fake_delete_topic(topic_id, context=None):
+        mem_db.execute("DELETE FROM da_agent_topic WHERE topic_id = ?", (topic_id,))
+        mem_db.commit()
+
+    async def fake_submit(**kw):
+        submitted.append(kw)
+        if should_fail["v"]:
+            raise RuntimeError("queue down")
+        return {"task_id": f"task_{kw['topic_id']}"}
+
+    fake_store = SimpleNamespace(
+        list_sdk_records=lambda *, task_id, after_id=0, limit=500: [],
+        create_topic=fake_create_topic,
+        delete_topic=fake_delete_topic,
+    )
+    digest_agent = {"agent_id": experience.DIGEST_AGENT_ID}
+    monkeypatch.setattr(experience, "get_topic_task_store", lambda: fake_store)
+    monkeypatch.setattr(task_submission_service, "submit_message_task", fake_submit)
+    monkeypatch.setattr(topic_files, "save_upload", lambda tid, name, data: {})
+    monkeypatch.setattr(agent_profile_service, "get_agent_profile", lambda aid: digest_agent if aid == experience.DIGEST_AGENT_ID else {"agent_id": aid, "name": agent_name["v"]})
+
+    # 1. Rename assistant then rerun same day -> no second daily digest; submission is non-interactive.
+    t1 = asyncio.run(experience._start_digest(fake_store, digest_agent, AGENT, d_rename))
+    assert t1 is not None and submitted[-1]["interactive"] is False
+    agent_name["v"] = "新名字助手"
+    assert asyncio.run(experience._start_digest(fake_store, digest_agent, AGENT, d_rename)) is None
+    assert mem_db.execute("SELECT COUNT(*) FROM da_agent_topic WHERE daily_digest_key = ?", (f"{AGENT}:{d_rename.isoformat()}",)).fetchone()[0] == 1
+
+    # Manual digest on the same day is unaffected (NULL daily_digest_key) and also non-interactive.
+    manual = asyncio.run(experience.start_manual_digest_runs(day=d_rename, agent_id=AGENT))
+    assert len(manual["runs"]) == 1 and submitted[-1]["interactive"] is False
+
+    # 2. Two concurrent _start_digest calls -> exactly one topic created.
+    async def _run_concurrent():
+        return await asyncio.gather(
+            experience._start_digest(fake_store, digest_agent, AGENT, d_conc),
+            experience._start_digest(fake_store, digest_agent, AGENT, d_conc),
+        )
+
+    res_conc = asyncio.run(_run_concurrent())
+    assert len([t for t in res_conc if t is not None]) == 1
+    assert mem_db.execute("SELECT COUNT(*) FROM da_agent_topic WHERE daily_digest_key = ?", (f"{AGENT}:{d_conc.isoformat()}",)).fetchone()[0] == 1
+
+    # 3. submit raises -> empty topic deleted (key released), rerun same day succeeds.
+    should_fail["v"] = True
+    with pytest.raises(RuntimeError, match="queue down"):
+        asyncio.run(experience._start_digest(fake_store, digest_agent, AGENT, d_retry))
+    assert mem_db.execute("SELECT COUNT(*) FROM da_agent_topic WHERE daily_digest_key = ?", (f"{AGENT}:{d_retry.isoformat()}",)).fetchone()[0] == 0
+    should_fail["v"] = False
+    t_retry = asyncio.run(experience._start_digest(fake_store, digest_agent, AGENT, d_retry))
+    assert t_retry is not None
+    assert mem_db.execute("SELECT COUNT(*) FROM da_agent_topic WHERE daily_digest_key = ?", (f"{AGENT}:{d_retry.isoformat()}",)).fetchone()[0] == 1

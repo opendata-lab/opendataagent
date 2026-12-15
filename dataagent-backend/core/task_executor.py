@@ -163,7 +163,11 @@ async def _execute_task_stream(params: TaskExecutionInput, *,
         if not params.interactive:
             system_prompt += "\n" + (Path(__file__).parents[1]/"prompts/non_interactive_mode.md").read_text()
         await asyncio.to_thread(store.record_task_system_prompt,params.task_id,system_prompt)
-        approved_tools = await asyncio.to_thread(store.get_topic_approved_tools, params.topic_id)
+        approved_tools = (
+            await asyncio.to_thread(store.get_topic_approved_tools, params.topic_id)
+            if params.interactive
+            else []
+        )
         servers = _build_mcp_servers(cfg,(snapshot or {}).get("mcp_server_ids"),agent_snapshot=snapshot)
         ctx = PiRunContext(task_id=params.task_id,topic_id=params.topic_id,run_id=run_id,
             provider_id=provider_id,api_format=api_format,model=model,system_prompt=system_prompt,
