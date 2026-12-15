@@ -31,6 +31,36 @@ PERMISSION_PAYLOAD = {
 }
 
 
+def _patch_executor(monkeypatch, tmp_path, store, execute_fn, *, mcp_servers=None):
+    monkeypatch.setattr(task_executor, "get_topic_task_store", lambda: store)
+    monkeypatch.setattr(task_executor, "resolve_runtime_provider_selection", lambda p, m: {
+        "provider_id": "p1", "model": "m1", "api_format": "/v1/messages", "api_key": "k", "base_url": "https://api.example.com"
+    })
+    monkeypatch.setattr(task_executor, "resolve_enabled_skill_runtime", lambda: {"enabled_roots": {}})
+    monkeypatch.setattr(task_executor, "resolve_agent_skill_runtime", lambda s, r: {"enabled_roots": {}, "primary_folder": ""})
+    ws = tmp_path / "ws"
+    ws.mkdir(exist_ok=True)
+    monkeypatch.setattr(task_executor, "prepare_topic_workspace", lambda *a, **kw: ws)
+    monkeypatch.setattr(task_executor, "build_sandbox_config", lambda *a, **kw: ({"runId": "r1"}, tmp_path / "res"))
+    monkeypatch.setattr(task_executor, "_build_system_prompt", lambda *a, **kw: "sys")
+    monkeypatch.setattr(task_executor, "_build_mcp_servers", lambda *a, **kw: mcp_servers or {})
+    monkeypatch.setattr(task_executor, "execute_pi_run", execute_fn)
+    monkeypatch.setattr(task_executor, "get_settings", lambda: SimpleNamespace(
+        dataagent_timezone="Asia/Shanghai",
+        dataagent_experience_injection_enabled=False,
+        dataagent_ask_user_question_enabled=True,
+        agent_timeout_seconds=1800,
+        dataagent_run_idle_timeout_seconds=300,
+        agent_max_turns=20,
+        agent_max_tool_calls=50,
+        agent_bash_timeout_seconds=60,
+        max_inline_result_bytes=16384,
+        max_context_tokens=128000,
+        prompt_cache_retention="short",
+    ))
+    monkeypatch.setattr(task_executor, "build_governance_settings", lambda *a, **kw: {})
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind,payload", [("permission", PERMISSION_PAYLOAD), ("plan", {"plan": "1. 建表"})])
 async def test_executor_forwards_approved_tools_and_builds_permission_card_fields(monkeypatch, tmp_path, kind, payload):
@@ -62,32 +92,7 @@ async def test_executor_forwards_approved_tools_and_builds_permission_card_field
         )
         return PiRunOutcome(terminal_status="parked")
 
-    monkeypatch.setattr(task_executor, "get_topic_task_store", lambda: _FakeStore())
-    monkeypatch.setattr(task_executor, "resolve_runtime_provider_selection", lambda p, m: {
-        "provider_id": "p1", "model": "m1", "api_format": "/v1/messages", "api_key": "k", "base_url": "https://api.example.com"
-    })
-    monkeypatch.setattr(task_executor, "resolve_enabled_skill_runtime", lambda: {"enabled_roots": {}})
-    monkeypatch.setattr(task_executor, "resolve_agent_skill_runtime", lambda s, r: {"enabled_roots": {}, "primary_folder": ""})
-    monkeypatch.setattr(task_executor, "prepare_topic_workspace", lambda *a, **kw: tmp_path / "ws")
-    (tmp_path / "ws").mkdir()
-    monkeypatch.setattr(task_executor, "build_sandbox_config", lambda *a, **kw: ({"runId": "r1"}, tmp_path / "res"))
-    monkeypatch.setattr(task_executor, "_build_system_prompt", lambda *a, **kw: "sys")
-    monkeypatch.setattr(task_executor, "_build_mcp_servers", lambda *a, **kw: {"dw": {"label": "DW"}})
-    monkeypatch.setattr(task_executor, "execute_pi_run", fake_execute_pi_run)
-    monkeypatch.setattr(task_executor, "get_settings", lambda: SimpleNamespace(
-        dataagent_timezone="Asia/Shanghai",
-        dataagent_experience_injection_enabled=False,
-        dataagent_ask_user_question_enabled=True,
-        agent_timeout_seconds=1800,
-        dataagent_run_idle_timeout_seconds=300,
-        agent_max_turns=20,
-        agent_max_tool_calls=50,
-        agent_bash_timeout_seconds=60,
-        max_inline_result_bytes=16384,
-        max_context_tokens=128000,
-        prompt_cache_retention="short",
-    ))
-    monkeypatch.setattr(task_executor, "build_governance_settings", lambda *a, **kw: {})
+    _patch_executor(monkeypatch, tmp_path, _FakeStore(), fake_execute_pi_run, mcp_servers={"dw": {"label": "DW"}})
 
     result = await task_executor.execute_task_stream(TaskExecutionInput(
         task_id="task-1",
@@ -119,3 +124,41 @@ async def test_executor_forwards_approved_tools_and_builds_permission_card_field
     assert card_data["tool_title"] == "删除表"
     assert card_data["tool_call_id"] == "call-1"
     assert card_data["destructive"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interactive,expected", [(False, []), (True, ["srv1:create_table"])])
+async def test_executor_ignores_remembered_approvals_when_non_interactive(monkeypatch, tmp_path, interactive, expected):
+    captured = {}
+
+    class _FakeStore:
+        def get_session_checkpoint(self, topic_id):
+            return None
+
+        def record_task_system_prompt(self, task_id, system_prompt):
+            pass
+
+        def get_topic_approved_tools(self, topic_id):
+            return ["srv1:create_table"]
+
+    async def fake_execute_pi_run(ctx, *, writer, cancel_reason, segment_handler, operation_handler):
+        captured["approved_tools"] = ctx.approved_tools
+        captured["init_payload"] = ctx.to_init_payload()
+        return PiRunOutcome(terminal_status="success", answer="ok")
+
+    _patch_executor(monkeypatch, tmp_path, _FakeStore(), fake_execute_pi_run)
+
+    result = await task_executor.execute_task_stream(TaskExecutionInput(
+        task_id="task-1",
+        topic_id="topic-1",
+        question="建表",
+        history=[],
+        provider_id="p1",
+        model="m1",
+        interactive=interactive,
+    ))
+
+    assert result.task_status == "finished"
+    assert captured["approved_tools"] == expected
+    assert captured["init_payload"]["approved_tools"] == expected
+    assert captured["init_payload"]["interactive"] is interactive

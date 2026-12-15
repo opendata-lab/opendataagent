@@ -19,6 +19,8 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
+import pymysql
+
 from core.time_utils import business_day_bounds, get_business_tz, to_rfc3339, utc_now
 from core.topic_task_store import _new_id, _safe_json_load, get_topic_task_store
 
@@ -1935,17 +1937,12 @@ def agents_with_tasks(day: date) -> list[str]:
     return sorted(seen)
 
 
-def digest_exists(title: str) -> bool:
-    conn = _connect()
-    try:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT 1 FROM da_agent_topic WHERE agent_id = %s AND user_id IS NULL AND title = %s LIMIT 1",
-                (DIGEST_AGENT_ID, title),
-            )
-            return cur.fetchone() is not None
-    finally:
-        conn.close()
+def daily_digest_key(agent_id: str, day: date) -> str:
+    return f"{agent_id}:{day.isoformat()}"
+
+
+def _is_duplicate_daily_digest_error(exc: BaseException) -> bool:
+    return isinstance(exc, pymysql.err.IntegrityError) and bool(exc.args and exc.args[0] == 1062)
 
 
 async def _launch_digest_for_tasks(
@@ -2001,34 +1998,54 @@ async def _launch_digest_for_tasks(
         "run_day": run_day,
         "source_topic_ids": selected_topic_ids,
     }
+    guard_key = daily_digest_key(agent_id, day) if mode == "daily" and day is not None else None
 
     existing_snapshot = build_existing_knowledge_snapshot(agent_id)
-    topic = store.create_topic(
-        title=resolved_title,
-        agent_snapshot=digest_agent,
-        context={"source": "web", "user_id": None, "system_digest": True},
-        digest_target_agent_id=agent_id,
-        digest_context=digest_context,
-    )
+    try:
+        topic = store.create_topic(
+            title=resolved_title,
+            agent_snapshot=digest_agent,
+            context={"source": "web", "user_id": None, "system_digest": True},
+            digest_target_agent_id=agent_id,
+            digest_context=digest_context,
+            daily_digest_key=guard_key,
+        )
+    except pymysql.err.IntegrityError as exc:
+        if guard_key and _is_duplicate_daily_digest_error(exc):
+            logger.info(
+                "experience.digest.duplicate_skipped agent_id=%s day=%s",
+                agent_id,
+                day.isoformat() if day is not None else "",
+            )
+            return None
+        raise
     topic_id = str(topic["topic_id"])
-    filename = f"sessions-{day.isoformat()}.md" if day is not None else f"sessions-topics-{run_id}.md"
-    save_upload(topic_id, filename, records.encode("utf-8"))
-    save_upload(
-        topic_id,
-        EXISTING_KNOWLEDGE_FILE,
-        json.dumps(existing_snapshot, ensure_ascii=False, indent=2).encode("utf-8"),
-    )
-    scope_desc = f"在 {day.isoformat()} 的会话记录" if day is not None else f"指定的 {len(selected_topic_ids)} 段会话记录"
-    submitted = await submit_message_task(
-        topic_id=topic_id,
-        message_type="text",
-        agent_id=DIGEST_AGENT_ID,
-        message_content=(
-            f"请按 {DIGEST_SKILL} 技能先阅读 uploads/{EXISTING_KNOWLEDGE_FILE} 存量知识快照，"
-            f"再分段阅读 uploads/{filename} 中助手「{agent_name}」"
-            f"（agent_id: {agent_id}）{scope_desc}，将候选写入 {CANDIDATES_FILE}。"
-        ),
-    )
+    try:
+        filename = f"sessions-{day.isoformat()}.md" if day is not None else f"sessions-topics-{run_id}.md"
+        save_upload(topic_id, filename, records.encode("utf-8"))
+        save_upload(
+            topic_id,
+            EXISTING_KNOWLEDGE_FILE,
+            json.dumps(existing_snapshot, ensure_ascii=False, indent=2).encode("utf-8"),
+        )
+        scope_desc = f"在 {day.isoformat()} 的会话记录" if day is not None else f"指定的 {len(selected_topic_ids)} 段会话记录"
+        submitted = await submit_message_task(
+            topic_id=topic_id,
+            message_type="text",
+            agent_id=DIGEST_AGENT_ID,
+            interactive=False,
+            message_content=(
+                f"请按 {DIGEST_SKILL} 技能先阅读 uploads/{EXISTING_KNOWLEDGE_FILE} 存量知识快照，"
+                f"再分段阅读 uploads/{filename} 中助手「{agent_name}」"
+                f"（agent_id: {agent_id}）{scope_desc}，将候选写入 {CANDIDATES_FILE}。"
+            ),
+        )
+    except BaseException:
+        try:
+            store.delete_topic(topic_id)
+        except Exception:
+            logger.warning("experience.digest.cleanup_failed topic_id=%s", topic_id, exc_info=True)
+        raise
     task_id = str((submitted or {}).get("task_id") or "")
     logger.info(
         "experience.digest.started mode=%s agent_id=%s day=%s tasks=%s topic_id=%s task_id=%s",
@@ -2070,12 +2087,6 @@ async def run_daily_digest(day: date) -> list[str]:
 
 
 async def _start_digest(store, digest_agent: dict[str, Any], agent_id: str, day: date) -> str | None:
-    from core.agent_profile_service import get_agent_profile
-
-    profile = get_agent_profile(agent_id) or {}
-    title = digest_title(str(profile.get("name") or agent_id), agent_id, day)
-    if digest_exists(title):
-        return None
     eligible = eligible_digest_tasks(day, agent_id=agent_id)
     if not eligible:
         return None
@@ -2086,7 +2097,6 @@ async def _start_digest(store, digest_agent: dict[str, Any], agent_id: str, day:
         tasks=eligible,
         mode="daily",
         day=day,
-        title=title,
     )
     return str(launched["topic_id"]) if launched else None
 

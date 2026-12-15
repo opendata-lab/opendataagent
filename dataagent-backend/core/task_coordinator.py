@@ -531,7 +531,7 @@ class TaskCoordinator:
         """Once a day after the configured hour, start digests for the previous day.
 
         Starting is idempotent (one digest conversation per assistant and day,
-        found by title), and a Redis key keeps several instances from racing.
+        enforced by a unique key on da_agent_topic), and a Redis key keeps several instances from racing.
         """
         while not self._closing:
             try:
