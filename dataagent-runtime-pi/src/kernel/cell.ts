@@ -19,7 +19,7 @@ import { RunStateMachine } from "./run-state-machine.js";
 import { EventNormalizer, unwrapToolResult } from "./event-normalizer.js";
 
 
-import { connectMcpServers, McpToolError, type McpBridgeResult } from "../mcp/mcp-client.js";
+import { segmentMcp, McpToolError } from "../mcp/extension.js";
 import { redact } from "../observability/redaction.js";
 import { logDiagnostic } from "../protocol/channel.js";
 import { saveResult } from "../context/result-files.js";
@@ -145,7 +145,6 @@ export class Cell {
     let toolCalls = 0;
     let turnCount = 0;
     let limitDenial: string | null = null;
-    let mcpBridge: McpBridgeResult | null = null;
     let activeToolTimer: NodeJS.Timeout | null = null;
     // A non-interactive run (the published MCP endpoint) has nobody to answer a
     // question or approve an operation: it gets no interaction tools, and an
@@ -167,14 +166,7 @@ export class Cell {
     };
 
     try {
-      const deadline = Date.now() + init.limits.total_timeout_seconds * 1000;
-      mcpBridge = await connectMcpServers(init.mcp_servers, { connectTimeoutMs: 10_000,
-        toolSelection: init.mcp_tool_selection,
-        remainingMs: () => deadline - Date.now(),
-        readTimeoutMs: Number(init.runtime_env.DATAAGENT_SQL_READ_TIMEOUT_SECONDS || 300) * 1000,
-        writeTimeoutMs: Number(init.runtime_env.DATAAGENT_SQL_WRITE_TIMEOUT_SECONDS || 60) * 1000 });
-      const mcpToolsByName = new Map<string, any>(mcpBridge.tools.map((tool: any) => [String(tool.name), tool]));
-      const mcpAnnotations = new Map(mcpBridge.tools.map((tool: any) => [String(tool.name), tool.mcpAnnotations ?? {}]));
+      const mcp = segmentMcp(init, toolTitles, this.cancellation.signal);
       const approvedTools = new Set((init.approved_tools ?? []).map((key) => String(key || "").trim()).filter(Boolean));
       // Cache retention must reach the stream options, not merely the init
       // frame: pi-ai defaults to "short" whenever the option is absent.
@@ -199,11 +191,6 @@ export class Cell {
         inlineBytes: init.governance_settings?.max_inline_result_bytes ?? DEFAULT_FOLD_THRESHOLD_BYTES,
         onUiResult: (id, result) => { const unwrapped = unwrapToolResult(result);
           uiResults.set(id, { output: unwrapped.output, meta: unwrapped.output_meta }); } });
-      const reservedNames = new Set(["bash", "read", "write", "edit", "ls", "find", "grep", "AskUserQuestion", "ExitPlanMode"]);
-      for (const tool of mcpBridge.tools as any[]) {
-        if (reservedNames.has(tool.name)) throw new Error("MCP_TOOL_NAME_COLLISION");
-        if (tool.mcpTitle) toolTitles.set(tool.name, tool.mcpTitle);
-      }
       const interactionTools: ToolDefinition[] = [
         { name: "AskUserQuestion", label: "AskUserQuestion", description: "Ask the user a question and end this segment until they answer.",
           parameters: Type.Object({ questions: Type.Array(Type.Object({ question: Type.String(),
@@ -217,20 +204,23 @@ export class Cell {
       if (!interactive) interactionTools.length = 0;
       else if (init.allow_questions === false) interactionTools.splice(0, 1);
       sdk = await createDataAgentSession(init, model, streamFn,
-        [...baseTools, ...mcpBridge.tools, ...interactionTools] as ToolDefinition[]);
+        [...baseTools, ...interactionTools] as ToolDefinition[], mcp);
+      await sdk.session.bindExtensions({});
       const agent = sdk.session.agent;
-      agent.afterToolCall = async (context) => {
+      const { beforeToolCall, afterToolCall } = agent;
+      agent.afterToolCall = async (context, signal) => {
+          const patch = await afterToolCall?.(context, signal);
+          if (patch) context = { ...context, result: { ...context.result, ...patch } };
           const details = context.result?.details as { segment_failed?: boolean; error?: string } | undefined;
           if (details?.segment_failed) segmentError = details.error || "Sandbox command failed";
 
           const foldThreshold = init.governance_settings?.max_inline_result_bytes ?? DEFAULT_FOLD_THRESHOLD_BYTES;
           const toolResult = context.result;
-          const mcpWrite = mcpAnnotations.has(context.toolCall.name) &&
-            (mcpAnnotations.get(context.toolCall.name)?.readOnlyHint !== true || mcpAnnotations.get(context.toolCall.name)?.destructiveHint === true);
-          if (mcpWrite && toolResult?.isError) segmentError = "MCP_WRITE_FAILED: check the external operation state before retrying";
-          if ((toolResult?.details as { storage_path?: string })?.storage_path) return undefined;
+          const mcpWrite = mcp.tools.get(context.toolCall.name)?.write;
+          if (mcpWrite && (patch?.isError ?? context.isError)) segmentError = "MCP_WRITE_FAILED: check the external operation state before retrying";
+          if ((toolResult?.details as { storage_path?: string })?.storage_path) return patch;
           if (!toolResult || !Array.isArray(toolResult.content)) {
-            return undefined;
+            return patch;
           }
 
           // Measure and persist every text block, not just the first. A small
@@ -243,7 +233,7 @@ export class Cell {
           const nonTextBlockCount = toolResult.content.length - textBlocks.length;
           const rawText = textBlocks.map((block) => String(block.text ?? "")).join("\n");
           if (!shouldFold(rawText, foldThreshold)) {
-            return undefined;
+            return patch;
           }
 
           // Register the UI's copy before folding anything. The two used to be
@@ -347,7 +337,9 @@ export class Cell {
               details: { error: segmentError, segment_failed: true }, isError: true };
           }
         };
-      agent.beforeToolCall = async (context) => {
+      agent.beforeToolCall = async (context, signal) => {
+          const decision = await beforeToolCall?.(context, signal);
+          if (decision?.block) return decision;
           if (parked) {
             normalizer.markNotExecuted(String(context.toolCall?.id ?? ""));
             return { block: true, reason: "Not executed: waiting for user" };
@@ -366,15 +358,13 @@ export class Cell {
           // but a tool added later must not be able to skip it by forgetting.
           const toolCallId = String(context.toolCall?.id ?? "");
           const toolName = String(context.toolCall?.name ?? "");
-          const args = (context.toolCall?.arguments ?? {}) as Record<string, unknown>;
-          const hints = mcpAnnotations.get(toolName);
-          const isMcp = mcpAnnotations.has(toolName);
-          const mcpTool = mcpToolsByName.get(toolName);
+          const mcpTool = mcp.tools.get(toolName);
+          const hints = mcpTool?.hints;
           const destructive = hints?.destructiveHint === true;
-          const write = isMcp && (hints?.readOnlyHint !== true || destructive);
+          const write = mcpTool?.write;
           const mode = planApproved ? "acceptEdits" : init.permission_mode ?? "default";
-          const mcpToolName = mcpTool?.mcpToolName;
-          const toolKey = mcpTool?.mcpServerIdentity && mcpToolName ? `${mcpTool.mcpServerIdentity}:${mcpToolName}` : "";
+          const mcpToolName = mcpTool?.raw;
+          const toolKey = mcpTool?.fingerprint && mcpToolName ? `${mcpTool.fingerprint}:${mcpToolName}` : "";
           const sessionApproved = !destructive && Boolean(toolKey && approvedTools.has(toolKey));
           const needsApproval = write && !sessionApproved && mode !== "bypassPermissions" && (mode !== "acceptEdits" || destructive);
           const reason =
@@ -402,10 +392,10 @@ export class Cell {
               tool_call_id: toolCallId,
               tool_name: toolName,
               mcp_tool_name: mcpToolName,
-              arguments: args, annotations: hints, plan_approved: planApproved,
+              arguments: context.args, annotations: hints, plan_approved: planApproved,
               ...(toolTitles.get(toolName) ? { tool_title: toolTitles.get(toolName) } : {}),
-              server_name: mcpTool?.mcpServerName,
-              server_identity: mcpTool?.mcpServerIdentity,
+              server_name: mcpTool?.server,
+              server_identity: mcpTool?.fingerprint,
             });
             return { block: true, reason: "Not executed: waiting for approval" };
           }
@@ -504,22 +494,16 @@ export class Cell {
         let result = operation.operation_result;
         if (operation.operation_status !== "done") {
           if (!onOperationResult) throw new Error("Operation result persistence unavailable");
-          const expectedMcpToolName = operation.payload.mcp_tool_name;
-          const tool: any = expectedMcpToolName
-            ? mcpBridge.tools.find(
-                (t: any) =>
-                  t.mcpToolName === expectedMcpToolName &&
-                  t.mcpServerIdentity === operation.payload.server_identity &&
-                  (operation.payload.server_name === undefined || t.mcpServerName === operation.payload.server_name)
-              )
-            : undefined;
-          if (!tool) throw new Error("Approved MCP tool is no longer available");
+          const tool = await mcp.approved(sdk.session, operation.payload);
           // Already counted when the call parked for approval in the previous segment.
           const turn_id = normalizer.turnId;
           const toolCallId = String(operation.payload.tool_call_id || operation.request_id);
           emit(normalizer.toolStarted(toolCallId, tool.name, redact(operation.payload.arguments ?? {})));
           try {
-            result = await tool.execute(toolCallId, operation.payload.arguments, this.cancellation.signal);
+            const signal = this.cancellation.signal;
+            const args = tool.prepareArguments?.(operation.payload.arguments) ?? operation.payload.arguments;
+            result = await tool.execute(toolCallId, args, signal, undefined,
+              sdk.session.extensionRunner.createToolContext(toolCallId, signal));
           } catch (error) {
             // A server error is a known outcome; a lost transport is not.
             if (!(error instanceof McpToolError)) throw error;
@@ -617,11 +601,12 @@ export class Cell {
         activeToolTimer = null;
       }
       this.agent = null;
-      sdk?.session.dispose();
-      // A failed sandbox cleanup must still propagate (the backend then removes
-      // the container itself), but never strand MCP transports or stdio children.
-      try { await sandbox?.close(); }
-      finally { await mcpBridge?.close(); mcpBridge = null; }
+      this.session = null;
+      try { await sdk?.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); }
+      finally {
+        sdk?.session.dispose();
+        await sandbox?.close();
+      }
       // Whatever was never consumed goes now, on every exit path — a run that
       // failed or was cancelled mid-tool would otherwise leave results behind.
       if (uiResults.unconsumed > 0) {

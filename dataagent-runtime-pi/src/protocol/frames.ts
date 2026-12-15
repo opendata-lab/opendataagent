@@ -76,6 +76,8 @@ export interface ToolStartedPayload extends Record<string, unknown> {
 }
 
 export interface McpServerConfig {
+  deferred?: boolean;
+  description?: string;
   name: string;
   /** Registry display name used as `<server>` in `mcp__<server>__<tool>`. */
   label?: string;
