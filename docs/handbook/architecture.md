@@ -78,3 +78,4 @@ topic 文件位于宿主机 `DATAAGENT_HOST_ROOT/<topic_id>/`；workspace 供上
 - [会话 API](api.md)
 - [Widget 嵌入](widget.md)
 - [部署指南](../../deploy/README.md)
+- [平台后端统一为 TypeScript + Pi 的选型评估（待决策）](../reports/2026-12-15-typescript-pi-runtime-review.md)
