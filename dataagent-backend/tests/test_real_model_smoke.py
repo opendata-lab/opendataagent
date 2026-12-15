@@ -332,3 +332,86 @@ def test_evaluators_and_result_formatting_pass_and_fail():
     assert by_name["mcp-fixture: CallToolRequest logged (>= 1)"] is False
     assert by_name["mcp-fixture: write-state file has 0 writes"] is False
     assert smoke.format_final_result(bad_checks) == ("RESULT FAIL", 1)
+
+
+def _make_run(
+    label: str,
+    *,
+    statuses: list[str] | None = None,
+    final_status: str = "finished",
+    terminal_sse: str | None = "run.completed",
+    answer: str = "",
+    tool_calls: list[smoke.ToolCall] | None = None,
+) -> smoke.RunResult:
+    return smoke.RunResult(
+        label=label,
+        topic_id=f"t-{label}",
+        task_id=f"k-{label}",
+        statuses=statuses if statuses is not None else ["running", final_status],
+        final_status=final_status,
+        terminal_sse=terminal_sse,
+        answer=answer,
+        tool_calls=tool_calls or [],
+    )
+
+
+def test_evaluate_mcp_deferred_pass_and_fail():
+    ok_run = _make_run(
+        "mcp-deferred",
+        answer="total 为 1000。",
+        tool_calls=[
+            smoke.ToolCall(tool_call_id="d1", tool_name="tool_search", completed=True),
+            smoke.ToolCall(tool_call_id="d2", tool_name="mcp__real_smoke_mcp_deferred__smoke_read_large", output={"total": 1000}, completed=True),
+        ],
+    )
+    assert all(c.passed for c in smoke.evaluate_mcp_deferred(ok_run, mcp_call_count=1))
+
+    wrong_order = _make_run(
+        "mcp-deferred-order",
+        answer="1000",
+        tool_calls=[
+            smoke.ToolCall(tool_call_id="d1", tool_name="mcp__srv__smoke_read_large", completed=True),
+            smoke.ToolCall(tool_call_id="d2", tool_name="tool_search", completed=True),
+        ],
+    )
+    order_by_name = {c.name: c.passed for c in smoke.evaluate_mcp_deferred(wrong_order, mcp_call_count=1)}
+    assert order_by_name["mcp-deferred: tool_search called before MCP tool"] is False
+    assert order_by_name["mcp-deferred: called smoke_read_large"] is True
+
+    failed_run = _make_run(
+        "mcp-deferred-fail",
+        final_status="error",
+        terminal_sse="run.failed",
+        tool_calls=[smoke.ToolCall(tool_call_id="d3", tool_name="mcp__srv__smoke_read_large", completed=True, is_error=True)],
+    )
+    assert all(not c.passed for c in smoke.evaluate_mcp_deferred(failed_run, mcp_call_count=0))
+
+
+def test_evaluate_write_approved_pass_and_fail():
+    ok_run = _make_run(
+        "mcp-write-approved",
+        statuses=["waiting", "running", "waiting_permission", "running", "finished"],
+        answer="写入成功，返回结果 count=1。",
+        tool_calls=[
+            smoke.ToolCall(tool_call_id="w1", tool_name="mcp__real_smoke_mcp__smoke_write_record", output={"ok": True, "count": 1}, completed=True),
+        ],
+    )
+    assert all(c.passed for c in smoke.evaluate_write_approved(ok_run, mcp_write_count=1))
+    dup_by_name = {c.name: c.passed for c in smoke.evaluate_write_approved(ok_run, mcp_write_count=2)}
+    assert dup_by_name["mcp-write-approved: fixture write count == 1"] is False
+
+    bad_run = _make_run(
+        "mcp-write-bad",
+        answer="调用 smoke_write_record(value='smoke-approved-write') 未成功，权限被拒绝。",
+        tool_calls=[
+            smoke.ToolCall(tool_call_id="w2", tool_name="mcp__real_smoke_mcp__smoke_write_record", completed=False, is_error=True, not_executed=True),
+        ],
+    )
+    bad_by_name = {c.name: c.passed for c in smoke.evaluate_write_approved(bad_run, mcp_write_count=0)}
+    assert bad_by_name == {
+        "mcp-write-approved: permission card appeared": False,
+        "mcp-write-approved: task finished": True,
+        "mcp-write-approved: called smoke_write_record": False,
+        "mcp-write-approved: fixture write count == 1": False,
+        "mcp-write-approved: answer reports success": False,
+    }

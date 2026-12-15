@@ -4,10 +4,14 @@
 
 ## [Unreleased]
 
-对话组件包 `@opendataagent/agent-conversation` 与应用同版本发布（0.7.0）。
+对话组件包 `@opendataagent/agent-conversation` 与应用同版本发布（0.8.0）。
+
+**0.8.0 升级须知**：新增迁移 `20261213_000053`、`20261214_000054`、`20261215_000055`（只加列和索引，000053 另回填运行记录的会话 ID；降级需恢复备份），升级前先运行 `scripts/backup-db.sh`。stdio MCP 子进程的默认环境变量由 `HOME`、`LOGNAME`、`PATH`、`SHELL`、`TERM`、`USER` 收窄为 `PATH`、`HOME`（另加该 MCP 记录里配置的 env），依赖 `USER` 等变量的 stdio MCP 需要把变量写进 MCP 配置；已移除 SSE 传输方式（HTTP MCP 请使用 Streamable HTTP）。
 
 ### Added
 
+- 定时任务（[#141](https://github.com/opendata-lab/opendataagent/issues/141)，[#209](https://github.com/opendata-lab/opendataagent/pull/209)）：会话顶部「定时」按钮按当前会话预填名称、消息、周期（每天/每周/每月或 5 段 cron）、时区和运行方式——「回到当前会话」（每次追加到本会话，保留上下文）或「每次新开会话」（同一智能体、同一所有者新建会话）。「定时任务」页列出我的定时任务（启停、编辑、删除、下次运行、最近状态）和最近运行记录，未读运行带标记，侧栏显示未读数。运行以会话所有者身份走正常发送流程，状态分成功、失败、等待处理（停在提问或审批卡片）。迁移 `20261213_000053`。
+- MCP 服务「按需加载」（[#185](https://github.com/opendata-lab/opendataagent/issues/185)，[#213](https://github.com/opendata-lab/opendataagent/pull/213)）：管理台可对单个 MCP 服务勾选按需加载，模型开始时只看到 `tool_search`，需要时搜索再调用，工具多的服务不再占满上下文。默认关闭，已有服务不变。迁移 `20261214_000054`。
 - 智能体按服务勾选 MCP 工具（[#151](https://github.com/opendata-lab/opendataagent/issues/151)，[#200](https://github.com/opendata-lab/opendataagent/pull/200)）：智能体配置页在每个绑定的 MCP 服务下列出工具（名称、说明、只读/写入/破坏性标签）。默认「全部（含未来新增）」；切到「仅选中」后，只有勾选的工具交给模型，未勾选的工具模型看不到，服务以后新增的工具也不会自动加入。正在等待审批的任务按它开始时的选择执行。管理台「MCP 检测」结果新增工具说明。新增迁移 `20261213_000052`（`da_agent_profile` 只加一列），升级前先运行 `scripts/backup-db.sh`。
 - 对话组件与运行时新增自动压缩进行中提示：长会话触发上下文压缩期间，运行中状态行显示「正在压缩会话…」，压缩完成、恢复输出或运行结束后自动清除。运行时新增 `context.compaction_started` 与 `context.compaction_completed` 中性事件并同步事件契约（见[设计](docs/design/2026-12-09-context-compaction-small-window-design.md)）。
 - 知识修改历史：生效知识每次变化（新建、编辑、通过更新提案、停用/启用、恢复）都保存完整版本，知识抽屉底部「修改历史」可查看任一版本并恢复；升级前已有的知识在第一次变化时先保存原内容。新增迁移 `20261210_000051`（只新增一张表）。
@@ -24,6 +28,9 @@
 
 ### Changed
 
+- MCP 改由 Pi 1.10 自带的 MCP 扩展运行（[#213](https://github.com/opendata-lab/opendataagent/pull/213)）：连接、工具发现与分页、命名（`mcp__<服务>__<工具>`）、列表变更、重连和工具搜索都交给 Pi，DataAgent 只保留一个扩展处理审批、续执行、超时（读 300 秒 / 写 60 秒，且不超过剩余运行时间）和大结果落盘；运行时代码减少约 165 行。HTTP MCP 只发送配置的请求头（关闭 Pi 的 OAuth）；每个 Pi 进程使用独立临时目录，结束即删除。工具重名时的后缀可能与之前不同（审批按原始工具名匹配，不受影响）。
+- 对话组件（[#211](https://github.com/opendata-lab/opendataagent/pull/211)）：回答还没有内容时，状态行依次显示「正在准备环境…」「正在连接工具…」「正在思考…」；失败的工具步骤自动展开；折叠行显示步数，如「已工作 2 分 10 秒 · 6 步」。主站与 Widget 一致。
+- 图表技能规则精简（[#210](https://github.com/opendata-lab/opendataagent/pull/210)）：去掉会诱导模型把 `chart_spec` JSON 贴进回答的说明，几条「不要自己画图」合并为一条；折叠视图只把成功的图表提到结论下方，失败后重试成功时不再并排显示错误卡片。
 - 会话文件面板只显示产物（[#205](https://github.com/opendata-lab/opendataagent/pull/205)）：主聊天页右侧「文件」只列出 `output/`、`uploads/` 和助手回答里链接到的文件，临时脚本和中间文件不再显示。CSV、Excel（`.xlsx`，按 sheet 分页）以表格预览，Markdown 渲染显示并可切换源码，最多显示前 200 行；主聊天页与消息文件卡片（含 Widget）共用同一个预览组件。SQL 导出卡片可链接工作区内任意路径的文件。
 - 运行时 Pi 由 1.4.0 升级到 1.10.0（[#203](https://github.com/opendata-lab/opendataagent/pull/203)），带上上游修复：`tool_search` 支持中文等非 ASCII 检索、stdio MCP 子进程退出清理等；工具参数校验改用 pi-schema，会自动纠正数字字符串、单值数组等常见格式问题。
 - 失败、超时、输出截断或手动停止的一轮也保存会话记录，下一轮助手能看到上一轮做到哪里；运行超时时先通知运行时停止并收集记录，再按原错误码结束（[#167](https://github.com/opendata-lab/opendataagent/issues/167)，[#197](https://github.com/opendata-lab/opendataagent/pull/197)）。
@@ -43,6 +50,7 @@
 
 ### Fixed
 
+- 定时任务后端（[#209](https://github.com/opendata-lab/opendataagent/pull/209)）：两个列表接口始终返回空列表；运行停在卡片或续执行后运行记录一直显示运行中；更新时权限检查顺序错误；空名称或空消息在创建时未拒绝；持续失败的定时任务可能每次扫描都重复触发（现在先推进下次运行时间）。
 - 非交互运行（远程 MCP、知识总结）不再继承会话已记住的「本会话不再询问」工具批准，知识总结任务改为以非交互模式提交；每日知识总结防重改为 `da_agent_topic.daily_digest_key` 按 `(agent_id, day)` 的唯一索引，助手改名或并发调度不会重复发起，提交失败时自动清理空会话以便同日重试（[#142](https://github.com/opendata-lab/opendataagent/issues/142)）。新增迁移 `20261215_000055`（仅新增一可空列及唯一索引）。
 - 图表：工具输出带 stderr 警告时仍正常渲染图表；切换会话后迟到的计划批准不再改动当前权限模式（[#191](https://github.com/opendata-lab/opendataagent/pull/191)）。
 - 计划模式说明不再写「只读」；已完成的空深度思考块不再显示（[#190](https://github.com/opendata-lab/opendataagent/pull/190)）。

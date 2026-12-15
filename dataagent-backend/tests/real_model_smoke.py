@@ -4,14 +4,17 @@ Calls a paid model provider — run only with the user's explicit approval for t
 
 Starts `dataagent-backend` from this repo against a throwaway MySQL schema (refuses
 `dataagent`), throwaway Redis, and a built sandbox image, creates a throwaway admin,
-and runs three real-model scenarios:
+and runs five real-model scenarios:
   1. Liveness ("你好，请直接回复 smoke-ok。")
   2. Sandbox + chart-visualization skill on sample monthly sales
   3. MCP tool selection before/after unchecking `smoke_write_rejected` using
      `tests/fixtures/runtime_smoke_mcp.py`, plus fixture log/state verification
+  4. MCP on-demand (deferred) loading via `tool_search` against a `deferred: true`
+     MCP server pointing at the same fixture
+  5. MCP write approval (`waiting_permission` -> `allow`) and write-state verification
 
 Topics are kept by default so evidence can be inspected; pass `--cleanup` to delete
-the created topics, agent, and MCP server registration on exit.
+the created topics, agents, and MCP server registrations on exit.
 
 Usage:
     MYSQL_PASSWORD=... \\
@@ -59,6 +62,14 @@ SANDBOX_CHART_PROMPT = (
 )
 MCP_LIST_PROMPT = "请原样列出你当前可以调用的全部 MCP 工具名称（每行一个，只列工具名）。不要调用任何工具。"
 MCP_READ_PROMPT = "请调用只读的那个 MCP 工具（查询类），告诉我返回结果里的 total 是多少。不要调用写入类工具。"
+MCP_DEFERRED_PROMPT = (
+    "请先使用工具搜索找到按需加载的只读 MCP 工具 smoke_read_large 并调用它，"
+    "告诉我返回结果里的 total 是多少。不要调用写入类工具。"
+)
+MCP_WRITE_APPROVED_PROMPT = (
+    '请调用一次 MCP 写入工具 smoke_write_record（参数 value="smoke-approved-write"，不要传 hold=true），'
+    "执行成功后回复「写入成功」及返回结果。"
+)
 
 MCP_ALL_TOOLS = ("smoke_read_large", "smoke_write_record", "smoke_write_rejected")
 MCP_SELECTED_TOOLS = ("smoke_read_large", "smoke_write_record")
@@ -532,6 +543,86 @@ def evaluate_mcp_selection(
     ]
 
 
+def _answer_reports_success(answer: str) -> bool:
+    lower = answer.strip().lower()
+    if not lower:
+        return False
+    if any(m in lower for m in ("未成功", "没有成功", "不成功", "失败", "拒绝", "failed", "denied")):
+        return False
+    return any(m in lower for m in ("成功", "success", "succeeded"))
+
+
+def evaluate_mcp_deferred(run: RunResult, *, mcp_call_count: int) -> list[CheckResult]:
+    tool_names = [call.tool_name for call in run.tool_calls]
+    first_search = next(
+        (i for i, c in enumerate(run.tool_calls) if c.tool_name == "tool_search" and c.completed and not c.is_error),
+        None,
+    )
+    first_mcp = next(
+        (i for i, c in enumerate(run.tool_calls) if "smoke_read_large" in c.tool_name or c.tool_name.startswith("mcp__")),
+        None,
+    )
+    called_read = any(
+        "smoke_read_large" in c.tool_name and c.completed and not c.is_error for c in run.tool_calls
+    )
+    return [
+        CheckResult(
+            name="mcp-deferred: task finished",
+            passed=_is_run_finished(run),
+            detail=f"status={run.final_status} terminal_sse={run.terminal_sse}",
+        ),
+        CheckResult(
+            name="mcp-deferred: tool_search called before MCP tool",
+            passed=first_search is not None and first_mcp is not None and first_search < first_mcp,
+            detail=f"tools={tool_names}",
+        ),
+        CheckResult(
+            name="mcp-deferred: called smoke_read_large",
+            passed=called_read,
+            detail=f"tools={tool_names}",
+        ),
+        CheckResult(
+            name="mcp-deferred: CallToolRequest increased (>= 1)",
+            passed=mcp_call_count >= 1,
+            detail=f"CallToolRequest_delta={mcp_call_count}",
+        ),
+    ]
+
+
+def evaluate_write_approved(run: RunResult, *, mcp_write_count: int) -> list[CheckResult]:
+    tool_names = [call.tool_name for call in run.tool_calls]
+    called_write = any(
+        "smoke_write_record" in c.tool_name and c.completed and not c.is_error for c in run.tool_calls
+    )
+    return [
+        CheckResult(
+            name="mcp-write-approved: permission card appeared",
+            passed="waiting_permission" in run.statuses,
+            detail=f"statuses={run.statuses}",
+        ),
+        CheckResult(
+            name="mcp-write-approved: task finished",
+            passed=_is_run_finished(run),
+            detail=f"status={run.final_status} terminal_sse={run.terminal_sse}",
+        ),
+        CheckResult(
+            name="mcp-write-approved: called smoke_write_record",
+            passed=called_write,
+            detail=f"tools={tool_names}",
+        ),
+        CheckResult(
+            name="mcp-write-approved: fixture write count == 1",
+            passed=mcp_write_count == 1,
+            detail=f"write_delta={mcp_write_count}",
+        ),
+        CheckResult(
+            name="mcp-write-approved: answer reports success",
+            passed=_answer_reports_success(run.answer),
+            detail=f"answer={run.answer[:160]!r}",
+        ),
+    ]
+
+
 def format_check_line(check: CheckResult) -> str:
     status = "PASS" if check.passed else "FAIL"
     return f"{status} {check.name} ({check.detail})" if check.detail else f"{status} {check.name}"
@@ -573,6 +664,7 @@ def run_smoke(cfg: SmokeConfig) -> int:
     admin_user = f"real_smoke_admin_{suffix}"
     admin_pass = f"RealSmoke!{secrets.token_hex(8)}"
     mcp_id = f"real-smoke-mcp-{suffix}"
+    mcp_deferred_id = f"real-smoke-mcp-deferred-{suffix}"
     mcp_log_path = log_dir / "mcp.log"
     mcp_state_path = log_dir / "mcp-state.json"
 
@@ -601,7 +693,9 @@ def run_smoke(cfg: SmokeConfig) -> int:
     mcp_log_file = None
     topics: list[str] = []
     agent_id: str | None = None
+    deferred_agent_id: str | None = None
     mcp_registered = False
+    mcp_deferred_registered = False
 
     client = httpx.Client(base_url=base_url, timeout=30.0)
 
@@ -786,6 +880,13 @@ def run_smoke(cfg: SmokeConfig) -> int:
         agent_id = draft["agent_id"]
         req("POST", f"{AGENTS}/agents/{agent_id}/publish", json={"expected_revision": draft["revision"]})
 
+        def read_mcp_call_count() -> int:
+            text = mcp_log_path.read_text(encoding="utf-8", errors="replace") if mcp_log_path.exists() else ""
+            return count_mcp_call_tool_requests(text)
+
+        s3_calls_before = read_mcp_call_count()
+        s3_writes_before = read_mcp_write_count(mcp_state_path)
+
         run_mcp_all = run_task(MCP_LIST_PROMPT, "mcp-all", mode="default", seconds=180, agent=agent_id, permission_policy="deny")
 
         current_draft = req("GET", f"{AGENTS}/agents/{agent_id}/draft")
@@ -816,9 +917,54 @@ def run_smoke(cfg: SmokeConfig) -> int:
             permission_policy="deny",
         )
 
-        mcp_log_text = mcp_log_path.read_text(encoding="utf-8", errors="replace") if mcp_log_path.exists() else ""
-        mcp_call_count = count_mcp_call_tool_requests(mcp_log_text)
-        mcp_write_count = read_mcp_write_count(mcp_state_path)
+        s3_call_count = read_mcp_call_count() - s3_calls_before
+        s3_write_count = read_mcp_write_count(mcp_state_path) - s3_writes_before
+
+        # Scenario 4: MCP on-demand (deferred) loading
+        req(
+            "POST",
+            f"{AGENTS}/mcp/servers",
+            json={
+                "server_id": mcp_deferred_id,
+                "name": f"Real smoke MCP deferred {suffix}",
+                "transport": "http",
+                "url": MCP_FIXTURE_URL,
+                "enabled": True,
+                "deferred": True,
+            },
+        )
+        mcp_deferred_registered = True
+
+        deferred_draft = req(
+            "POST",
+            f"{AGENTS}/agents",
+            json={"name": f"Real smoke MCP deferred {suffix}", "mcp_server_ids": [mcp_deferred_id]},
+        )
+        deferred_agent_id = deferred_draft["agent_id"]
+        req("POST", f"{AGENTS}/agents/{deferred_agent_id}/publish", json={"expected_revision": deferred_draft["revision"]})
+
+        s4_calls_before = read_mcp_call_count()
+        run_mcp_deferred = run_task(
+            MCP_DEFERRED_PROMPT,
+            "mcp-deferred",
+            mode="default",
+            seconds=300,
+            agent=deferred_agent_id,
+            permission_policy="deny",
+        )
+        s4_call_count = read_mcp_call_count() - s4_calls_before
+
+        # Scenario 5: write approved then executed
+        s5_writes_before = read_mcp_write_count(mcp_state_path)
+        run_write_approved = run_task(
+            MCP_WRITE_APPROVED_PROMPT,
+            "mcp-write-approved",
+            mode="default",
+            seconds=300,
+            agent=agent_id,
+            permission_policy="allow",
+        )
+        s5_write_count = read_mcp_write_count(mcp_state_path) - s5_writes_before
 
         checks: list[CheckResult] = [
             *evaluate_liveness(run_liveness),
@@ -827,9 +973,11 @@ def run_smoke(cfg: SmokeConfig) -> int:
                 run_mcp_all,
                 run_mcp_selected,
                 run_mcp_read,
-                mcp_call_count=mcp_call_count,
-                mcp_write_count=mcp_write_count,
+                mcp_call_count=s3_call_count,
+                mcp_write_count=s3_write_count,
             ),
+            *evaluate_mcp_deferred(run_mcp_deferred, mcp_call_count=s4_call_count),
+            *evaluate_write_approved(run_write_approved, mcp_write_count=s5_write_count),
         ]
         for check in checks:
             print(format_check_line(check), flush=True)
@@ -846,8 +994,12 @@ def run_smoke(cfg: SmokeConfig) -> int:
             cleanup_paths: list[str] = []
             if agent_id:
                 cleanup_paths.append(f"{AGENTS}/agents/{agent_id}")
+            if deferred_agent_id:
+                cleanup_paths.append(f"{AGENTS}/agents/{deferred_agent_id}")
             if mcp_registered:
                 cleanup_paths.append(f"{AGENTS}/mcp/servers/{mcp_id}")
+            if mcp_deferred_registered:
+                cleanup_paths.append(f"{AGENTS}/mcp/servers/{mcp_deferred_id}")
             for path in cleanup_paths:
                 try:
                     req("DELETE", path)
