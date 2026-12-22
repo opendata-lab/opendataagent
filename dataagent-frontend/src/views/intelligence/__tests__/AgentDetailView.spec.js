@@ -161,12 +161,16 @@ describe('per-agent MCP tool selection', () => {
     await flushPromises()
     const [web, ops] = wrapper.findAll('.mcp-tools')
     expect(dataagentApi.detectMcpServer.mock.calls).toEqual([['web'], ['ops']])
-    expect(web.findAll('.risk').map(label => label.text())).toEqual(['只读', '写入', '破坏性'])
-    for (const text of ['查询', 'get.item', '按编号查询']) expect(web.text()).toContain(text)
+    expect(web.text()).toContain('全部 3 个工具')
+    expect(web.find('.tool-list').exists()).toBe(false)
+    await ops.get('.toggle-btn').trigger('click')
     expect(ops.text()).toContain('other')
     expect(ops.text()).not.toContain('get.item')
     expect(wrapper.vm.dirty).toBe(false)
-    await web.findAll('input')[2].setValue(false)
+    await web.get('select').setValue('selected')
+    expect(web.findAll('.risk').map(label => label.text())).toEqual(['破坏性', '只读', '写入'])
+    for (const text of ['查询', 'get.item', '按编号查询']) expect(web.text()).toContain(text)
+    await web.findAll('input[type="checkbox"]')[0].setValue(false)
     const selection = { web: ['get.item', 'save'] }
     const saved = { ...draft, mcp_tool_selection: selection, revision: 4 }
     dataagentApi.updateAgent.mockResolvedValueOnce(saved)
@@ -174,7 +178,7 @@ describe('per-agent MCP tool selection', () => {
     expect(dataagentApi.updateAgent).toHaveBeenCalledWith('agent_1', expect.objectContaining({
       expected_revision: 3, mcp_tool_selection: selection,
     }))
-    expect(web.findAll('input')[2].element.checked).toBe(false)
+    expect(web.findAll('input[type="checkbox"]')[0].element.checked).toBe(false)
     dataagentApi.publishAgent.mockResolvedValueOnce({ ...saved, published_version: 2 })
     wrapper.vm.publishAck = true
     await wrapper.vm.handlePublish()
@@ -187,7 +191,9 @@ describe('per-agent MCP tool selection', () => {
     const wrapper = mountEditor()
     await flushPromises()
     const mode = wrapper.get('.mcp-tools select')
-    const input = wrapper.get('.mcp-tools input')
+    await mode.setValue('selected')
+    expect(wrapper.vm.buildPayload().mcp_tool_selection).toEqual({ web: ['a'] })
+    const input = wrapper.get('.mcp-tools input[type="checkbox"]')
     await input.setValue(false)
     expect(wrapper.vm.buildPayload().mcp_tool_selection).toEqual({ web: [] })
     await input.setValue(true)
