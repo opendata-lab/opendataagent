@@ -572,6 +572,29 @@ class TopicMessagePageResponse(BaseModel):
     items: List[TopicMessage] = Field(default_factory=list)
 
 
+class TopicShareSummary(BaseModel):
+    share_id: str
+    source_topic_id: str
+    owner_user_id: int
+    owner_display_name: str = ""
+    agent_id: str = ""
+    agent_name: str = ""
+    title: str = ""
+    created_at: str = ""
+
+
+class TopicShareLookupResponse(BaseModel):
+    share: Optional[TopicShareSummary] = None
+
+
+class TopicShareDetail(TopicShareSummary):
+    messages: List[Dict[str, Any]] = Field(default_factory=list)
+    files: List[WorkspaceFile] = Field(default_factory=list)
+    can_fork: bool = False
+    cannot_fork_reason: Optional[str] = None
+    can_revoke: bool = False
+
+
 class AdminWidgetTopicSummary(TopicSummary):
     """Administrator history row with ownership and caller-specific access."""
 

@@ -9,7 +9,7 @@ import anyio
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from api.topic_file_response import topic_file_response
+from api.topic_file_response import file_response_for_path, topic_file_response
 from config import get_settings
 from core.context_governance import max_context_tokens
 from core.accounts import (
@@ -17,6 +17,7 @@ from core.accounts import (
     AgentAccessDeniedError,
     User,
     current_account_context,
+    current_user,
     require_agent_access,
 )
 from core.agent_profile_service import DEFAULT_AGENT_ID, build_agent_snapshot
@@ -28,6 +29,15 @@ from core.permission_gate import normalize_permission_decision
 from core.task_coordinator import get_task_coordinator
 from core.task_submission_service import compute_next_run_at, normalize_message_prompt, submit_message_task
 from core.topic_files import TopicFileError, list_files, save_upload
+from core.topic_share import (
+    TopicShareError,
+    create_or_get_share,
+    fork_share,
+    get_active_share_for_topic,
+    get_share_detail,
+    resolve_share_file,
+    revoke_share,
+)
 from core.topic_task_store import get_topic_task_store
 from models.schemas import (
     CancelTaskResponse,
@@ -59,6 +69,9 @@ from models.schemas import (
     TopicDetail,
     TopicMessage,
     TopicMessagePageResponse,
+    TopicShareDetail,
+    TopicShareLookupResponse,
+    TopicShareSummary,
     TopicSummary,
     UpdateMessageFeedbackRequest,
     UpdateTopicRequest,
@@ -72,6 +85,7 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/nl2sql")
 topic_router = APIRouter(prefix="/topics")
+share_router = APIRouter(prefix="/shares")
 task_router = APIRouter(prefix="/tasks")
 queue_router = APIRouter(prefix="/message-queue")
 schedule_router = APIRouter(prefix="/message-schedule")
@@ -864,7 +878,64 @@ def api_list_message_schedule_logs(schedule_id: str, payload: MessageScheduleLog
     )
 
 
+@topic_router.post("/{topic_id}/share", response_model=TopicShareSummary)
+def api_create_topic_share(topic_id: str, user: User = Depends(current_user)):
+    try:
+        return TopicShareSummary.model_validate(create_or_get_share(topic_id, user))
+    except TopicShareError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@topic_router.get("/{topic_id}/share", response_model=TopicShareLookupResponse)
+def api_get_topic_share(topic_id: str, user: User = Depends(current_user)):
+    try:
+        share = get_active_share_for_topic(topic_id, user)
+    except TopicShareError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    return TopicShareLookupResponse(share=TopicShareSummary.model_validate(share) if share else None)
+
+
+@share_router.get("/{share_id}", response_model=TopicShareDetail)
+def api_get_share_detail(share_id: str, user: User = Depends(current_user)):
+    try:
+        return TopicShareDetail.model_validate(get_share_detail(share_id, user))
+    except TopicShareError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@share_router.delete("/{share_id}")
+def api_revoke_share(share_id: str, user: User = Depends(current_user)):
+    try:
+        revoke_share(share_id, user)
+    except TopicShareError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    return JSONResponse({"status": "ok"})
+
+
+@share_router.get("/{share_id}/files/{rel_path:path}")
+def api_download_share_file(
+    share_id: str,
+    rel_path: str,
+    download: int = Query(default=0),
+    _user: User = Depends(current_user),
+):
+    try:
+        path = resolve_share_file(share_id, rel_path)
+    except TopicShareError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    return file_response_for_path(path, download=bool(download))
+
+
+@share_router.post("/{share_id}/fork", response_model=TopicDetail)
+def api_fork_share(share_id: str, user: User = Depends(current_user)):
+    try:
+        return TopicDetail.model_validate(fork_share(share_id, user))
+    except TopicShareError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
 router.include_router(topic_router)
+router.include_router(share_router)
 router.include_router(task_router)
 router.include_router(queue_router)
 router.include_router(schedule_router)

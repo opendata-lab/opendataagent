@@ -193,7 +193,7 @@
             </button>
             <template #dropdown>
               <el-dropdown-menu>
-                <el-dropdown-item command="copy-link">复制链接</el-dropdown-item>
+                <el-dropdown-item v-if="canShareCurrentTopic" command="share-topic">分享会话</el-dropdown-item>
                 <el-dropdown-item
                   v-if="canDigestCurrentTopic"
                   command="digest-topic"
@@ -274,6 +274,13 @@
       :topic="currentScheduleTopic"
       :default-timezone="settings.timezone"
       :schedule-api="api.scheduleApi"
+    />
+    <TopicShareDialog
+      v-if="shareDialogOpen"
+      v-model="shareDialogOpen"
+      :topic-id="activeTopicId"
+      :share-api="api.shareApi"
+      :has-active-run="isStreaming"
     />
 
     <!-- Right-side conversation artifact panel -->
@@ -357,9 +364,7 @@ import { MoreFilled } from '@element-plus/icons-vue'
 import { createNl2SqlApiClient, DATAAGENT_CLIENT_HEADERS } from '@/api/nl2sql'
 import { dataagentApi } from '@/api/dataagent'
 import { useAuthStore } from '@/stores/auth'
-import { conversationLocation } from '@/router/agentContext'
 import { DIGEST_AGENT_ID, digestConversationLocation, formatSkipReason } from '@/components/experience/digestRuns'
-import { copyText } from '@/utils/clipboard'
 import { formatRelativeTime } from '@/utils/time'
 import { topicStatusKind } from './topicStatus'
 import { normalizeTopic } from './chatMessage'
@@ -370,6 +375,7 @@ import { extractLinkedWorkspacePaths, filterDeliverableFiles } from './deliverab
 import AgentSelector from './AgentSelector.vue'
 import ChatMcpConfigDialog from './ChatMcpConfigDialog.vue'
 import ScheduleFormDialog from './ScheduleFormDialog.vue'
+import TopicShareDialog from './TopicShareDialog.vue'
 import { buildCommands } from '@opendataagent/agent-conversation'
 
 const route = useRoute()
@@ -408,6 +414,7 @@ const topics = ref([])
 const activeTopicId = ref('')
 const mcpConfigOpen = ref(false)
 const scheduleDialogOpen = ref(false)
+const shareDialogOpen = ref(false)
 const digestingTopic = ref(false)
 const activeTaskId = ref('')
 const isStreaming = computed(() => Boolean(activeTaskId.value))
@@ -419,6 +426,7 @@ const canDigestCurrentTopic = computed(() => Boolean(
   authStore.isAdmin && activeTopicId.value && agentSelectValue.value !== DIGEST_AGENT_ID
 ))
 const canScheduleCurrentTopic = computed(() => Boolean(activeTopicId.value && !isReadonlyTopic.value))
+const canShareCurrentTopic = computed(() => Boolean(activeTopicId.value && !isReadonlyTopic.value))
 const currentScheduleTopic = computed(() => (
   activeTopicId.value
     ? { topic_id: activeTopicId.value, title: currentTopic.value?.title || '', agent_name: currentAgentName.value }
@@ -655,18 +663,8 @@ async function handleChatAction(command) {
     await triggerCurrentTopicDigest()
     return
   }
-  if (command !== 'copy-link') return
-
-  const location = conversationLocation({
-    agent_id: agentSelectValue.value,
-    topic_id: activeTopicId.value || undefined,
-  })
-  try {
-    const { href } = router.resolve(location)
-    await copyText(new URL(href, window.location.origin).href)
-    ElMessage.success('链接已复制')
-  } catch {
-    ElMessage.error('无法访问剪贴板，请检查浏览器权限后重试')
+  if (command === 'share-topic') {
+    if (canShareCurrentTopic.value) shareDialogOpen.value = true
   }
 }
 

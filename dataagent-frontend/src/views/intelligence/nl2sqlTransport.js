@@ -322,3 +322,31 @@ export function createNl2SqlAuditTransport(adminApi, topicId) {
     },
   }
 }
+
+/**
+ * Read-only adapter for immutable shared conversation snapshots.
+ * Mirrors createNl2SqlAuditTransport: optional write methods like
+ * submitFeedback are omitted so rating/retry controls never render.
+ */
+export function createNl2SqlShareTransport(shareApi, shareDetail) {
+  const readonly = async () => {
+    throw new Error('分享快照为只读')
+  }
+  const shareId = String(shareDetail?.share_id || '')
+
+  return {
+    async loadConversation() {
+      const messages = Array.isArray(shareDetail?.messages) ? shareDetail.messages : []
+      return { messages, run: null }
+    },
+    sendMessage: readonly,
+    cancelRun: readonly,
+    submitInteraction: readonly,
+    fileUrl(relPath) {
+      return shareApi.shareFileUrl(shareId, relPath)
+    },
+    readFile(relPath) {
+      return shareApi.fetchShareFileBlob(shareId, relPath)
+    },
+  }
+}
