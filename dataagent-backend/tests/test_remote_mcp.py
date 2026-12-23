@@ -379,6 +379,7 @@ def test_foreground_ask_returns_the_final_result_on_its_http_stream(tokens_app, 
         ("ask", {"question": "   ", "request_key": "valid-key"}, "invalid_question", "输入要查询的问题"),
         ("get_thread", {"thread_id": "missing"}, "not_found", "会话列表"),
         ("get_run", {"run_id": "missing"}, "not_found", "任务编号"),
+        ("cancel_run", {"run_id": "missing"}, "not_found", "任务编号"),
         ("feedback", {"thread_id": "t-alice", "message_id": "missing", "rating": "like"},
          "not_found", "助手回答重新选择"),
     ],
@@ -423,10 +424,21 @@ def test_tool_does_not_expose_unexpected_backend_exception(tokens_app, monkeypat
 
 def test_remote_tools_have_direct_structured_output():
     tools = {item.name: item for item in remote_mcp.create_server()._tool_manager.list_tools()}
-    assert set(tools) == {"ask", "list_threads", "get_thread", "get_run", "feedback"}
+    assert set(tools) == {"ask", "list_threads", "get_thread", "get_run", "cancel_run", "feedback"}
+    assert remote_mcp.WAIT_SECONDS == 25.0
+    assert remote_mcp.WAIT_POLL_SECONDS == 5.0
     properties = tools["ask"].parameters["properties"]
     assert "ctx" not in properties
     assert properties["background"]["default"] is False
+    assert "ctx" not in tools["get_run"].parameters["properties"]
+    assert "ctx" not in tools["cancel_run"].parameters["properties"]
+    for name in ("ask", "get_run"):
+        description = tools[name].description or ""
+        assert "in_progress" in description and "get_run" in description and "run_id" in description
+    cancel_annotations = tools["cancel_run"].annotations
+    assert cancel_annotations is not None
+    assert cancel_annotations.readOnlyHint is False
+    assert cancel_annotations.idempotentHint is True
     for tool in tools.values():
         assert tool.fn_metadata.output_schema["type"] == "object"
 
@@ -449,6 +461,7 @@ class FakeStore:
                       "source": "remote", "current_task_status": "finished"},
         }
         self.tasks = {}
+        self.cancel_requests = []
 
     def get_topic(self, topic_id, context=None):
         topic = self.topics.get(topic_id)
@@ -467,6 +480,18 @@ class FakeStore:
         task = self.tasks.get(task_id)
         return task if task and self.get_topic(task["topic_id"], context=context) else None
 
+    def request_task_cancel(self, task_id, context=None):
+        task = self.get_task(task_id, context=context)
+        if not task:
+            return None
+        self.cancel_requests.append(task_id)
+        task["cancel_requested_at"] = "2026-12-22T00:00:00Z"
+        if task.get("task_status") == "waiting":
+            task["task_status"] = "suspended"
+            task["error"] = {"code": "task_cancelled", "message": "任务已取消"}
+            self.topics[task["topic_id"]]["current_task_status"] = "suspended"
+        return task
+
     def list_topic_messages_page(self, **kwargs):
         task = next(iter(self.tasks.values()))
         return {"total": 1, "items": [{"message_id": "m1", "task_id": task["task_id"], "sender_type": "assistant",
@@ -478,6 +503,7 @@ def store(monkeypatch):
     fake = FakeStore()
     submitted = []
     progress = []
+    cancelled = []
     fixture = SimpleNamespace(status="finished")
 
     async def submit(**kwargs):
@@ -486,11 +512,17 @@ def store(monkeypatch):
                                 "request_key": kwargs["request_key"], "task_status": fixture.status, "agent_id": "a1"}
         return {"task_id": "task-1"}
 
+    async def request_cancel(task_id):
+        cancelled.append(task_id)
+
+    coordinator = SimpleNamespace(request_cancel=request_cancel, cancelled=cancelled)
     monkeypatch.setattr(remote_mcp, "get_topic_task_store", lambda: fake)
     monkeypatch.setattr(remote_mcp, "submit_message_task", submit)
+    monkeypatch.setattr("core.task_coordinator.get_task_coordinator", lambda: coordinator)
     monkeypatch.setattr(remote_mcp, "require_agent_access", lambda user_id, agent_id: {"agent_id": agent_id})
     monkeypatch.setattr(remote_mcp, "build_agent_snapshot", lambda profile: profile)
     monkeypatch.setattr(remote_mcp, "WAIT_POLL_SECONDS", 0.001)
+    monkeypatch.setattr(remote_mcp, "CANCEL_POLL_SECONDS", 0.001)
 
     async def report_progress(elapsed, *, message):
         progress.append((elapsed, message))
@@ -500,7 +532,7 @@ def store(monkeypatch):
 
     monkeypatch.setattr(remote_mcp, "_authenticate", authorize)
     fixture.ctx = SimpleNamespace(request_context=SimpleNamespace(request=None), report_progress=report_progress)
-    fixture.fake, fixture.submitted, fixture.progress = fake, submitted, progress
+    fixture.fake, fixture.submitted, fixture.progress, fixture.coordinator = fake, submitted, progress, coordinator
     token = remote_mcp._caller.set(("a1", ALICE_CTX, "https://agent.example"))
     yield fixture
     remote_mcp._caller.reset(token)
@@ -542,7 +574,7 @@ def test_background_returns_unfinished_handle_without_waiting(store):
     assert result == {"run_id": "task-1", "thread_id": "t-new", "status": "in_progress", "retry_after_ms": 2000}
     assert store.progress == []
     store.fake.tasks["task-1"]["task_status"] = "finished"
-    assert run(remote_mcp.get_run("task-1"))["answer"] == "42"
+    assert run(remote_mcp.get_run("task-1", ctx=store.ctx))["answer"] == "42"
 
 
 def test_foreground_reports_progress_and_returns_one_terminal_result(store):
@@ -611,7 +643,7 @@ def test_failed_ask_is_an_error_but_reading_its_terminal_state_succeeds(store, m
 
     monkeypatch.setattr(remote_mcp, "submit_message_task", submit)
     failed = asyncio.run(remote_mcp.ask("本月销售额", "key-failed", ctx=store.ctx))
-    observed = asyncio.run(remote_mcp.get_run("task-1"))
+    observed = asyncio.run(remote_mcp.get_run("task-1", ctx=store.ctx))
     assert failed.isError is True and observed.isError is False
     assert failed.structuredContent == observed.structuredContent
     assert observed.structuredContent["status"] == "failed"
@@ -619,3 +651,208 @@ def test_failed_ask_is_an_error_but_reading_its_terminal_state_succeeds(store, m
     assert observed.structuredContent["error"]["code"] == code
     assert next_step in failed.content[0].text
     assert "private service URL" not in failed.model_dump_json()
+
+
+def test_long_running_ask_and_repeated_get_run_finish_with_full_payload(store, monkeypatch):
+    monkeypatch.setattr(remote_mcp, "WAIT_SECONDS", 0.005)
+    store.status = "running"
+
+    initial = asyncio.run(remote_mcp.ask("近三年销售趋势", "key-long-poll", ctx=store.ctx))
+    assert initial.isError is False
+    assert initial.structuredContent == {
+        "run_id": "task-1",
+        "thread_id": "t-new",
+        "status": "in_progress",
+        "retry_after_ms": 2000,
+    }
+    assert len(store.submitted) == 1
+    assert len(store.progress) >= 1
+
+    store.progress.clear()
+    first_poll = asyncio.run(remote_mcp.get_run("task-1", ctx=store.ctx))
+    assert first_poll.isError is False
+    assert first_poll.structuredContent == initial.structuredContent
+    assert len(store.progress) >= 1
+
+    store.progress.clear()
+
+    async def finish_on_second_poll(elapsed, *, message):
+        store.progress.append((elapsed, message))
+        if len(store.progress) >= 2:
+            store.fake.tasks["task-1"]["task_status"] = "finished"
+
+    store.ctx.report_progress = finish_on_second_poll
+    second_poll = asyncio.run(remote_mcp.get_run("task-1", ctx=store.ctx))
+    assert second_poll.isError is False
+    assert second_poll.structuredContent == {
+        "run_id": "task-1",
+        "thread_id": "t-new",
+        "status": "answered",
+        "message_id": "m1",
+        "answer": "42",
+        "files": [{
+            "name": "r.csv",
+            "rel_path": "output/r.csv",
+            "size": 3,
+            "download_url": "https://agent.example/api/v1/remote-agents/a1/threads/t-new/files/output/r.csv",
+        }],
+    }
+
+
+def test_get_run_rechecks_authorization_before_releasing_result(store, monkeypatch):
+    store.fake.tasks["task-1"] = {
+        "task_id": "task-1", "topic_id": "t-alice", "prompt": "销售额",
+        "request_key": "k-auth", "task_status": "finished", "agent_id": "a1",
+    }
+
+    async def revoke(*_args):
+        raise HTTPException(401)
+
+    monkeypatch.setattr(remote_mcp, "_authenticate", revoke)
+    result = asyncio.run(remote_mcp.get_run("task-1", ctx=store.ctx))
+    assert result.isError is True
+    assert result.structuredContent["error"]["code"] == "unauthorized"
+
+
+def test_cancel_run_cancels_waiting_and_running_tasks_through_shared_cancel_logic(store, monkeypatch):
+    store.fake.tasks["task-wait"] = {
+        "task_id": "task-wait", "topic_id": "t-alice", "prompt": "慢查询",
+        "request_key": "k-wait", "task_status": "waiting", "agent_id": "a1",
+    }
+    waiting_result = asyncio.run(remote_mcp.cancel_run("task-wait", ctx=store.ctx))
+    assert waiting_result.isError is False
+    assert waiting_result.structuredContent["status"] == "cancelled"
+    assert waiting_result.structuredContent["error"]["code"] == "task_cancelled"
+    assert store.fake.cancel_requests == ["task-wait"]
+    assert store.coordinator.cancelled == ["task-wait"]
+    assert store.fake.tasks["task-wait"]["task_status"] == "suspended"
+    assert store.fake.topics["t-alice"]["current_task_status"] == "suspended"
+
+    store.fake.tasks["task-run"] = {
+        "task_id": "task-run", "topic_id": "t-alice", "prompt": "运行中查询",
+        "request_key": "k-run", "task_status": "running", "agent_id": "a1",
+    }
+    polls = 0
+    original_get_task = store.fake.get_task
+
+    def get_task_that_settles(task_id, context=None):
+        nonlocal polls
+        task = original_get_task(task_id, context=context)
+        if task and task_id == "task-run" and task.get("cancel_requested_at"):
+            polls += 1
+            if polls >= 2:
+                task["task_status"] = "suspended"
+                task["error"] = {"code": "task_cancelled", "message": "任务已取消"}
+                store.fake.topics["t-alice"]["current_task_status"] = "suspended"
+        return task
+
+    monkeypatch.setattr(store.fake, "get_task", get_task_that_settles)
+    monkeypatch.setattr(remote_mcp, "CANCEL_WAIT_SECONDS", 0.05)
+    running_result = asyncio.run(remote_mcp.cancel_run("task-run", ctx=store.ctx))
+    assert running_result.isError is False
+    assert running_result.structuredContent["status"] == "cancelled"
+    assert running_result.structuredContent["error"]["code"] == "task_cancelled"
+    assert store.fake.cancel_requests == ["task-wait", "task-run"]
+    assert store.coordinator.cancelled == ["task-wait", "task-run"]
+    assert store.fake.tasks["task-run"]["task_status"] == "suspended"
+
+
+def test_cancel_run_over_http_updates_web_task_to_cancelled(tokens_app, monkeypatch):
+    cancelled_ids = []
+    task = {
+        "task_id": "task-http-1",
+        "topic_id": "t-http-1",
+        "agent_id": "a1",
+        "prompt": "慢查询",
+        "task_status": "waiting",
+        "created_at": "2026-12-22T00:00:00Z",
+        "updated_at": "2026-12-22T00:00:00Z",
+    }
+
+    class SharedStore:
+        def init_schema(self):
+            return None
+
+        def get_task(self, task_id, context=None):
+            if task_id == task["task_id"] and context and context["user_id"] == tokens_app.alice.id:
+                return task
+            return None
+
+        def request_task_cancel(self, task_id, context=None):
+            found = self.get_task(task_id, context=context)
+            if not found:
+                return None
+            found["cancel_requested_at"] = "2026-12-22T00:00:01Z"
+            found["task_status"] = "suspended"
+            found["finished_at"] = "2026-12-22T00:00:01Z"
+            found["error"] = {"code": "task_cancelled", "message": "任务已取消"}
+            return found
+
+        def list_topic_messages_page(self, **_kwargs):
+            return {"total": 0, "items": []}
+
+    async def request_cancel(task_id):
+        cancelled_ids.append(task_id)
+
+    shared_store = SharedStore()
+    monkeypatch.setattr(remote_mcp, "get_topic_task_store", lambda: shared_store)
+    monkeypatch.setattr("api.routes.get_topic_task_store", lambda: shared_store)
+    monkeypatch.setattr("core.task_coordinator.get_task_coordinator", lambda: SimpleNamespace(request_cancel=request_cancel))
+
+    token = create(tokens_app.client)["token"]
+    response = tokens_app.client.post(
+        MCP,
+        headers={**bearer(token), "Accept": "application/json, text/event-stream"},
+        json={"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+              "params": {"name": "cancel_run", "arguments": {"run_id": "task-http-1"}}},
+    )
+    tool_result = rpc_messages(response)[-1]["result"]
+    assert tool_result["isError"] is False
+    assert tool_result["structuredContent"]["status"] == "cancelled"
+    assert cancelled_ids == ["task-http-1"]
+
+    web_task = tokens_app.client.get("/api/v1/nl2sql/tasks/task-http-1")
+    assert web_task.status_code == 200
+    assert web_task.json()["task_status"] == "suspended"
+
+
+def test_cancel_run_rejects_other_users_and_other_agents_like_get_run(store):
+    store.fake.tasks["task-bob"] = {
+        "task_id": "task-bob", "topic_id": "t-bob", "prompt": "Bob's",
+        "request_key": "k-bob", "task_status": "running", "agent_id": "a1",
+    }
+    store.fake.topics["t-other-agent"] = {
+        "topic_id": "t-other-agent", "agent_id": "a2", "user_id": 10, "title": "Other agent",
+        "source": "remote", "current_task_status": "running",
+    }
+    store.fake.tasks["task-other-agent"] = {
+        "task_id": "task-other-agent", "topic_id": "t-other-agent", "prompt": "Other",
+        "request_key": "k-other", "task_status": "running", "agent_id": "a2",
+    }
+    for run_id in ("task-bob", "task-other-agent", "task-missing"):
+        got = asyncio.run(remote_mcp.get_run(run_id, ctx=store.ctx))
+        cancelled = asyncio.run(remote_mcp.cancel_run(run_id, ctx=store.ctx))
+        assert cancelled.isError is True
+        assert cancelled.structuredContent == got.structuredContent
+        assert cancelled.structuredContent["error"]["code"] == "not_found"
+    assert store.fake.cancel_requests == []
+    assert store.coordinator.cancelled == []
+
+
+@pytest.mark.parametrize(("task_status", "public_status"), [
+    ("finished", "answered"),
+    ("error", "failed"),
+    ("suspended", "cancelled"),
+])
+def test_cancel_run_on_terminal_task_returns_terminal_status_without_error(store, task_status, public_status):
+    store.fake.tasks["task-done"] = {
+        "task_id": "task-done", "topic_id": "t-alice", "prompt": "已完成",
+        "request_key": "k-done", "task_status": task_status, "agent_id": "a1",
+    }
+    result = asyncio.run(remote_mcp.cancel_run("task-done", ctx=store.ctx))
+    observed = asyncio.run(remote_mcp.get_run("task-done", ctx=store.ctx))
+    assert result.isError is False
+    assert result.structuredContent["status"] == public_status
+    assert result.structuredContent == observed.structuredContent
+    assert store.fake.cancel_requests == []
+    assert store.coordinator.cancelled == []

@@ -27,7 +27,7 @@ from core.task_status import TERMINAL_TASK_STATUSES
 from core.skill_admin_service import resolved_chat_settings_payload
 from core.permission_gate import normalize_permission_decision
 from core.task_coordinator import get_task_coordinator
-from core.task_submission_service import compute_next_run_at, normalize_message_prompt, submit_message_task
+from core.task_submission_service import cancel_task, compute_next_run_at, normalize_message_prompt, submit_message_task
 from core.topic_files import TopicFileError, list_files, save_upload
 from core.topic_share import (
     TopicShareError,
@@ -532,11 +532,14 @@ async def api_cancel_task(task_id: str, request: Request):
     if not existing:
         raise HTTPException(status_code=404, detail="Task not found")
     _require_writable_topic(str(existing.get("topic_id") or ""), ctx)
-    task = store.request_task_cancel(task_id, context=store_ctx)
+    task = await cancel_task(
+        task_id,
+        context=store_ctx,
+        store=store,
+        coordinator=get_task_coordinator(),
+    )
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
-    await get_task_coordinator().request_cancel(task_id)
-    task = store.get_task(task_id, context=store_ctx) or task
     return CancelTaskResponse.model_validate(task)
 
 

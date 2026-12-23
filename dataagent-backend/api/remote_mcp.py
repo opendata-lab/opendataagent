@@ -40,7 +40,7 @@ from core.accounts import (
 )
 from core.agent_profile_service import build_agent_snapshot
 from core.task_status import ACTIVE_TASK_STATUSES
-from core.task_submission_service import submit_message_task
+from core.task_submission_service import cancel_task, submit_message_task
 from core.topic_task_store import get_topic_task_store
 
 router = APIRouter()
@@ -54,8 +54,10 @@ Page = Annotated[int, Field(ge=1, le=10000)]
 PageSize = Annotated[int, Field(ge=1, le=30)]
 Search = Annotated[str, Field(max_length=100)]
 ToolResult = Annotated[CallToolResult, dict[str, Any]]
-WAIT_SECONDS = 900.0
+WAIT_SECONDS = 25.0
 WAIT_POLL_SECONDS = 5.0
+CANCEL_WAIT_SECONDS = 5.0
+CANCEL_POLL_SECONDS = 0.25
 _PUBLIC_STATUS = {"finished": "answered", "error": "failed", "suspended": "cancelled"}
 _TOKEN_MANAGEMENT_PATH = "/api/v1/dataagent/mcp-tokens"
 _MCP_AUTH_MESSAGES = {
@@ -170,6 +172,19 @@ def _run(run_id: str) -> dict[str, Any]:
     return _run_result(_run_task(run_id))
 
 
+async def _recheck_auth(ctx: Context) -> None:
+    try:
+        await _authenticate(ctx.request_context.request, _caller.get()[0])
+    except HTTPException as exc:
+        if exc.status_code == 401:
+            raise policy.RemoteMcpError(
+                "unauthorized", "访问令牌已失效。", next_step="请更换有效的访问令牌并重新连接。",
+            ) from exc
+        raise policy.RemoteMcpError(
+            "not_found", "无法访问该助手。", next_step="请重新复制助手配置，或联系管理员确认访问权限。",
+        ) from exc
+
+
 async def _wait_for_run(run_id: str, ctx: Context) -> dict[str, Any]:
     started_at = monotonic()
     deadline = started_at + WAIT_SECONDS
@@ -184,16 +199,7 @@ async def _wait_for_run(run_id: str, ctx: Context) -> dict[str, Any]:
         await asyncio.sleep(min(WAIT_POLL_SECONDS, remaining))
         task = await asyncio.to_thread(_run_task, run_id)
 
-    try:
-        await _authenticate(ctx.request_context.request, _caller.get()[0])
-    except HTTPException as exc:
-        if exc.status_code == 401:
-            raise policy.RemoteMcpError(
-                "unauthorized", "访问令牌已失效。", next_step="请更换有效的访问令牌并重新连接。",
-            ) from exc
-        raise policy.RemoteMcpError(
-            "not_found", "无法访问该助手。", next_step="请重新复制助手配置，或联系管理员确认访问权限。",
-        ) from exc
+    await _recheck_auth(ctx)
     return await asyncio.to_thread(_run_result, task)
 
 
@@ -201,10 +207,10 @@ async def ask(
     question: Question, request_key: RequestKey, thread_id: Identifier | None = None,
     background: bool = False, *, ctx: Context,
 ) -> ToolResult:
-    """Ask the assistant and wait for its answer. Set background to return promptly with the run ID.
+    """Ask the assistant and wait briefly (up to 25s) for its answer. Set background to return promptly with the run ID.
 
+    If status is in_progress, call get_run with run_id to keep waiting, or call cancel_run to stop it.
     Reuse the request key and question on retry, and pass the thread ID for follow-ups.
-    Use get_run to retrieve an unfinished run returned by this tool.
     """
     agent_id, context, _ = _caller.get()
     user_id = int(context["user_id"])
@@ -297,10 +303,42 @@ async def get_thread(thread_id: Identifier, page: Page = 1, page_size: PageSize 
             "page": page, "has_more": data["total"] > page * page_size})
 
 
-async def get_run(run_id: Identifier) -> ToolResult:
-    """Get the state, answer and file links of a previously accepted question."""
+async def get_run(run_id: Identifier, *, ctx: Context) -> ToolResult:
+    """Wait briefly (up to 25s) for a run and return its state, answer and file links.
+
+    If status is in_progress, call get_run with run_id to keep waiting, or call cancel_run to stop it.
+    """
     try:
-        return _result(await asyncio.to_thread(_run, run_id))
+        return _result(await _wait_for_run(run_id, ctx))
+    except policy.RemoteMcpError as exc:
+        return _expected_error(exc)
+
+
+async def cancel_run(run_id: Identifier, *, ctx: Context) -> ToolResult:
+    """Cancel an in-progress run and return its resulting status.
+
+    If the run has already finished, returns its terminal status without error.
+    """
+    try:
+        task = await asyncio.to_thread(_run_task, run_id)
+        if str(task.get("task_status") or "") not in ACTIVE_TASK_STATUSES:
+            return _result(await asyncio.to_thread(_run_result, task))
+        _, context, _ = _caller.get()
+        cancelled = await cancel_task(run_id, context=context, store=get_topic_task_store())
+        if not cancelled:
+            raise policy.RemoteMcpError(
+                "not_found", "找不到可访问的任务。", next_step="请使用当前助手返回的任务编号查询。",
+            )
+        if str(cancelled.get("task_status") or "") in ACTIVE_TASK_STATUSES:
+            deadline = monotonic() + CANCEL_WAIT_SECONDS
+            while str(cancelled.get("task_status") or "") in ACTIVE_TASK_STATUSES:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(CANCEL_POLL_SECONDS, remaining))
+                cancelled = await asyncio.to_thread(_run_task, run_id)
+            await _recheck_auth(ctx)
+        return _result(await asyncio.to_thread(_run_result, cancelled))
     except policy.RemoteMcpError as exc:
         return _expected_error(exc)
 
@@ -325,6 +363,7 @@ def create_server() -> FastMCP:
     server.add_tool(_with_tool_errors(list_threads), annotations=ToolAnnotations(readOnlyHint=True))
     server.add_tool(_with_tool_errors(get_thread), annotations=ToolAnnotations(readOnlyHint=True))
     server.add_tool(_with_tool_errors(get_run), annotations=ToolAnnotations(readOnlyHint=True))
+    server.add_tool(_with_tool_errors(cancel_run), annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True))
     server.add_tool(_with_tool_errors(feedback), annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True))
     server.streamable_http_app()
     return server

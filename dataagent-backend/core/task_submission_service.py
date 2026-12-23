@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import datetime, timezone
@@ -138,3 +139,22 @@ async def submit_message_task(
         "user_message_id": str(user_message.get("message_id") or ""),
         "assistant_message_id": str(assistant_message.get("message_id") or ""),
     }
+
+
+async def cancel_task(
+    task_id: str,
+    *,
+    context: dict[str, Any] | None = None,
+    store: TopicTaskStore | None = None,
+    coordinator: Any | None = None,
+) -> dict[str, Any] | None:
+    store = store or get_topic_task_store()
+    if coordinator is None:
+        from core.task_coordinator import get_task_coordinator
+
+        coordinator = get_task_coordinator()
+    task = await asyncio.to_thread(store.request_task_cancel, task_id, context=context)
+    if not task:
+        return None
+    await coordinator.request_cancel(task_id)
+    return await asyncio.to_thread(store.get_task, task_id, context=context) or task
