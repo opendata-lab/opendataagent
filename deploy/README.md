@@ -195,7 +195,7 @@ ORDER BY scope, agent_id, updated_at DESC;
 
 MCP 会话属于令牌所有者，可在网页上看到并续聊。运行采用无人值守模式，跳过需要用户确认的操作。助手默认关闭「MCP 访问」，关闭开关会立即停用该地址。服务在每次调用时检查令牌是否有效及助手是否可见。个人令牌无有效期和数量上限，每位用户只可列出和撤销自己的令牌。MCP 客户端可带令牌下载文件。直接点击下载链接时，使用同一地址的 DataAgent 网页登录态。用目标客户端验收 Bearer 连接、令牌撤销和会话隔离。[MCP 接口与工具](../docs/handbook/api.md#单助手-mcp)
 
-默认 `ask` 使用 Streamable HTTP 的 SSE 响应，等待上限为 15 分钟。代理须逐段转发，默认 MCP location 的读写超时为 1860 秒。外部代理和客户端的长请求上限需覆盖等待时间并预留网络余量。ZCode CLI 的 `timeoutMs` 见其[配置说明](https://github.com/zai-org/ZCode/blob/main/apps/zcode-cli/docs/usage/07-mcp.md)，桌面版本长调用以实际验收为准。需要立即返回时用 `background: true`，再以 `get_run` 读取结果。
+默认 `ask` 与 `get_run` 使用 Streamable HTTP 的 SSE 响应进行服务端长轮询，单次等待上限约 25 秒（低于常见客户端 30 秒默认总超时），期间每 5 秒推送进度通知；未完成时返回 `in_progress`、`run_id` 和 `retry_after_ms`，由客户端再次调用 `get_run` 续等，需要中止时调用 `cancel_run`。代理须逐段转发（默认 MCP location 的读写超时为 1860 秒）。需要立即返回句柄时可在 `ask` 中传 `background: true`。
 
 ## 被其他门户内嵌
 
