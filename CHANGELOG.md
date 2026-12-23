@@ -4,12 +4,16 @@
 
 ## [Unreleased]
 
-对话组件包 `@opendataagent/agent-conversation` 与应用同版本发布（0.8.0）。
+对话组件包 `@opendataagent/agent-conversation` 与应用同版本发布（0.9.0）。
+
+**0.9.0 升级须知**：新增迁移 `20261220_000056`（新建会话分享表，`da_agent_message` 加一个可空列），升级前先运行 `scripts/backup-db.sh`。HTTP MCP 调用不再发送 `X-Agent-User-Id`，只发 `X-Agent-User-Name` 和 `X-Agent-Id`；接 OpenDataWorks 时需要 2.1.0 之后的 OpenDataWorks 版本（含 [opendataworks#686](https://github.com/opendata-lab/opendataworks/pull/686)，按 `X-Agent-User-Name` 识别用户），请先升级 OpenDataWorks 再升级 DataAgent。远程 MCP 的 `ask` 最多等 25 秒（原来 900 秒），未完成时返回 `status: "in_progress"` 和 `run_id`，调用方需要再调 `get_run` 继续等待。
 
 **0.8.0 升级须知**：新增迁移 `20261213_000053`、`20261214_000054`、`20261215_000055`（只加列和索引，000053 另回填运行记录的会话 ID；降级需恢复备份），升级前先运行 `scripts/backup-db.sh`。stdio MCP 子进程的默认环境变量由 `HOME`、`LOGNAME`、`PATH`、`SHELL`、`TERM`、`USER` 收窄为 `PATH`、`HOME`（另加该 MCP 记录里配置的 env），依赖 `USER` 等变量的 stdio MCP 需要把变量写进 MCP 配置；已移除 SSE 传输方式（HTTP MCP 请使用 Streamable HTTP）。
 
 ### Added
 
+- 会话分享（[#220](https://github.com/opendata-lab/opendataagent/pull/220)）：会话菜单「分享会话」（替代「复制链接」）生成只读快照链接 `/share/<id>`，同一会话重复分享返回同一链接，运行中、空会话和智能体预览会话不能分享。已登录的同事可只读查看对话和产物文件；有该智能体权限的同事可点「接着问」，在自己的新会话里带着原对话继续提问（不复制审批和运行状态）。会话所有者或管理员可撤销链接，撤销后链接失效，已接着问的会话不受影响。迁移 `20261220_000056`。
+- 远程 MCP 新增 `cancel_run(run_id)`（[#221](https://github.com/opendata-lab/opendataagent/issues/221)，[#223](https://github.com/opendata-lab/opendataagent/pull/223)）：取消一次运行，与 Web 端「停止」共用同一逻辑，取消后 Web 端显示已取消；只能取消自己能看到的运行，对已结束的运行直接返回终态。
 - 定时任务（[#141](https://github.com/opendata-lab/opendataagent/issues/141)，[#209](https://github.com/opendata-lab/opendataagent/pull/209)）：会话顶部「定时」按钮按当前会话预填名称、消息、周期（每天/每周/每月或 5 段 cron）、时区和运行方式——「回到当前会话」（每次追加到本会话，保留上下文）或「每次新开会话」（同一智能体、同一所有者新建会话）。「定时任务」页列出我的定时任务（启停、编辑、删除、下次运行、最近状态）和最近运行记录，未读运行带标记，侧栏显示未读数。运行以会话所有者身份走正常发送流程，状态分成功、失败、等待处理（停在提问或审批卡片）。迁移 `20261213_000053`。
 - MCP 服务「按需加载」（[#185](https://github.com/opendata-lab/opendataagent/issues/185)，[#213](https://github.com/opendata-lab/opendataagent/pull/213)）：管理台可对单个 MCP 服务勾选按需加载，模型开始时只看到 `tool_search`，需要时搜索再调用，工具多的服务不再占满上下文。默认关闭，已有服务不变。迁移 `20261214_000054`。
 - 智能体按服务勾选 MCP 工具（[#151](https://github.com/opendata-lab/opendataagent/issues/151)，[#200](https://github.com/opendata-lab/opendataagent/pull/200)）：智能体配置页在每个绑定的 MCP 服务下列出工具（名称、说明、只读/写入/破坏性标签）。默认「全部（含未来新增）」；切到「仅选中」后，只有勾选的工具交给模型，未勾选的工具模型看不到，服务以后新增的工具也不会自动加入。正在等待审批的任务按它开始时的选择执行。管理台「MCP 检测」结果新增工具说明。新增迁移 `20261213_000052`（`da_agent_profile` 只加一列），升级前先运行 `scripts/backup-db.sh`。
@@ -23,11 +27,14 @@
   - **手动总结**：在知识页按日期或按会话 ID 触发，管理员也可以在会话菜单里点「总结这段会话」。不依赖每日定时开关，同一天可以重复总结。
   - **导出评估**：在知识页选择日期范围，导出每次总结的原始提案、最终内容和审核结论。
   - 新增迁移 `20261209_000050`，只增加可空或带默认值的列。升级前先运行 `scripts/backup-db.sh`。
-- 每次 HTTP MCP 调用新增请求头 `X-Agent-User-Name`：会话所有者的账号名（widget 会话即宿主传入的用户名），与 `X-Agent-User-Id`、`X-Agent-Id` 一样由后端填写并覆盖 MCP 记录里的同名配置，下游 MCP 可据此识别操作人。
+- 每次 HTTP MCP 调用新增请求头 `X-Agent-User-Name`：会话所有者的账号名（widget 会话即宿主传入的用户名），与 `X-Agent-Id` 一样由后端填写并覆盖 MCP 记录里的同名配置，下游 MCP 可据此识别操作人。
 - Widget 面板宽度配置：`data-panel-width`（悬浮面板初始宽度）和 `data-dock-width`（固定面板宽度，`panel-layout` 事件的预留宽度随之变化），像素整数，最小 360。见[设计](docs/design/2026-11-12-widget-panel-width-design.md)。
 
 ### Changed
 
+- 远程 MCP 的 `ask` 和 `get_run` 在服务端最多等 25 秒（原来 `ask` 等 900 秒），低于常见客户端 30 秒的单次调用超时；未完成时返回 `status: "in_progress"`、`run_id` 和 `retry_after_ms`，调用方再调 `get_run` 继续等待（[#221](https://github.com/opendata-lab/opendataagent/issues/221)，[#223](https://github.com/opendata-lab/opendataagent/pull/223)）。
+- HTTP MCP 调用不再发送 `X-Agent-User-Id`（[#222](https://github.com/opendata-lab/opendataagent/pull/222)）。OpenDataWorks 2.1.0 之后的版本按 `X-Agent-User-Name` 识别用户，并以该用户的空间角色执行查询；MCP 记录里管理员自己配置的 `X-Agent-User-Id` 头不再被删掉。
+- 智能体配置页的 MCP 工具选择（[#219](https://github.com/opendata-lab/opendataagent/pull/219)）：「全部」模式收起为一行摘要；工具超过 8 个时出现搜索框；全选、清空、只选只读作用于当前筛选结果；工具按破坏性、只读、写入分组并显示数量；说明只显示一行，悬停或点击看全文。
 - MCP 改由 Pi 1.10 自带的 MCP 扩展运行（[#213](https://github.com/opendata-lab/opendataagent/pull/213)）：连接、工具发现与分页、命名（`mcp__<服务>__<工具>`）、列表变更、重连和工具搜索都交给 Pi，DataAgent 只保留一个扩展处理审批、续执行、超时（读 300 秒 / 写 60 秒，且不超过剩余运行时间）和大结果落盘；运行时代码减少约 165 行。HTTP MCP 只发送配置的请求头（关闭 Pi 的 OAuth）；每个 Pi 进程使用独立临时目录，结束即删除。工具重名时的后缀可能与之前不同（审批按原始工具名匹配，不受影响）。
 - 对话组件（[#211](https://github.com/opendata-lab/opendataagent/pull/211)）：回答还没有内容时，状态行依次显示「正在准备环境…」「正在连接工具…」「正在思考…」；失败的工具步骤自动展开；折叠行显示步数，如「已工作 2 分 10 秒 · 6 步」。主站与 Widget 一致。
 - 图表技能规则精简（[#210](https://github.com/opendata-lab/opendataagent/pull/210)）：去掉会诱导模型把 `chart_spec` JSON 贴进回答的说明，几条「不要自己画图」合并为一条；折叠视图只把成功的图表提到结论下方，失败后重试成功时不再并排显示错误卡片。
