@@ -54,7 +54,7 @@ async def test_outcomes_and_checkpoint_transaction(setup,monkeypatch,outcome,exp
     ctx=calls['ctx']; assert ctx.history==params.history
     assert ctx.to_init_payload()['sandbox']['runId']==ctx.run_id
     assert 'control-only-token' not in str(ctx.to_init_payload())
-    assert calls['identity']=={'X-Agent-User-Id':'7','X-Agent-User-Name':'alice','X-Agent-Id':'agent_default'}
+    assert calls['identity']=={'X-Agent-User-Name':'alice','X-Agent-Id':'agent_default'}
     assert ctx.runtime_env['TZ']=='Asia/Shanghai'
     assert ctx.runtime_env['DATAAGENT_PYTHON_BIN']=='/usr/local/bin/python'
     assert ctx.runtime_env['SKILLS_ROOT_DIR']=='/opt/skills'
