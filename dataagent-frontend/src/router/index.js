@@ -79,6 +79,12 @@ export const routes = [
     meta: { public: true, title: '登录' }
   },
   {
+    path: '/share/:shareId',
+    name: 'SharedTopic',
+    component: () => import('@/views/intelligence/SharedTopicView.vue'),
+    meta: { title: '分享会话' }
+  },
+  {
     path: '/',
     component: () => import('@/views/intelligence/IntelligentQueryView.vue'),
     children: [

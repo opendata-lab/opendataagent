@@ -104,3 +104,24 @@ def delete_topic_workspace(topic_id: str, *, runtime_root: str | Path | None = N
         return False
     shutil.rmtree(topic_root)
     return True
+
+
+def _safe_share_id(share_id: str) -> str:
+    safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(share_id or "").strip()).strip(".-")
+    if not safe_id:
+        raise ValueError("share_id is required")
+    return safe_id
+
+
+def resolve_share_root(share_id: str, *, runtime_root: str | Path | None = None) -> Path:
+    """Immutable snapshot directory ``<runtime_root>/shares/<share_id>``."""
+    root = Path(runtime_root).expanduser().resolve() if runtime_root else _resolve_runtime_root()
+    return root / "shares" / _safe_share_id(share_id)
+
+
+def delete_share_root(share_id: str, *, runtime_root: str | Path | None = None) -> bool:
+    share_root = resolve_share_root(share_id, runtime_root=runtime_root)
+    if not share_root.exists():
+        return False
+    shutil.rmtree(share_root)
+    return True

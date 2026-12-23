@@ -401,6 +401,44 @@ export function createNl2SqlApiClient(options = {}) {
     }
   }
 
+  const shareApi = {
+    getTopicShare(topicId) {
+      return runtimeRequest.get(`/topics/${encodeURIComponent(topicId)}/share`)
+    },
+    createTopicShare(topicId) {
+      return runtimeRequest.post(`/topics/${encodeURIComponent(topicId)}/share`)
+    },
+    revokeShare(shareId) {
+      return runtimeRequest.delete(`/shares/${encodeURIComponent(shareId)}`)
+    },
+    getShareDetail(shareId) {
+      return runtimeRequest.get(`/shares/${encodeURIComponent(shareId)}`)
+    },
+    forkShare(shareId) {
+      return runtimeRequest.post(`/shares/${encodeURIComponent(shareId)}/fork`)
+    },
+    shareFileUrl(shareId, relPath, { download = false } = {}) {
+      const encoded = String(relPath || '')
+        .split('/')
+        .map((seg) => encodeURIComponent(seg))
+        .join('/')
+      const query = download ? '?download=1' : ''
+      return buildUrl(baseURL, `${RUNTIME_PREFIX}/shares/${encodeURIComponent(shareId)}/files/${encoded}${query}`)
+    },
+    async fetchShareFileBlob(shareId, relPath) {
+      const hasSessionToken = Boolean(getSessionToken)
+      const sessionToken = hasSessionToken ? getSessionToken() : undefined
+      const response = await fetch(this.shareFileUrl(shareId, relPath), {
+        credentials: 'include',
+        headers: { ...defaultHeaders }
+      })
+      if (!response.ok) {
+        throw await buildFetchHttpError(response, sessionToken, hasSessionToken)
+      }
+      return response.blob()
+    }
+  }
+
   return {
     runtimeApi,
     topicApi,
@@ -410,6 +448,7 @@ export function createNl2SqlApiClient(options = {}) {
     adminApi,
     authApi,
     agentApi,
+    shareApi,
     eventApi
   }
 }

@@ -37,6 +37,11 @@ const apiMocks = vi.hoisted(() => ({
   },
   agentApi: {
     listAgents: vi.fn()
+  },
+  shareApi: {
+    getTopicShare: vi.fn(),
+    createTopicShare: vi.fn(),
+    revokeShare: vi.fn()
   }
 }))
 
@@ -82,9 +87,12 @@ vi.mock('vue-router', () => ({
 }))
 
 vi.mock('element-plus', () => ({
+  ElButton: { name: 'ElButton', template: '<button><slot /></button>' },
+  ElDialog: { name: 'ElDialog', props: ['modelValue'], template: '<div v-if="modelValue"><slot /><slot name="footer" /></div>' },
   ElDropdown: { name: 'ElDropdown' },
   ElDropdownItem: { name: 'ElDropdownItem' },
   ElDropdownMenu: { name: 'ElDropdownMenu' },
+  ElInput: { name: 'ElInput', props: ['modelValue'], template: '<input :value="modelValue" />' },
   ElMessage: {
     error: vi.fn(),
     warning: vi.fn(),
@@ -382,22 +390,23 @@ describe('NL2SqlChatV2 URL location', () => {
     expect(wrapper.find('.v2-agent-select').exists()).toBe(true)
   })
 
-  it('copies the selected conversation link under the configured router base', async () => {
+  it('replaces copy-link with share-topic and opens TopicShareDialog', async () => {
     routeState.query = { agent_id: 'agent_default', topic_id: 'topic-2', message_id: 'a2' }
-    const href = '/dataagent/chat?agent_id=agent_default&topic_id=topic-2'
-    routerResolve.mockReturnValue({ href })
+    apiMocks.shareApi.getTopicShare.mockResolvedValue({ share: null })
     const wrapper = mountChat()
     await flushPromises()
 
-    const dropdown = wrapper.findComponent({ name: 'ElDropdown' })
-    dropdown.vm.$emit('command', 'copy-link')
-    await flushPromises()
+    const items = wrapper.findAllComponents({ name: 'ElDropdownItem' })
+    const commands = items.map((item) => item.attributes('command') || item.props?.('command'))
+    expect(commands).not.toContain('copy-link')
+    expect(wrapper.text()).not.toContain('复制链接')
 
-    expect(routerResolve).toHaveBeenCalledWith({
-      path: '/chat',
-      query: { agent_id: 'agent_default', topic_id: 'topic-2' }
-    })
-    expect(copyText).toHaveBeenCalledWith(window.location.origin + href)
+    const dropdown = wrapper.findComponent({ name: 'ElDropdown' })
+    dropdown.vm.$emit('command', 'share-topic')
+    await flushPromises()
+    await nextTick()
+
+    expect(apiMocks.shareApi.getTopicShare).toHaveBeenCalledWith('topic-2')
   })
 
   it('returns an invalid assistant URL to the welcome page', async () => {

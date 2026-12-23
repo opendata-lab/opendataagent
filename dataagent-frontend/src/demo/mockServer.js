@@ -1190,6 +1190,56 @@ export const demoAdapter = async (config) => {
     return createResponse(config, { status: 'ok' })
   }
 
+  if (pathname.match(/^\/v1\/nl2sql\/topics\/[^/]+\/share$/)) {
+    const topicId = decodeURIComponent(pathname.split('/')[4] || '')
+    const topic = demoTopics.find((t) => t.topic_id === topicId)
+    if (!topic) return createRejectedResponse(config, 'Topic not found', 404)
+    const share = {
+      share_id: `shr_demo_${topicId}`,
+      source_topic_id: topicId,
+      owner_user_id: 1,
+      owner_display_name: '演示用户',
+      agent_id: topic.agent_id || 'agent_default',
+      agent_name: topic.agent?.name || '默认助手',
+      title: topic.title || '演示会话',
+      created_at: new Date().toISOString()
+    }
+    return createResponse(config, method === 'get' ? { share } : share)
+  }
+
+  if (method === 'get' && pathname.match(/^\/v1\/nl2sql\/shares\/[^/]+$/)) {
+    const shareId = decodeURIComponent(pathname.split('/').pop() || '')
+    const topic = demoTopics[0]
+    return createResponse(config, {
+      share_id: shareId,
+      source_topic_id: topic?.topic_id || 'demo-topic',
+      owner_user_id: 1,
+      owner_display_name: '演示用户',
+      agent_id: topic?.agent_id || 'agent_default',
+      agent_name: topic?.agent?.name || '默认助手',
+      title: topic?.title || '演示分享会话',
+      created_at: new Date().toISOString(),
+      messages: clone(topic?.messages || []),
+      files: [],
+      can_fork: true,
+      cannot_fork_reason: null,
+      can_revoke: true
+    })
+  }
+
+  if (method === 'delete' && pathname.match(/^\/v1\/nl2sql\/shares\/[^/]+$/)) {
+    return createResponse(config, { status: 'ok' })
+  }
+
+  if (method === 'post' && pathname.match(/^\/v1\/nl2sql\/shares\/[^/]+\/fork$/)) {
+    const topic = demoTopics[0]
+    return createResponse(config, clone({
+      ...(topic || { topic_id: 'demo-fork', agent_id: 'agent_default' }),
+      topic_id: `topic_fork_${Date.now()}`,
+      title: `来自分享 · ${topic?.title || '演示会话'}`
+    }))
+  }
+
   if (['post', 'put', 'delete', 'patch'].includes(method)) {
     return createRejectedResponse(config, '演示环境仅支持浏览与查询')
   }

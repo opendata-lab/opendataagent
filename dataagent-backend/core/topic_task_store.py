@@ -986,7 +986,7 @@ class TopicTaskStore(SessionCheckpointStore):
                 cur.execute(
                     """
                     SELECT m.message_id, m.topic_id, m.task_id, m.sender_type, m.type, m.status, m.content,
-                           m.seq_id, m.usage_json, m.feedback, m.error_json, m.attachments_json, m.show_in_ui,
+                           m.seq_id, m.usage_json, m.feedback, m.error_json, m.attachments_json, m.fork_blocks_json, m.show_in_ui,
                            m.created_at, m.updated_at, task.finished_at
                     FROM da_agent_message m
                     LEFT JOIN da_agent_task task ON task.task_id = m.task_id AND m.sender_type = 'assistant'
@@ -1039,7 +1039,7 @@ class TopicTaskStore(SessionCheckpointStore):
                 cur.execute(
                     f"""
                     SELECT m.message_id, m.topic_id, m.task_id, m.sender_type, m.type, m.status, m.content,
-                           m.seq_id, m.usage_json, m.feedback, m.error_json, m.attachments_json, m.show_in_ui,
+                           m.seq_id, m.usage_json, m.feedback, m.error_json, m.attachments_json, m.fork_blocks_json, m.show_in_ui,
                            m.created_at, m.updated_at, task.finished_at
                     FROM da_agent_message m
                     LEFT JOIN da_agent_task task ON task.task_id = m.task_id AND m.sender_type = 'assistant'
@@ -3161,13 +3161,23 @@ class TopicTaskStore(SessionCheckpointStore):
             "updated_at": to_rfc3339(row.get("updated_at")),
         }
         if normalized["sender_type"] == "assistant":
-            normalized["blocks"] = list(history.get("blocks") or []) if history else []
-            # The records the blocks were projected from. The frontend replays
-            # these through the live reducer instead of hydrating blocks, which
-            # is how the second projection eventually goes away; blocks remain
-            # meanwhile so the switch can be reverted without a data change.
-            normalized["records"] = list(history.get("records") or []) if history else []
-            normalized["resume_after_seq"] = int(history.get("resume_after_seq") or 0) if history else 0
+            fork_blocks = (
+                _safe_json_load(row.get("fork_blocks_json"))
+                if normalized["task_id"] is None and row.get("fork_blocks_json")
+                else None
+            )
+            if history:
+                normalized["blocks"] = list(history.get("blocks") or [])
+                normalized["records"] = list(history.get("records") or [])
+                normalized["resume_after_seq"] = int(history.get("resume_after_seq") or 0)
+            elif isinstance(fork_blocks, list) and fork_blocks:
+                normalized["blocks"] = fork_blocks
+                normalized["records"] = []
+                normalized["resume_after_seq"] = 0
+            else:
+                normalized["blocks"] = []
+                normalized["records"] = []
+                normalized["resume_after_seq"] = 0
             normalized["finished_at"] = to_rfc3339(row.get("finished_at")) or None
         return normalized
 
