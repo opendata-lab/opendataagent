@@ -19,9 +19,9 @@ dataagent-backend（FastAPI :8900）
 ```
 
 DataAgent 不内置任何数据平台。访问外部系统只通过智能体显式绑定的 MCP；对每个 HTTP MCP，后端都附加
-标识头 `X-Agent-User-Id`（会话所有者的 DataAgent 整数账号 ID）、`X-Agent-User-Name`（该账号的账号名；
-widget 会话按宿主上报的用户名绑定同名账号，所以就是宿主传入的用户名）和 `X-Agent-Id`（当前智能体）。这三个头由后端从会话填写，
-覆盖 MCP 记录里同名的配置，不来自模型参数（独立前端的会话用 DataAgent 登录用户，宿主内嵌的 widget 会话用宿主上报的用户）；MCP 自身的访问凭证是 MCP 记录里管理员配置的普通 header。没有归属用户的内置任务（如知识总结）发送空值。是否按标识头授权由各 MCP 决定：OpenDataWorks 只按凭证里的服务账号 Token 授权，标识头仅记审计，所以不同数据范围要用不同的服务账号和 MCP 记录。
+标识头 `X-Agent-User-Name`（会话所有者的账号名；
+widget 会话按宿主上报的用户名绑定同名账号，所以就是宿主传入的用户名）和 `X-Agent-Id`（当前智能体）。DataAgent 的整数账号 ID 不外发。这两个头由后端从会话填写，
+覆盖 MCP 记录里同名的配置，不来自模型参数（独立前端的会话用 DataAgent 登录用户，宿主内嵌的 widget 会话用宿主上报的用户）；MCP 自身的访问凭证是 MCP 记录里管理员配置的普通 header。没有归属用户的内置任务（如知识总结）发送空值。是否按标识头授权由各 MCP 决定：OpenDataWorks 用凭证里的服务账号 Token 认证，按 `X-Agent-User-Name` 的用户名和此人在各空间的角色查数，`X-Agent-Id` 仅记审计；因此能查的范围跟着用户走，不随服务账号或 MCP 记录变化。
 
 管理页支持 stdio 和 Streamable HTTP，不接受旧式 SSE 服务。每个服务默认直接声明工具。勾选「按需加载」（JSON 配置为 `deferred: true`）后，从下一执行段起由 Pi 提供服务摘要，模型通过 `tool_search` 搜索后才加载匹配的工具。两种方式都遵循智能体发布时保存的选择。检测仍列出服务的完整目录（最多展示 100 项）。
 
