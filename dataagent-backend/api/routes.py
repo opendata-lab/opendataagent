@@ -172,10 +172,19 @@ def api_create_topic(http_request: Request, request: CreateTopicRequest | None =
 
 
 @topic_router.get("", response_model=list[TopicSummary])
-def api_list_topics(request: Request, agent_id: str | None = Query(default=None)):
+def api_list_topics(
+    request: Request,
+    agent_id: str | None = Query(default=None),
+    include_children: bool = Query(default=False),
+):
     store = _get_store()
     ctx = current_account_context(request)
-    topics = store.list_topics(include_messages=False, context=ctx.to_store_context(), agent_id=agent_id)
+    topics = store.list_topics(
+        include_messages=False,
+        context=ctx.to_store_context(),
+        agent_id=agent_id,
+        include_children=include_children,
+    )
     return [TopicSummary.model_validate(item) for item in topics]
 
 
@@ -189,13 +198,15 @@ def api_search_topics(
 ):
     ctx = current_account_context(request)
     user = _require_writable_user(ctx)
-    safe_agent_id = str(agent_id or "").strip()
-    if not safe_agent_id:
-        raise HTTPException(status_code=400, detail="agent_id is required")
-    try:
-        require_agent_access(user.id, safe_agent_id)
-    except AgentAccessDeniedError as exc:
-        raise HTTPException(status_code=404, detail="agent not found") from exc
+    safe_agent_id: str | None = None
+    if ctx.source == "widget":
+        safe_agent_id = str(agent_id or "").strip()
+        if not safe_agent_id:
+            raise HTTPException(status_code=400, detail="agent_id is required")
+        try:
+            require_agent_access(user.id, safe_agent_id)
+        except AgentAccessDeniedError as exc:
+            raise HTTPException(status_code=404, detail="agent not found") from exc
     try:
         result = _get_store().search_topics(
             agent_id=safe_agent_id,
@@ -351,6 +362,7 @@ async def api_deliver_message(payload: DeliverMessageRequest, request: Request):
             target_agent_id=payload.target_agent_id,
             quoted_topic_id=payload.quoted_topic_id,
             allow_directed=ctx.source in {"web", "widget"},
+            context=ctx.to_store_context(),
         )
     except DelegationConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

@@ -22,6 +22,7 @@ from core.main_assistant import (
     NO_AVAILABLE_AGENT_MESSAGE,
     DelegationBudgetExhaustedError,
     DelegationDeniedError,
+    DelegationError,
     is_main_assistant_topic,
     list_accessible_specialists,
     specialist_candidates_for_model,
@@ -248,7 +249,7 @@ class TaskCoordinator:
                 if (
                     is_parent_main
                     and routing
-                    and str(routing.get("mode") or "") == "directed"
+                    and str(routing.get("mode") or "") in {"directed", "quote"}
                     and int(routing.get("delegation_count") or 0) == 0
                     and not routing.get("pending_result")
                 ):
@@ -258,11 +259,13 @@ class TaskCoordinator:
                             parent_task_id=task_id,
                             target_agent_id=str(routing.get("target_agent_id") or ""),
                             sub_prompt=str(routing.get("sub_prompt") or task.get("prompt") or ""),
+                            quoted_topic_id=str(routing.get("quoted_topic_id") or "") or None,
                             checkpoint=None,
                         )
                         next_submit_task_id = str(handoff.get("child_task_id") or "") or None
                         logger.info(
-                            "task.run.directed_delegated task_id=%s topic_id=%s child_task_id=%s",
+                            "task.run.routed_delegated mode=%s task_id=%s topic_id=%s child_task_id=%s",
+                            str(routing.get("mode") or ""),
                             task_id,
                             topic_id,
                             next_submit_task_id or "",
@@ -281,6 +284,14 @@ class TaskCoordinator:
                         self.store.update_assistant_message(
                             topic_id=topic_id, task_id=task_id, status="error",
                             content="单轮执行超时", usage=None, error=err,
+                        )
+                        self.store.finish_task(task_id=task_id, task_status="error", error=err)
+                        return
+                    except DelegationError as exc:
+                        err = {"code": "delegation_invalid", "message": str(exc)}
+                        self.store.update_assistant_message(
+                            topic_id=topic_id, task_id=task_id, status="error",
+                            content=str(exc), usage=None, error=err,
                         )
                         self.store.finish_task(task_id=task_id, task_status="error", error=err)
                         return

@@ -156,9 +156,22 @@ def test_resolve_delivery_routing_directed_mentions_and_conflicts(monkeypatch):
     with pytest.raises(ma.DelegationError, match="仅默认助手主会话"):
         ma.resolve_delivery_routing(topic=direct_topic, user_id=alice.id, content="普通续聊", target_agent_id="agent_odw", allow_directed=True)
 
-    # Remote / scheduled channel (`allow_directed=False`) still produces auto routing for agent_default.
+    # Remote / scheduled channel (`allow_directed=False`) still produces auto routing for agent_default,
+    # and rejects explicit target_agent_id / quoted_topic_id.
     remote_routing = ma.resolve_delivery_routing(topic=main_topic, user_id=alice.id, content="@财务问数 定时查询", allow_directed=False)
     assert remote_routing["mode"] == "auto"
+    with pytest.raises(ma.DelegationError, match="当前入口不支持"):
+        ma.resolve_delivery_routing(topic=main_topic, user_id=alice.id, content="按品类拆", quoted_topic_id="t_child", allow_directed=False)
+
+    # Quote continuation routing & mutual exclusion with target_agent_id / leading @mention.
+    quoted = ma.resolve_delivery_routing(topic=main_topic, user_id=alice.id, content="按品类拆", quoted_topic_id="t_child", allow_directed=True)
+    assert quoted["mode"] == "quote" and quoted["quoted_topic_id"] == "t_child" and quoted["max_delegations"] == 1 and quoted["sub_prompt"] == "按品类拆"
+    with pytest.raises(ma.DelegationError, match="不能同时指定专家和引用子会话"):
+        ma.resolve_delivery_routing(topic=main_topic, user_id=alice.id, content="按品类拆", target_agent_id="agent_sales", quoted_topic_id="t_child", allow_directed=True)
+    with pytest.raises(ma.DelegationError, match="不能同时指定专家和引用子会话"):
+        ma.resolve_delivery_routing(topic=main_topic, user_id=alice.id, content="@销售问数 按品类拆", quoted_topic_id="t_child", allow_directed=True)
+    with pytest.raises(ma.DelegationError, match="仅默认助手主会话"):
+        ma.resolve_delivery_routing(topic=direct_topic, user_id=alice.id, content="按品类拆", quoted_topic_id="t_child", allow_directed=True)
 
 
 def test_validate_delegation_tool_args_and_utf8_truncation():

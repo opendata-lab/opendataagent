@@ -803,13 +803,29 @@ class TopicTaskStore(SessionCheckpointStore, DelegationStore):
         include_messages: bool = False,
         context: dict[str, Any] | None = None,
         agent_id: str | None = None,
+        include_children: bool = False,
     ) -> list[dict[str, Any]]:
         self._ensure_ready()
         context_sql, context_params = self._topic_context_predicate(context, alias="t")
         filters = [context_sql, "t.is_agent_preview = 0"]
         params: list[Any] = [*context_params]
         safe_agent_id = str(agent_id or "").strip()
-        if safe_agent_id:
+        if include_children:
+            if safe_agent_id:
+                parent_ctx_sql, parent_ctx_params = self._topic_context_predicate(context, alias="p")
+                filters.append(
+                    f"(t.agent_id = %s OR ("
+                    f"t.parent_topic_id IS NOT NULL AND EXISTS ("
+                    f"SELECT 1 FROM da_agent_topic p "
+                    f"WHERE p.topic_id = t.parent_topic_id AND p.parent_topic_id IS NULL "
+                    f"AND p.agent_id = %s AND p.is_agent_preview = 0 AND {parent_ctx_sql}"
+                    f")))"
+                )
+                params.extend([safe_agent_id, safe_agent_id, *parent_ctx_params])
+            elif context is not None and self._normalize_context(context)["source"] == "web":
+                filters.append("t.source = %s")
+                params.append("web")
+        elif safe_agent_id:
             filters.append("t.agent_id = %s")
             params.append(safe_agent_id)
         where_sql = " AND ".join(filters)
@@ -841,7 +857,7 @@ class TopicTaskStore(SessionCheckpointStore, DelegationStore):
                         GROUP BY topic_id
                     ) stats ON stats.topic_id = t.topic_id
                     WHERE {where_sql}
-                    ORDER BY t.updated_at DESC, t.created_at DESC
+                    ORDER BY t.updated_at DESC, t.created_at DESC, t.topic_id DESC
                     """,
                     params,
                 )
@@ -858,26 +874,29 @@ class TopicTaskStore(SessionCheckpointStore, DelegationStore):
     def search_topics(
         self,
         *,
-        agent_id: str,
+        agent_id: str | None = None,
         q: str,
         context: dict[str, Any],
         cursor: str | None = None,
         limit: int = 20,
     ) -> dict[str, Any]:
-        """Search the caller's own non-preview topics of one agent by title and
-        visible user/assistant message text. Admins are restricted to their own
-        topics just like regular users."""
+        """Search the caller's own non-preview topics by title and visible
+        user/assistant message text. Platform Web searches across all agents;
+        Widget searches within the bound site and requested agent. Admins are
+        restricted to their own topics just like regular users."""
         self._ensure_ready()
         safe_agent_id = str(agent_id or "").strip()
         terms = _parse_search_terms(q)
         decoded_cursor = _decode_search_cursor(cursor)
         normalized = self._normalize_context(context)
         user_id = normalized["user_id"]
-        if not safe_agent_id or not terms or user_id is None:
+        if not terms or user_id is None:
             return {"items": [], "next_cursor": None, "has_more": False}
 
         safe_limit = max(1, min(50, int(limit or 20)))
         if normalized["source"] == "widget":
+            if not safe_agent_id:
+                return {"items": [], "next_cursor": None, "has_more": False}
             owner_sql = (
                 "(t.source IN (%s, %s) OR (t.source = %s AND t.website_id = %s)) "
                 "AND t.user_id = %s AND t.agent_id = %s AND t.is_agent_preview = 0"
@@ -886,9 +905,12 @@ class TopicTaskStore(SessionCheckpointStore, DelegationStore):
         else:
             owner_sql = (
                 "t.source IN (%s, %s, %s) "
-                "AND t.user_id = %s AND t.agent_id = %s AND t.is_agent_preview = 0"
+                "AND t.user_id = %s AND t.is_agent_preview = 0"
             )
-            owner_params = ["web", "widget", "remote", user_id, safe_agent_id]
+            owner_params = ["web", "widget", "remote", user_id]
+            if safe_agent_id:
+                owner_sql += " AND t.agent_id = %s"
+                owner_params.append(safe_agent_id)
 
         title_like_sql, title_like_params = _build_like_predicate("t.title", terms)
         msg_like_sql, msg_like_params = _build_like_predicate("m.content", terms)
