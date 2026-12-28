@@ -20,6 +20,7 @@ const apiMocks = vi.hoisted(() => ({
   topicApi: {
     createTopic: vi.fn(),
     listTopics: vi.fn(),
+    searchTopics: vi.fn(),
     getTopic: vi.fn(),
     getTopicMessages: vi.fn(),
     listFiles: vi.fn(),
@@ -1069,5 +1070,98 @@ describe('NL2SqlChatV2 URL location', () => {
 
     expect(wrapper.find('[data-testid="chat-schedule-btn"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="chat-schedule-btn"]').text()).toContain('定时')
+  })
+
+  it('replaces inline search input with trigger button, moves filter next to 最近, supports ⌘K, and jumps with query highlight', async () => {
+    routeState.query = { agent_id: 'agent_default' }
+    apiMocks.topicApi.searchTopics.mockResolvedValue({
+      items: [
+        {
+          topic_id: 'topic-2',
+          title: '月度复盘',
+          title_highlights: [],
+          updated_at: '2026-12-20T08:00:00Z',
+          match_kind: 'content',
+          message_id: 'msg-hit-2',
+          sender_type: 'assistant',
+          snippet: { text: '华东区退货率上升', highlights: [[3, 6]] },
+        },
+      ],
+      next_cursor: null,
+      has_more: false,
+    })
+
+    const wrapper = mountChat()
+    await flushPromises()
+    await nextTick()
+
+    expect(wrapper.find('.v2-search-input').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="sidebar-search-btn"]').exists()).toBe(true)
+    expect(wrapper.get('.v2-session-section-head').text()).toContain('最近')
+    expect(wrapper.find('.v2-session-section-head .v2-filter-btn').exists()).toBe(true)
+
+    // F9: ⌘K dispatched outside the chat workspace must NOT open the modal or preventDefault
+    const outsideEvt = new KeyboardEvent('keydown', { key: 'k', metaKey: true, cancelable: true, bubbles: true })
+    document.body.dispatchEvent(outsideEvt)
+    await nextTick()
+    expect(outsideEvt.defaultPrevented).toBe(false)
+    expect(wrapper.find('[data-testid="topic-search-modal"]').exists()).toBe(false)
+
+    // F9: ⌘K dispatched inside the chat workspace (composed event) opens the modal
+    const insideEvt = new KeyboardEvent('keydown', { key: 'k', metaKey: true, cancelable: true, bubbles: true, composed: true })
+    wrapper.get('[data-testid="sidebar-search-btn"]').element.dispatchEvent(insideEvt)
+    await nextTick()
+    expect(insideEvt.defaultPrevented).toBe(true)
+    expect(wrapper.find('[data-testid="topic-search-modal"]').exists()).toBe(true)
+
+    await wrapper.get('[data-testid="topic-search-input"]').setValue('退货率')
+    await new Promise((r) => setTimeout(r, 260))
+    await flushPromises()
+    await nextTick()
+
+    expect(apiMocks.topicApi.searchTopics).toHaveBeenCalledWith({
+      agent_id: 'agent_default',
+      q: '退货率',
+      limit: 20,
+    })
+
+    const el = conversation(wrapper)
+    await vi.waitFor(() => expect(el?._instance?.exposed).toBeTruthy())
+    const focusSpy = vi.spyOn(el._instance.exposed, 'focusMessage').mockResolvedValue(true)
+
+    await wrapper.get('[data-testid="topic-search-item-topic-2"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(wrapper.find('[data-testid="topic-search-modal"]').exists()).toBe(false)
+
+    el.dispatchEvent(new CustomEvent('dataagent-ready'))
+    await nextTick()
+    expect(focusSpy).toHaveBeenCalledWith('msg-hit-2', { query: '退货率' })
+
+    // F5: clicking a hit in the currently open topic while history is still loading
+    // (focusMessage returns false initially) retries on dataagent-ready
+    focusSpy.mockReset()
+    focusSpy.mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    await wrapper.get('[data-testid="sidebar-search-btn"]').trigger('click')
+    await nextTick()
+    await wrapper.get('[data-testid="topic-search-input"]').setValue('退货率')
+    await new Promise((r) => setTimeout(r, 260))
+    await flushPromises()
+    await nextTick()
+    await wrapper.get('[data-testid="topic-search-item-topic-2"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(focusSpy).toHaveBeenCalledTimes(1)
+    el.dispatchEvent(new CustomEvent('dataagent-ready'))
+    await flushPromises()
+    await nextTick()
+    expect(focusSpy).toHaveBeenCalledTimes(2)
+    expect(focusSpy).toHaveBeenLastCalledWith('msg-hit-2', { query: '退货率' })
+
+    // Unmounting removes the global ⌘K listener cleanly
+    wrapper.unmount()
+    const evt = new KeyboardEvent('keydown', { key: 'k', metaKey: true, cancelable: true })
+    window.dispatchEvent(evt)
+    expect(evt.defaultPrevented).toBe(false)
   })
 })

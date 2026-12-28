@@ -69,6 +69,7 @@ from models.schemas import (
     TopicDetail,
     TopicMessage,
     TopicMessagePageResponse,
+    TopicSearchResponse,
     TopicShareDetail,
     TopicShareLookupResponse,
     TopicShareSummary,
@@ -170,6 +171,36 @@ def api_list_topics(request: Request, agent_id: str | None = Query(default=None)
     ctx = current_account_context(request)
     topics = store.list_topics(include_messages=False, context=ctx.to_store_context(), agent_id=agent_id)
     return [TopicSummary.model_validate(item) for item in topics]
+
+
+@topic_router.get("/search", response_model=TopicSearchResponse)
+def api_search_topics(
+    request: Request,
+    agent_id: str | None = Query(default=None),
+    q: str = Query(default="", max_length=200),
+    cursor: str | None = Query(default=None),
+    limit: int = Query(default=20, ge=1, le=50),
+):
+    ctx = current_account_context(request)
+    user = _require_writable_user(ctx)
+    safe_agent_id = str(agent_id or "").strip()
+    if not safe_agent_id:
+        raise HTTPException(status_code=400, detail="agent_id is required")
+    try:
+        require_agent_access(user.id, safe_agent_id)
+    except AgentAccessDeniedError as exc:
+        raise HTTPException(status_code=404, detail="agent not found") from exc
+    try:
+        result = _get_store().search_topics(
+            agent_id=safe_agent_id,
+            q=q,
+            context=ctx.to_store_context(),
+            cursor=cursor,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return TopicSearchResponse.model_validate(result)
 
 
 @topic_router.get("/{topic_id}", response_model=TopicDetail)

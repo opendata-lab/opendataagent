@@ -171,6 +171,9 @@ export function createNl2SqlApiClient(options = {}) {
     listTopics(params = {}) {
       return runtimeRequest.get('/topics', { params })
     },
+    searchTopics(params = {}) {
+      return runtimeRequest.get('/topics/search', { params })
+    },
     getTopic(topicId) {
       return runtimeRequest.get(`/topics/${topicId}`)
     },

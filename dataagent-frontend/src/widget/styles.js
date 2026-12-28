@@ -532,23 +532,32 @@ export const WIDGET_STYLES = `
   padding: 0 8px 12px;
 }
 
-.query-search-input {
+.query-search-btn {
   width: 100%;
   height: 34px;
   box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   border: 1px solid var(--line);
   border-radius: 10px;
-  padding: 0 12px;
+  padding: 0 11px;
   background: var(--surface-muted);
-  color: var(--text);
+  color: var(--text-muted, #64748b);
   font: inherit;
   font-size: 13px;
-  outline: none;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
 }
 
-.query-search-input:focus {
+.query-search-btn:hover {
   border-color: var(--accent);
   background: #fff;
+  color: var(--text);
+}
+
+.query-search-icon {
+  flex: none;
 }
 
 .query-session-scroll {

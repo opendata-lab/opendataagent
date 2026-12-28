@@ -19,7 +19,18 @@
       </div>
 
       <div class="query-sidebar-search">
-        <input v-model="searchKeyword" class="query-search-input" type="text" placeholder="搜索话题">
+        <button
+          type="button"
+          class="query-search-btn"
+          data-testid="widget-search-trigger"
+          @click="openSearchModal"
+        >
+          <svg class="query-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="14" height="14" aria-hidden="true">
+            <circle cx="11" cy="11" r="8" />
+            <line x1="21" y1="21" x2="16.65" y2="16.65" />
+          </svg>
+          <span>搜索话题</span>
+        </button>
       </div>
 
       <div class="query-session-scroll">
@@ -155,6 +166,17 @@
         </dataagent-widget-conversation>
       </template>
     </main>
+
+    <TopicSearchModal
+      v-if="!loginRequired"
+      v-model="searchModalOpen"
+      :agent-id="agentId"
+      :agent-name="agentName"
+      :recent-topics="widgetRecentTopics"
+      :search-topics="searchWidgetTopics"
+      :contained="true"
+      @select="handleSearchSelect"
+    />
   </div>
 </template>
 
@@ -165,6 +187,7 @@ import { ACTIVE_RUN_STATUSES, buildCommands, defineAgentConversation } from '@op
 import { createNl2SqlApiClient } from '@/api/nl2sql'
 import { createNl2SqlTransport } from '@/views/intelligence/nl2sqlTransport'
 import { useTopicList } from '@/views/intelligence/useTopicList'
+import TopicSearchModal from '@/views/intelligence/TopicSearchModal.vue'
 import { normalizeTopic } from '@/views/intelligence/topicHelpers'
 import { PERMISSION_MODE_OPTIONS } from '@/views/intelligence/permissionModes'
 import { formatRelativeTime } from '@/utils/time'
@@ -244,6 +267,13 @@ const errorText = ref('')
 const copyNotice = ref('')
 const demoMode = ref(false)
 const configLoaded = ref(false)
+const searchModalOpen = ref(false)
+const pendingFocus = ref({ topicId: '', messageId: '', query: '' })
+const widgetRecentTopics = computed(() => {
+  const current = agentId.value
+  if (!current) return topics.value
+  return topics.value.filter((t) => !t?.agent_id || String(t.agent_id) === current)
+})
 
 const runtimeConfig = reactive({
   providers: [],
@@ -324,7 +354,10 @@ watch(
   loginRequired,
   (value) => {
     props.state.loginRequired = value
-    if (value) props.state.historyOpen = false
+    if (value) {
+      props.state.historyOpen = false
+      searchModalOpen.value = false
+    }
   },
   { immediate: true }
 )
@@ -420,8 +453,71 @@ const updateTopicOnAcceptedSend = (targetTopicId, content, taskId) => {
   moveTopicToTop(target.topic_id)
 }
 
+const clearPendingFocus = () => {
+  pendingFocus.value = { topicId: '', messageId: '', query: '' }
+}
+
+const focusMessageInWidget = async (messageId, query = '') => {
+  const normalizedId = String(messageId || '').trim()
+  if (!normalizedId) return false
+  await nextTick()
+  const result = query
+    ? conversationRef.value?.focusMessage?.(normalizedId, { query })
+    : conversationRef.value?.focusMessage?.(normalizedId)
+  return Boolean(await result)
+}
+
+const tryFocusMessageInWidget = async (targetTopicId, messageId, query = '') => {
+  const normalizedTopicId = String(targetTopicId || '').trim()
+  const normalizedId = String(messageId || '').trim()
+  if (!normalizedTopicId || !normalizedId) return
+  pendingFocus.value = { topicId: normalizedTopicId, messageId: normalizedId, query: String(query || '').trim() }
+  const found = await focusMessageInWidget(normalizedId, query)
+  if (
+    found
+    && pendingFocus.value.topicId === normalizedTopicId
+    && pendingFocus.value.messageId === normalizedId
+  ) {
+    clearPendingFocus()
+  }
+}
+
+const openSearchModal = () => {
+  if (loginRequired.value) return
+  searchModalOpen.value = true
+}
+
+const searchWidgetTopics = async (params) => {
+  if (demoMode.value) {
+    const q = String(params?.q || '').trim().toLowerCase()
+    if (!q) return { items: [], next_cursor: null, has_more: false }
+    const items = topics.value
+      .filter((t) => String(t.title || '').toLowerCase().includes(q))
+      .map((t) => ({
+        topic_id: t.topic_id,
+        title: t.title || '新话题',
+        title_highlights: [],
+        updated_at: t.updated_at || t.created_at || '',
+        match_kind: 'title',
+        message_id: null,
+        sender_type: null,
+        snippet: null,
+      }))
+    return { items, next_cursor: null, has_more: false }
+  }
+  return api.topicApi.searchTopics(params)
+}
+
 function handleConversationReady() {
   errorText.value = ''
+  const { topicId: targetTopicId, messageId, query } = pendingFocus.value
+  if (!messageId) return
+  if (targetTopicId && targetTopicId !== topicId.value) {
+    clearPendingFocus()
+    return
+  }
+  clearPendingFocus()
+  void focusMessageInWidget(messageId, query)
 }
 
 function handleSendStart(event) {
@@ -723,11 +819,19 @@ const handleViewCapsule = async (targetTopicId) => {
   }
 }
 
-const selectTopic = async (targetTopicId) => {
+const selectTopic = async (targetTopicId, options = {}) => {
   if (!targetTopicId) return
+  const focusId = String(options.messageId || '').trim()
+  const focusQuery = String(options.query || '').trim()
   clearTopicNotice(targetTopicId)
   closeHistory()
-  if (targetTopicId === topicId.value) return
+  if (targetTopicId === topicId.value) {
+    if (focusId) await tryFocusMessageInWidget(targetTopicId, focusId, focusQuery)
+    return
+  }
+  pendingFocus.value = focusId
+    ? { topicId: String(targetTopicId), messageId: focusId, query: focusQuery }
+    : { topicId: '', messageId: '', query: '' }
   sessionEpoch += 1
   errorText.value = ''
   activeTaskId.value = ''
@@ -735,6 +839,20 @@ const selectTopic = async (targetTopicId) => {
   queueCount.value = 0
   queuePaused.value = false
   topicId.value = targetTopicId
+}
+
+const handleSearchSelect = async ({ topicId: targetTopicId, messageId, query }) => {
+  const normalizedTopicId = String(targetTopicId || '').trim()
+  if (!normalizedTopicId) return
+  if (!demoMode.value && !topics.value.some((t) => t.topic_id === normalizedTopicId)) {
+    try {
+      const fetched = await api.topicApi.getTopic(normalizedTopicId)
+      if (fetched?.topic_id) upsertTopicAtTop(normalizeTopic(fetched))
+    } catch {
+      // Conversation messages can still load even if summary refresh fails.
+    }
+  }
+  await selectTopic(normalizedTopicId, { messageId, query })
 }
 
 const newConversation = async () => {

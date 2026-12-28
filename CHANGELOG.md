@@ -6,11 +6,13 @@
 
 对话组件包 `@opendataagent/agent-conversation` 与应用同版本发布（0.9.0）。
 
-**0.9.0 升级须知**：新增迁移 `20261220_000056`（新建会话分享表，`da_agent_message` 加一个可空列），升级前先运行 `scripts/backup-db.sh`。HTTP MCP 调用不再发送 `X-Agent-User-Id`，只发 `X-Agent-User-Name` 和 `X-Agent-Id`；接 OpenDataWorks 时需要 2.1.0 之后的 OpenDataWorks 版本（含 [opendataworks#686](https://github.com/opendata-lab/opendataworks/pull/686)，按 `X-Agent-User-Name` 识别用户），请先升级 OpenDataWorks 再升级 DataAgent。远程 MCP 的 `ask` 最多等 25 秒（原来 900 秒），未完成时返回 `status: "in_progress"` 和 `run_id`，调用方需要再调 `get_run` 继续等待。
+**0.9.0 升级须知**：新增迁移 `20261220_000056`（新建会话分享表，`da_agent_message` 加一个可空列）与 `20261227_000057`（为 `da_agent_topic(user_id, agent_id, updated_at)` 新增复合索引），升级前先运行 `scripts/backup-db.sh`。HTTP MCP 调用不再发送 `X-Agent-User-Id`，只发 `X-Agent-User-Name` 和 `X-Agent-Id`；接 OpenDataWorks 时需要 2.1.0 之后的 OpenDataWorks 版本（含 [opendataworks#686](https://github.com/opendata-lab/opendataworks/pull/686)，按 `X-Agent-User-Name` 识别用户），请先升级 OpenDataWorks 再升级 DataAgent。远程 MCP 的 `ask` 最多等 25 秒（原来 900 秒），未完成时返回 `status: "in_progress"` 和 `run_id`，调用方需要再调 `get_run` 继续等待。
 
 **0.8.0 升级须知**：新增迁移 `20261213_000053`、`20261214_000054`、`20261215_000055`（只加列和索引，000053 另回填运行记录的会话 ID；降级需恢复备份），升级前先运行 `scripts/backup-db.sh`。stdio MCP 子进程的默认环境变量由 `HOME`、`LOGNAME`、`PATH`、`SHELL`、`TERM`、`USER` 收窄为 `PATH`、`HOME`（另加该 MCP 记录里配置的 env），依赖 `USER` 等变量的 stdio MCP 需要把变量写进 MCP 配置；已移除 SSE 传输方式（HTTP MCP 请使用 Streamable HTTP）。
 
 ### Added
+
+- 会话搜索：支持在当前智能体下服务端搜索本人会话标题与可见消息正文（按当前用户与智能体范围过滤，支持两字及以上中文词及 `AI` 等短词匹配，管理员同样仅搜索本人会话）；平台侧栏原搜索框改为全宽「搜索会话 ⌘K / Ctrl K」按钮，筛选图标移至「最近」标题右侧，焦点位于聊天工作区内时按 `⌘K`/`Ctrl+K` 打开居中搜索弹窗；Widget 历史抽屉复用同一弹窗；点击命中项跳转会话、自动加载历史分页并滚动高亮目标消息与关键词约 2 秒。迁移 `20261227_000057`。
 
 - 会话分享（[#220](https://github.com/opendata-lab/opendataagent/pull/220)）：会话菜单「分享会话」（替代「复制链接」）生成只读快照链接 `/share/<id>`，同一会话重复分享返回同一链接，运行中、空会话和智能体预览会话不能分享。已登录的同事可只读查看对话和产物文件；有该智能体权限的同事可点「接着问」，在自己的新会话里带着原对话继续提问（不复制审批和运行状态）。会话所有者或管理员可撤销链接，撤销后链接失效，已接着问的会话不受影响。迁移 `20261220_000056`。
 - 远程 MCP 新增 `cancel_run(run_id)`（[#221](https://github.com/opendata-lab/opendataagent/issues/221)，[#223](https://github.com/opendata-lab/opendataagent/pull/223)）：取消一次运行，与 Web 端「停止」共用同一逻辑，取消后 Web 端显示已取消；只能取消自己能看到的运行，对已结束的运行直接返回终态。
