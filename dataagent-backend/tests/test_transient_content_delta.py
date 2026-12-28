@@ -14,7 +14,7 @@ class _FinishCursor:
     def __init__(self, connection):
         self.connection = connection
         self.rowcount = 0
-        self._selecting_source = False
+        self._fetched_row = None
 
     def __enter__(self):
         return self
@@ -25,10 +25,11 @@ class _FinishCursor:
     def execute(self, sql, params):
         normalized = " ".join(sql.split())
         self.connection.executed.append((normalized, params))
-        self._selecting_source = normalized.startswith(
-            "SELECT source_queue_id, source_schedule_id, source_schedule_log_id"
-        )
-        if normalized.startswith("UPDATE da_agent_task"):
+        self._fetched_row = None
+        if normalized.startswith("SELECT task_id, topic_id,"):
+            self._fetched_row = {"task_id": params[0], "topic_id": "topic_1"}
+            self.rowcount = 1
+        elif normalized.startswith("UPDATE da_agent_task"):
             self.connection.task_status = params[0]
             self.rowcount = 1
         elif normalized.startswith("UPDATE da_agent_topic"):
@@ -37,7 +38,7 @@ class _FinishCursor:
             self.rowcount = 0
 
     def fetchone(self):
-        return {} if self._selecting_source else None
+        return self._fetched_row
 
 
 class _FinishConnection:

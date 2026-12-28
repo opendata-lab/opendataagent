@@ -2589,11 +2589,15 @@ class TopicTaskStore(SessionCheckpointStore, DelegationStore):
         wake_parent_task_id: str | None = None
         try:
             with conn.cursor() as cur:
-                cur.execute("SELECT parent_task_id FROM da_agent_task WHERE task_id = %s LIMIT 1", (task_id,))
-                parent_task_id = str((cur.fetchone() or {}).get("parent_task_id") or "").strip() or None
-                conn.rollback()
-                parent_row = self._lock_task_cur(cur, parent_task_id) if parent_task_id else None
                 task_row = self._lock_task_cur(cur, task_id)
+                parent_task_id = str((task_row or {}).get("parent_task_id") or "").strip() or None
+                parent_row = None
+                if parent_task_id:
+                    # Release the child lock and re-acquire in parent->child order
+                    # so concurrent cancel/settle cannot deadlock.
+                    conn.rollback()
+                    parent_row = self._lock_task_cur(cur, parent_task_id)
+                    task_row = self._lock_task_cur(cur, task_id)
                 if task_row:
                     source_queue_id = str(task_row.get("source_queue_id") or "") or None
                     source_schedule_id = str(task_row.get("source_schedule_id") or "") or None
