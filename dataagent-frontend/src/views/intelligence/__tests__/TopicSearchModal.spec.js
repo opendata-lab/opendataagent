@@ -10,7 +10,7 @@ afterEach(() => {
 })
 
 describe('TopicSearchModal', () => {
-  it('shows recent topics on empty input and renders scoped footer', () => {
+  it('shows recent topics of the current agent only on empty input and renders scoped footer', () => {
     const searchTopics = vi.fn()
     const wrapper = mount(TopicSearchModal, {
       props: {
@@ -18,14 +18,18 @@ describe('TopicSearchModal', () => {
         agentId: 'agent_ops',
         agentName: '运营助手',
         recentTopics: [
-          { topic_id: 't1', title: '上周退货复盘', updated_at: '2026-12-20T08:00:00Z' },
-          { topic_id: 't2', title: 'Q4 营收汇总', updated_at: '2026-12-19T08:00:00Z' },
+          { topic_id: 't1', agent_id: 'agent_ops', title: '上周退货复盘', updated_at: '2026-12-20T08:00:00Z' },
+          { topic_id: 't_other', agent_id: 'agent_sales', title: '其他助手会话', updated_at: '2026-12-21T08:00:00Z' },
+          { topic_id: 't2', agent_id: 'agent_ops', title: 'Q4 营收汇总', updated_at: '2026-12-19T08:00:00Z' },
         ],
         searchTopics,
       },
     })
 
-    expect(wrapper.findAll('.tsm-item')).toHaveLength(2)
+    expect(wrapper.findAll('.tsm-item').map((el) => el.attributes('data-testid'))).toEqual([
+      'topic-search-item-t1',
+      'topic-search-item-t2',
+    ])
     expect(wrapper.get('[data-testid="topic-search-footer"]').text()).toContain('仅搜索「运营助手」下的本人会话')
     expect(searchTopics).not.toHaveBeenCalled()
   })
@@ -118,7 +122,58 @@ describe('TopicSearchModal', () => {
       messageId: 'msg_9',
       query: '退货率',
       matchKind: 'content',
+      agentId: 'agent_ops',
     }])
+  })
+
+  it('immediately clears results and cursor on query change so stale rows cannot be selected or paged', async () => {
+    vi.useFakeTimers()
+    const searchTopics = vi.fn()
+      .mockResolvedValueOnce({
+        items: [
+          {
+            topic_id: 't_old',
+            title: '退货率分析',
+            title_highlights: [[0, 3]],
+            updated_at: '2026-12-20T08:00:00Z',
+            match_kind: 'content',
+            message_id: 'msg_old',
+            sender_type: 'assistant',
+            snippet: { text: '退货率上升', highlights: [[0, 3]] },
+          },
+        ],
+        next_cursor: 'cur_old',
+        has_more: true,
+      })
+      .mockResolvedValueOnce({ items: [], next_cursor: null, has_more: false })
+
+    const wrapper = mount(TopicSearchModal, {
+      props: {
+        modelValue: true,
+        agentId: 'agent_ops',
+        agentName: '运营助手',
+        recentTopics: [],
+        searchTopics,
+      },
+    })
+
+    const input = wrapper.get('[data-testid="topic-search-input"]')
+    await input.setValue('退货率')
+    vi.advanceTimersByTime(250)
+    await vi.runAllTimersAsync()
+    await nextTick()
+    expect(wrapper.findAll('.tsm-item')).toHaveLength(1)
+    expect(wrapper.find('[data-testid="topic-search-load-more"]').exists()).toBe(true)
+
+    // Change query -> results & cursor clear immediately before debounce completes
+    await input.setValue('库存')
+    await nextTick()
+    expect(wrapper.findAll('.tsm-item')).toHaveLength(0)
+    expect(wrapper.find('[data-testid="topic-search-load-more"]').exists()).toBe(false)
+
+    // Pressing Enter during debounce must NOT select the old row
+    await wrapper.get('[data-testid="topic-search-modal"]').trigger('keydown', { key: 'Enter' })
+    expect(wrapper.emitted('select')).toBeUndefined()
   })
 
   it('shows empty-state message and discards stale responses', async () => {

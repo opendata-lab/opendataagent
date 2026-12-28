@@ -66,13 +66,6 @@ MAX_WIDGET_EVENTS_PER_BATCH = 50
 MAX_WIDGET_PAYLOAD_BYTES = 4096
 SKILL_LAUNCH_OUTPUT_RE = re.compile(r"^Launching skill(?::\s*(.+))?$", re.IGNORECASE)
 MAX_SEARCH_TERMS = 5
-_FT_OPERATOR_RE = re.compile(r'[+\-><()~*"@]+')
-# Two-character entries in MySQL's INNODB_FT_DEFAULT_STOPWORD are dropped by the
-# ngram (token_size=2) parser; queries whose terms have no non-stopword bigram
-# use the (user_id, agent_id)-scoped LIKE path instead.
-_INNODB_2CHAR_STOPWORDS = frozenset({
-    "an", "as", "at", "be", "by", "de", "en", "in", "is", "it", "la", "of", "on", "or", "to",
-})
 
 
 def _parse_search_terms(raw_query: str) -> list[str]:
@@ -93,37 +86,10 @@ def _escape_like(term: str) -> str:
     return term.replace("!", "!!").replace("%", "!%").replace("_", "!_")
 
 
-def _has_indexable_ngram(token: str) -> bool:
-    if len(token) < 2:
-        return False
-    lowered = token.lower()
-    for idx in range(len(lowered) - 1):
-        bigram = lowered[idx : idx + 2]
-        if not any(ch.isspace() for ch in bigram) and bigram not in _INNODB_2CHAR_STOPWORDS:
-            return True
-    return False
-
-
 def _build_like_predicate(column: str, terms: list[str]) -> tuple[str, list[Any]]:
     clauses = [f"{column} LIKE %s ESCAPE '!'" for _ in terms]
     params = [f"%{_escape_like(term)}%" for term in terms]
     return " AND ".join(clauses), params
-
-
-def _build_text_search_predicate(column: str, terms: list[str]) -> tuple[str, list[Any]]:
-    like_sql, like_params = _build_like_predicate(column, terms)
-    ft_tokens: list[str] = []
-    all_indexable = True
-    for term in terms:
-        cleaned_parts = [p for p in _FT_OPERATOR_RE.sub(" ", term).split() if _has_indexable_ngram(p)]
-        if not cleaned_parts:
-            all_indexable = False
-            break
-        ft_tokens.extend(cleaned_parts)
-    if all_indexable and ft_tokens:
-        boolean_expr = " ".join(f'+"{tok}"' for tok in ft_tokens)
-        return f"MATCH({column}) AGAINST(%s IN BOOLEAN MODE) AND {like_sql}", [boolean_expr, *like_params]
-    return like_sql, like_params
 
 
 def _encode_search_cursor(rank: int, updated_at: Any, topic_id: str) -> str:
@@ -852,9 +818,8 @@ class TopicTaskStore(SessionCheckpointStore):
             )
             owner_params = ["web", "widget", "remote", user_id, safe_agent_id]
 
-        title_match_sql, title_match_params = _build_text_search_predicate("t.title", terms)
         title_like_sql, title_like_params = _build_like_predicate("t.title", terms)
-        msg_match_sql, msg_match_params = _build_text_search_predicate("m.content", terms)
+        msg_like_sql, msg_like_params = _build_like_predicate("m.content", terms)
 
         entries: list[tuple[int, dict[str, Any]]] = []
         has_more = False
@@ -874,11 +839,11 @@ class TopicTaskStore(SessionCheckpointStore):
                         SELECT t.topic_id, t.title, t.updated_at
                         FROM da_agent_topic t
                         WHERE {owner_sql}
-                          AND ({title_match_sql}){cursor_sql}
+                          AND ({title_like_sql}){cursor_sql}
                         ORDER BY t.updated_at DESC, t.topic_id DESC
                         LIMIT %s
                         """,
-                        [*owner_params, *title_match_params, *cursor_params, safe_limit + 1],
+                        [*owner_params, *title_like_params, *cursor_params, safe_limit + 1],
                     )
                     title_rows = list(cur.fetchall() or [])
                     if len(title_rows) > safe_limit:
@@ -904,12 +869,12 @@ class TopicTaskStore(SessionCheckpointStore):
                           AND NOT COALESCE(({title_like_sql}), 0)
                           AND m.show_in_ui = 1
                           AND m.sender_type IN ('user', 'assistant')
-                          AND ({msg_match_sql}){cursor_sql}
+                          AND ({msg_like_sql}){cursor_sql}
                         GROUP BY t.topic_id, t.title, t.updated_at
                         ORDER BY t.updated_at DESC, t.topic_id DESC
                         LIMIT %s
                         """,
-                        [*owner_params, *title_like_params, *msg_match_params, *cursor_params, content_limit],
+                        [*owner_params, *title_like_params, *msg_like_params, *cursor_params, content_limit],
                     )
                     content_rows = list(cur.fetchall() or [])
                     if len(content_rows) > remaining:

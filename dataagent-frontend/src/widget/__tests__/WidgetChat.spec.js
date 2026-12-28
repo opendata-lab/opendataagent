@@ -341,6 +341,22 @@ describe('WidgetChat unified conversation', () => {
     expect(state.topicId).toBe('topic-2')
     expect(focusSpy).toHaveBeenCalledWith('msg-2', { query: '退货率' })
 
+    // F5: clicking a hit in the currently open topic while history is still loading retries on dataagent-ready
+    focusSpy.mockReset()
+    focusSpy.mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    await wrapper.get('[data-testid="widget-search-trigger"]').trigger('click')
+    await nextTick()
+    await wrapper.get('[data-testid="topic-search-input"]').setValue('退货率')
+    await new Promise((r) => setTimeout(r, 260))
+    await settle(false)
+    await wrapper.get('[data-testid="topic-search-item-topic-2"]').trigger('click')
+    await settle(false)
+    expect(focusSpy).toHaveBeenCalledTimes(1)
+    convEl(wrapper).dispatchEvent(new CustomEvent('dataagent-ready'))
+    await settle(false)
+    expect(focusSpy).toHaveBeenCalledTimes(2)
+    expect(focusSpy).toHaveBeenLastCalledWith('msg-2', { query: '退货率' })
+
     await wrapper.get('[data-testid="new-conversation"]').trigger('click')
     await settle(false)
     expect(apiMocks.topicApi.createTopic).not.toHaveBeenCalled()

@@ -24,7 +24,7 @@
     </div>
   </section>
 
-  <div v-else class="v2-workbench" :class="{ 'artifacts-open': artifactsPanelOpen && activeTopicId }">
+  <div v-else ref="workbenchRef" class="v2-workbench" :class="{ 'artifacts-open': artifactsPanelOpen && activeTopicId }">
     <!-- Sidebar: assistant selector + topic list -->
     <aside class="v2-sidebar">
       <div class="v2-sidebar-head">
@@ -447,8 +447,8 @@ const digestingTopic = ref(false)
 const activeTaskId = ref('')
 const isStreaming = computed(() => Boolean(activeTaskId.value))
 const conversationRef = ref(null)
-const pendingMessageId = ref('')
-const pendingFocusQuery = ref('')
+const workbenchRef = ref(null)
+const pendingFocus = ref({ topicId: '', messageId: '', query: '' })
 
 const isMacPlatform = typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent || '')
 const searchShortcutLabel = isMacPlatform ? '⌘K' : 'Ctrl K'
@@ -502,9 +502,12 @@ const STATUS_FILTER_KIND = {
   finished: '',
 }
 
-const searchRecentTopics = computed(() => (
-  usesAdminList.value ? adminOwnRecentTopics.value : topics.value
-))
+const searchRecentTopics = computed(() => {
+  const currentAgentId = String(agentSelectValue.value || '').trim()
+  const source = usesAdminList.value ? adminOwnRecentTopics.value : topics.value
+  if (!currentAgentId) return []
+  return source.filter((t) => String(t?.agent_id || '') === currentAgentId)
+})
 
 const filteredTopics = computed(() => {
   let list = topics.value.slice()
@@ -701,14 +704,33 @@ async function handleChatAction(command) {
   }
 }
 
-function focusMessage(messageId, query = '') {
+function clearPendingFocus() {
+  pendingFocus.value = { topicId: '', messageId: '', query: '' }
+}
+
+async function focusMessage(messageId, query = '') {
   const normalizedMessageId = normalizeQueryValue(messageId)
-  if (!normalizedMessageId) return
-  nextTick(() => (
-    query
-      ? conversationRef.value?.focusMessage?.(normalizedMessageId, { query })
-      : conversationRef.value?.focusMessage?.(normalizedMessageId)
-  ))
+  if (!normalizedMessageId) return false
+  await nextTick()
+  const result = query
+    ? conversationRef.value?.focusMessage?.(normalizedMessageId, { query })
+    : conversationRef.value?.focusMessage?.(normalizedMessageId)
+  return Boolean(await result)
+}
+
+async function tryFocusMessage(targetTopicId, messageId, query = '') {
+  const normalizedTopicId = normalizeQueryValue(targetTopicId)
+  const normalizedMessageId = normalizeQueryValue(messageId)
+  if (!normalizedTopicId || !normalizedMessageId) return
+  pendingFocus.value = { topicId: normalizedTopicId, messageId: normalizedMessageId, query: String(query || '').trim() }
+  const found = await focusMessage(normalizedMessageId, query)
+  if (
+    found
+    && pendingFocus.value.topicId === normalizedTopicId
+    && pendingFocus.value.messageId === normalizedMessageId
+  ) {
+    clearPendingFocus()
+  }
 }
 
 async function openSearchModal() {
@@ -733,14 +755,16 @@ function searchOwnTopics(params) {
 
 let suppressRouteFocusId = ''
 
-async function handleSearchSelect({ topicId, messageId, query }) {
+async function handleSearchSelect({ topicId, messageId, query, agentId }) {
   const normalizedTopicId = normalizeQueryValue(topicId)
   const normalizedMessageId = normalizeQueryValue(messageId)
+  const selectedAgentId = normalizeQueryValue(agentId)
   if (!normalizedTopicId) return
+  if (selectedAgentId && selectedAgentId !== agentSelectValue.value) return
   if (normalizedTopicId === activeTopicId.value) {
     suppressRouteFocusId = normalizedMessageId
     replaceRouteTopic(normalizedTopicId, normalizedMessageId)
-    if (normalizedMessageId) focusMessage(normalizedMessageId, query)
+    if (normalizedMessageId) await tryFocusMessage(normalizedTopicId, normalizedMessageId, query)
     return
   }
   suppressRouteFocusId = normalizedMessageId
@@ -749,11 +773,18 @@ async function handleSearchSelect({ topicId, messageId, query }) {
 }
 
 function handleGlobalSearchShortcut(event) {
-  if (!hasWorkspace.value) return
-  if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && String(event.key || '').toLowerCase() === 'k') {
-    event.preventDefault()
-    void openSearchModal()
+  const root = workbenchRef.value
+  if (!hasWorkspace.value || !root) return
+  if (!((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && String(event.key || '').toLowerCase() === 'k')) {
+    return
   }
+  const path = typeof event.composedPath === 'function' ? event.composedPath() : []
+  const inWorkspace = path.length
+    ? path.includes(root)
+    : (event.target instanceof Node && root.contains(event.target))
+  if (!inWorkspace) return
+  event.preventDefault()
+  void openSearchModal()
 }
 
 // ── Data loading ───────────────────────────────────────────────────────────
@@ -889,8 +920,7 @@ async function validateRequestedTopic(topicId) {
 function resetActiveConversationView() {
   activeTopicId.value = ''
   activeTaskId.value = ''
-  pendingMessageId.value = ''
-  pendingFocusQuery.value = ''
+  clearPendingFocus()
   closeArtifactPreview()
 }
 
@@ -991,8 +1021,10 @@ async function ensureTopicListed(topicId) {
 async function selectTopic(topicId, options = {}) {
   const normalizedTopicId = normalizeQueryValue(topicId)
   if (!normalizedTopicId) return
-  pendingMessageId.value = normalizeQueryValue(options.messageId)
-  pendingFocusQuery.value = String(options.query || '').trim()
+  const messageId = normalizeQueryValue(options.messageId)
+  pendingFocus.value = messageId
+    ? { topicId: normalizedTopicId, messageId, query: String(options.query || '').trim() }
+    : { topicId: '', messageId: '', query: '' }
   activeTaskId.value = ''
   activeTopicId.value = normalizedTopicId
   await ensureTopicListed(normalizedTopicId)
@@ -1037,7 +1069,7 @@ const suggestions = computed(() => {
 function closeConversationForFilter() {
   activeTopicId.value = ''
   activeTaskId.value = ''
-  pendingMessageId.value = ''
+  clearPendingFocus()
   closeArtifactPreview()
   replaceRouteTopic('')
 }
@@ -1071,7 +1103,7 @@ async function handleNewTopic() {
 
 async function handleSelectTopic(topicId) {
   if (topicId === activeTopicId.value) {
-    pendingMessageId.value = ''
+    clearPendingFocus()
     replaceRouteTopic(topicId)
     return
   }
@@ -1088,6 +1120,8 @@ async function requestAgentChange(agentId) {
   transitioningAgentId.value = value
   try {
     resetActiveConversationView()
+    topics.value = []
+    adminOwnRecentTopics.value = []
     agentSelectValue.value = value
     initializedAgentId.value = ''
     const navigation = replaceRouteAgent(value)
@@ -1228,12 +1262,14 @@ function handleConversationError(event) {
 }
 
 function handleConversationReady() {
-  if (!pendingMessageId.value) return
-  const messageId = pendingMessageId.value
-  const query = pendingFocusQuery.value
-  pendingMessageId.value = ''
-  pendingFocusQuery.value = ''
-  focusMessage(messageId, query)
+  const { topicId, messageId, query } = pendingFocus.value
+  if (!messageId) return
+  if (topicId && topicId !== activeTopicId.value) {
+    clearPendingFocus()
+    return
+  }
+  clearPendingFocus()
+  void focusMessage(messageId, query)
 }
 
 const ARTIFACTS_PREF_KEY = 'nl2sql.artifactsPanelOpen'
@@ -1473,8 +1509,8 @@ watch(
         suppressRouteFocusId = ''
         return
       }
-      if (pendingMessageId.value === normalizedMessageId) return
-      focusMessage(normalizedMessageId)
+      if (pendingFocus.value.topicId === activeTopicId.value && pendingFocus.value.messageId === normalizedMessageId) return
+      void tryFocusMessage(activeTopicId.value, normalizedMessageId)
     }
   }
 )

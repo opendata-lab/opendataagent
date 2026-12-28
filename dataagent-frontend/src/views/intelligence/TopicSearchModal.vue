@@ -34,9 +34,9 @@
       <div ref="listRef" class="tsm-body">
         <div v-if="!trimmedQuery" class="tsm-section-label">最近会话</div>
 
-        <div v-if="loading && !results.length" class="tsm-state" data-testid="topic-search-loading">搜索中…</div>
+        <div v-if="loading && !displayItems.length" class="tsm-state" data-testid="topic-search-loading">搜索中…</div>
         <div v-else-if="errorText" class="tsm-state is-error" role="alert">{{ errorText }}</div>
-        <div v-else-if="trimmedQuery && searchedQuery === trimmedQuery && !results.length" class="tsm-state" data-testid="topic-search-empty">
+        <div v-else-if="isCurrentSearchResult && !results.length" class="tsm-state" data-testid="topic-search-empty">
           「{{ displayAgentName }}」里没有包含「{{ trimmedQuery }}」的会话
         </div>
         <div v-else-if="!trimmedQuery && !displayItems.length" class="tsm-state" data-testid="topic-search-empty-recent">暂无最近会话</div>
@@ -71,7 +71,7 @@
           </li>
         </ul>
 
-        <div v-if="trimmedQuery && hasMore" class="tsm-more-wrap">
+        <div v-if="isCurrentSearchResult && hasMore" class="tsm-more-wrap">
           <button type="button" class="tsm-more-btn" data-testid="topic-search-load-more" :disabled="loadingMore" @click="loadMore">
             {{ loadingMore ? '加载中…' : '加载更多' }}
           </button>
@@ -107,6 +107,7 @@ const inputRef = ref(null)
 const listRef = ref(null)
 const query = ref('')
 const searchedQuery = ref('')
+const searchedAgentId = ref('')
 const results = ref([])
 const nextCursor = ref(null)
 const hasMore = ref(false)
@@ -119,10 +120,15 @@ let requestSeq = 0
 
 const displayAgentName = computed(() => String(props.agentName || '').trim() || '智能数据助手')
 const trimmedQuery = computed(() => query.value.trim())
+const isCurrentSearchResult = computed(() => (
+  Boolean(trimmedQuery.value)
+  && searchedQuery.value === trimmedQuery.value
+  && searchedAgentId.value === props.agentId
+))
 
 const normalizedRecent = computed(() => (
   (Array.isArray(props.recentTopics) ? props.recentTopics : [])
-    .filter((t) => t?.topic_id)
+    .filter((t) => t?.topic_id && (!props.agentId || !t.agent_id || String(t.agent_id) === String(props.agentId)))
     .slice(0, PAGE_LIMIT)
     .map((t) => ({
       topic_id: String(t.topic_id),
@@ -135,7 +141,11 @@ const normalizedRecent = computed(() => (
       snippet: null,
     }))
 ))
-const displayItems = computed(() => (trimmedQuery.value ? results.value : normalizedRecent.value))
+const displayItems = computed(() => (
+  trimmedQuery.value
+    ? (isCurrentSearchResult.value ? results.value : [])
+    : normalizedRecent.value
+))
 
 function splitHighlights(text, ranges) {
   const chars = Array.from(String(text || ''))
@@ -162,6 +172,7 @@ const clearQuery = () => { query.value = ''; inputRef.value?.focus?.() }
 function resetResults() {
   results.value = []
   searchedQuery.value = ''
+  searchedAgentId.value = ''
   nextCursor.value = null
   hasMore.value = false
   loading.value = false
@@ -177,24 +188,26 @@ function resetState() {
   resetResults()
 }
 
-async function runSearch(qText) {
+async function runSearch(qText, reqAgentId) {
   const seq = ++requestSeq
   loading.value = true
   errorText.value = ''
   nextCursor.value = null
   hasMore.value = false
   try {
-    const payload = await props.searchTopics({ agent_id: props.agentId, q: qText, limit: PAGE_LIMIT })
-    if (seq !== requestSeq) return
+    const payload = await props.searchTopics({ agent_id: reqAgentId, q: qText, limit: PAGE_LIMIT })
+    if (seq !== requestSeq || props.agentId !== reqAgentId || trimmedQuery.value !== qText) return
     results.value = Array.isArray(payload?.items) ? payload.items : []
     nextCursor.value = payload?.next_cursor || null
     hasMore.value = Boolean(payload?.has_more && nextCursor.value)
     searchedQuery.value = qText
+    searchedAgentId.value = reqAgentId
     activeIndex.value = 0
   } catch (err) {
-    if (seq !== requestSeq) return
+    if (seq !== requestSeq || props.agentId !== reqAgentId || trimmedQuery.value !== qText) return
     results.value = []
     searchedQuery.value = qText
+    searchedAgentId.value = reqAgentId
     errorText.value = String(err?.message || '搜索失败，请稍后重试')
   } finally {
     if (seq === requestSeq) loading.value = false
@@ -202,25 +215,27 @@ async function runSearch(qText) {
 }
 
 async function loadMore() {
-  if (!hasMore.value || !nextCursor.value || loadingMore.value || !trimmedQuery.value) return
+  if (!isCurrentSearchResult.value || !hasMore.value || !nextCursor.value || loadingMore.value) return
+  const reqQuery = trimmedQuery.value
+  const reqAgentId = props.agentId
   const seq = requestSeq
   loadingMore.value = true
   errorText.value = ''
   try {
     const payload = await props.searchTopics({
-      agent_id: props.agentId,
-      q: trimmedQuery.value,
+      agent_id: reqAgentId,
+      q: reqQuery,
       cursor: nextCursor.value,
       limit: PAGE_LIMIT,
     })
-    if (seq !== requestSeq) return
+    if (seq !== requestSeq || props.agentId !== reqAgentId || trimmedQuery.value !== reqQuery) return
     const existing = new Set(results.value.map((r) => r.topic_id))
     const incoming = (Array.isArray(payload?.items) ? payload.items : []).filter((r) => r?.topic_id && !existing.has(r.topic_id))
     results.value = [...results.value, ...incoming]
     nextCursor.value = payload?.next_cursor || null
     hasMore.value = Boolean(payload?.has_more && nextCursor.value)
   } catch (err) {
-    if (seq !== requestSeq) return
+    if (seq !== requestSeq || props.agentId !== reqAgentId || trimmedQuery.value !== reqQuery) return
     errorText.value = String(err?.message || '加载更多失败，请稍后重试')
   } finally {
     if (seq === requestSeq) loadingMore.value = false
@@ -229,13 +244,16 @@ async function loadMore() {
 
 function choose(item) {
   if (!item?.topic_id) return
+  if (trimmedQuery.value && !isCurrentSearchResult.value) return
   const qText = trimmedQuery.value
+  const reqAgentId = props.agentId
   close()
   emit('select', {
     topicId: String(item.topic_id),
     messageId: item.message_id ? String(item.message_id) : '',
     query: item.match_kind === 'content' ? qText : '',
     matchKind: String(item.match_kind || 'recent'),
+    agentId: reqAgentId,
   })
 }
 
@@ -275,15 +293,13 @@ watch(() => props.agentId, () => { if (props.modelValue) resetState() })
 watch(query, (raw) => {
   if (!props.modelValue) return
   clearDebounce()
+  requestSeq += 1
+  resetResults()
   const qText = String(raw || '').trim()
-  if (!qText) {
-    requestSeq += 1
-    resetResults()
-    return
-  }
+  if (!qText) return
+  const reqAgentId = props.agentId
   loading.value = true
-  errorText.value = ''
-  debounceTimer = setTimeout(() => { debounceTimer = null; void runSearch(qText) }, DEBOUNCE_MS)
+  debounceTimer = setTimeout(() => { debounceTimer = null; void runSearch(qText, reqAgentId) }, DEBOUNCE_MS)
 })
 
 onBeforeUnmount(() => { clearDebounce(); requestSeq += 1 })

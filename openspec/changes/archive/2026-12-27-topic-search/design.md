@@ -71,20 +71,16 @@
   - 执行最多两条轻量查询：① 当 `cursor` 为空或 `cursor.r == 0` 时，查标题命中 `LIMIT limit + 1`；② 若未满 `limit + 1`（或 `cursor.r == 1`），查正文命中（排除标题同时命中的会话，按 `t.topic_id` 分组取 `MAX(m.seq_id) AS hit_seq_id`）补齐至 `remaining + 1`，最后仅对本页命中的至多 `limit` 条 `(topic_id, hit_seq_id)` 回表读取 `message_id, sender_type, content` 生成摘要。
   - **备选方案对比**：若用单条 `UNION` + `OFFSET`，不仅需要把所有命中行的 `LONGTEXT` 扫出排序，而且翻页过程中有新消息写入会产生重复或漏项；两段 Keyset 游标无需改表结构、不扫描非本页 `LONGTEXT`、翻页稳定。
 
-### 2. MySQL 8 `FULLTEXT ... WITH PARSER ngram` 索引与查询策略
+### 2. 索引与查询策略：`(user_id, agent_id, updated_at)` 复合索引 + 范围内转义 `LIKE`
 
-- **为什么用 MySQL 8 `FULLTEXT (ngram)` 而非纯 `LIKE`**：
-  - 业务规模为单用户数百会话、数千条 `LONGTEXT` 消息，团队合计可达数万至十余万条消息。纯 `LIKE '%q%'` 无法利用 B-Tree 索引，每次防抖击键都会对目标用户的全部消息执行离页 LOB 扫描。
-  - 项目数据库已锁定为 MySQL 8.0（CI 与本地部署均为 `mysql:8.0`），InnoDB 原生内置 `ngram` 分词器（默认 `ngram_token_size = 2`），无需额外组件即可在毫秒级通过倒排索引裁剪候选集，并原生支持两字及以上中文词匹配（如「退货」命中「退货率」）。
-- **索引定义与迁移（`20261227_000057_topic_search_fulltext.py`，`down_revision = "20261220_000056"`）**：
-  - `da_agent_topic`：`FULLTEXT INDEX idx_da_agent_topic_title_ft (title) WITH PARSER ngram` + 复合 B-Tree 索引 `idx_da_agent_topic_user_agent_updated (user_id, agent_id, updated_at)`。
-  - `da_agent_message`：`FULLTEXT INDEX idx_da_agent_message_content_ft (content) WITH PARSER ngram`。
-  - **回填与锁表说明**：MySQL InnoDB 为 `da_agent_message` 首次创建 `FULLTEXT` 索引时会重建该表以新增隐藏列 `FTS_DOC_ID`（同样适用于无显式 `FTS_DOC_ID` 的 `da_agent_topic`），并在 DDL 执行期间自动完成存量数据的倒排索引构建，无需独立回填脚本或同步任务；后续 `INSERT`/`UPDATE`/`DELETE` 由 InnoDB 自动增量维护。生产/本地 MySQL 的 `ngram_token_size` **必须保持默认值 `2`**（改动该参数会导致 2 字中文分词失效）。迁移脚本先通过 `inspect(bind)` 幂等检查索引是否存在（与 `20261127_000048` 一致），并在非 MySQL 方言（如本地 SQLite 单测）跳过 `WITH PARSER ngram` DDL。
-- **查询谓词与 `ngram` 边界处理（单层明确分支）**：
+- **为什么改用复合索引 + 范围内 `LIKE` 而非 MySQL `FULLTEXT (ngram)`**（PR #225 审查修订）：
+  - MySQL 8 默认停用词列表包含单字符 `a` 与 `i`，而 InnoDB `ngram` 解析器会丢弃**包含**任一停用词的二元组，导致搜索常见短词（如 `AI` 匹配「AI 报表」）时 `MATCH ... AGAINST` 误淘汰真实结果；此外在 `da_agent_message` 上首次创建 `FULLTEXT` 索引还会触发 InnoDB 重建整表（增加隐藏列 `FTS_DOC_ID`）。
+  - 在目标部署规模下（单用户单智能体数百会话、数千条消息），先经 `da_agent_topic(user_id, agent_id, updated_at)` 复合 B-Tree 索引把范围收窄到当前用户当前智能体的少量会话，再对 `t.title` 与 `m.content` 执行转义 `LIKE ... ESCAPE '!'`（支持两字及以上中文词、单字、`AI` 等短词及任意特殊符号，且标题匹配与正文排重共享同一条件），无需表重建，行为完全确定。
+- **索引定义与迁移（`20261227_000057_topic_search_index.py`，`down_revision = "20261220_000056"`）**：
+  - 仅在 `da_agent_topic` 上幂等创建复合 B-Tree 索引 `idx_da_agent_topic_user_agent_updated (user_id, agent_id, updated_at)`；无 FULLTEXT DDL，不触发 `da_agent_message` 表重建。
+- **查询谓词**：
   - 将 `q` 按空白拆分为去重词项（最多 5 个词，多词取 AND 语义）。
-  - 过滤布尔模式保留运算符（`+ - > < ( ) ~ * " @`）以防止 `IN BOOLEAN MODE` 抛出 `1064` 语法错误。
-  - **常规路径（所有词项均可被 ngram 索引：长度 `>= 2` 且非 InnoDB 默认 2 字符英文停用词，且清洗后非空）**：使用 `MATCH(col) AGAINST(%s IN BOOLEAN MODE)`（每个词项包裹为短语 `+"term"`）**叠加** `col LIKE %s ESCAPE '\\'`。MySQL 优先走 FULLTEXT 倒排索引剪枝，再由 `LIKE` 精确剔除 ngram 停用词/标点跨界假阳性，保证服务端摘要必能定位原文。
-  - **短词/停用词/纯符号路径（存在单字词、2 字符英文停用词或清洗后无有效 FT token）**：跳过 `MATCH`，直接依赖 `idx_da_agent_topic_user_agent_updated` 限定当前用户与智能体的数百个会话后执行 `col LIKE %s ESCAPE '\\'`。这样单字搜索（如「率」）与特殊符号输入均稳定返回准确结果，不引入复杂回退链。
+  - 使用 `ESCAPE '!'` 转义 `!`、`%`、`_`，对所有词项统一执行 `col LIKE %s ESCAPE '!'`，标题匹配与正文排重（`NOT COALESCE((title LIKE ...), 0)`）完全一致。
 - **索引内容边界**：仅查询 `da_agent_topic.title` 与 `da_agent_message.content`（附加 `m.show_in_ui = 1 AND m.sender_type IN ('user', 'assistant')`），天然排除 `da_agent_sdk_record` 中的工具输出、思考块与步骤。
 - **服务端摘要片段生成**：
   - 将命中的 `content` 空白折叠为单空格（`re.sub(r"\s+", " ", text).strip()`），查找任意查询词的首次忽略大小写命中位置 `pos`。
@@ -96,8 +92,8 @@
   - 经核实 `nl2sqlTransport.js` 的 `loadConversation()` 已在打开任意会话时通过 `loadAllMessages`（`page_size=500`）循环拉取全部历史分页，直至所有消息就绪后才派发 `dataagent-ready`。因此在提案规模下（单会话数百条消息），点击搜索结果打开会话时，即便是早于首屏分页（第 1 页之外）的历史消息也必然已在 `dataagent-ready` 触发时完成渲染，无需新增后端「按 `message_id` 返回所在页」接口。
   - 若目标 `topic_id` 不在侧栏当前已加载的列表中（例如用户有 > 50 个会话，或管理员侧栏首屏混排了其他用户会话），`NL2SqlChatV2.vue` 复用既有 `ensureTopicListed(topicId)`，`WidgetChat.vue` 补充 `ensureTopicListed` 拉取该会话摘要并置入列表。
 - **同会话与跨会话定位时机**：
-  - 跨会话跳转：保存 `pendingFocus = { messageId, query }`，切换 `topicId` 后在 `handleConversationReady()` 中消费并调用 `conversationRef.value?.focusMessage?.(messageId, { query })`。
-  - 同会话跳转（`targetTopicId === activeTopicId`）：`<dataagent-conversation>` 不会重新触发 `dataagent-ready`，因此直接调用 `focusMessage(messageId, { query })`。
+  - 跨会话跳转：保存绑定目标会话的 `pendingFocus = { topicId, messageId, query }`，切换 `topicId` 后在 `handleConversationReady()` 中校验 `topicId` 匹配后消费并调用 `conversationRef.value?.focusMessage?.(messageId, { query })`。
+  - 同会话跳转（`targetTopicId === activeTopicId`）：先写入 `pendingFocus` 并立即 `await focusMessage(messageId, { query })`；若返回 `true` 则清除 `pendingFocus`，若因该会话历史仍在分页加载而返回 `false`，则保留 `pendingFocus` 并在 `dataagent-ready` 触发时重试定位（平台与 Widget 保持一致）。
   - 纯标题命中（`message_id` 为空）：仅切换并打开会话，不调用 `focusMessage`。
 - **修复 `MessageList.vue` 滚动竞态与临时关键词高亮（CSS Custom Highlight API）**：
   - 向后兼容扩展 `focusMessage(messageId, options = {})`（签名更新同步至 `ConversationRoot.vue`、`types/index.d.ts`）。
@@ -111,13 +107,13 @@
 - **平台侧栏（`NL2SqlChatV2.vue`）**：
   - `.v2-sidebar-toolbar` 中移除原 `<input v-model="searchKeyword" class="v2-search-input">`，改为全宽按钮 `.v2-search-trigger`（文案「搜索会话」+ `<kbd>` 快捷键标识：macOS 显示 `⌘K`，非 macOS 显示 `Ctrl K`）。
   - 在会话列表上方新增 `.v2-session-section-head` 行：左侧显示「最近」，右侧放置既有筛选/排序 `<el-popover>` 按钮（保留全部来源/用户/状态/排序/重置逻辑）。
-  - 在 `onMounted` 注册 `window.addEventListener('keydown', handleSearchShortcut)`、`onBeforeUnmount` 注销；仅当 `hasWorkspace` 为真且 `(event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 'k'` 时 `preventDefault()` 并打开弹窗（因为 `keydown` 跨 Shadow DOM 冒泡，焦点在对话输入框内同样生效；离开主对话页后监听器已卸载，绝不劫持其他页面）。
-  - **管理员空态最近会话隔离**：非管理员直接将 `topics` 传入弹窗作为空输入「最近会话」；管理员因侧栏 `topics` 来自跨用户的 `admin_list_topics`，在弹窗打开时通过既有 `topicApi.listTopics({ agent_id })` 拉取当前智能体下管理员本人的最近会话传入弹窗，确保 U3 在空输入下同样严格成立。
+  - 在 `onMounted` 注册 `window.addEventListener('keydown', handleSearchShortcut)`、`onBeforeUnmount` 注销；仅当 `hasWorkspace` 为真、`(event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'k'` 且 `event.composedPath()` 包含 `workbenchRef`（从而允许对话组件 Shadow DOM 内的焦点触发，但忽略外层导航与账号菜单）时才 `preventDefault()` 并打开弹窗。
+  - **最近会话智能体过滤与管理员隔离**：切换智能体时立即清空旧列表，并按当前 `agentSelectValue` 过滤传入弹窗的最近会话；管理员因侧栏 `topics` 来自跨用户的 `admin_list_topics`，在弹窗打开时通过既有 `topicApi.listTopics({ agent_id })` 拉取当前智能体下管理员本人的最近会话传入弹窗，确保 U3 在空输入下同样严格成立。
 - **共享弹窗（`TopicSearchModal.vue`）**：
   - 使用纯原生 HTML/CSS（零 Element Plus 依赖），通过 `contained` prop 切换两种承载方式：
     - 平台（`contained=false`）：`position: fixed; inset: 0; z-index: 2000`，居中悬浮于全页变暗遮罩之上。
     - Widget（`contained=true`）：`position: absolute; inset: 0; z-index: 40`，渲染在 `.query-workbench` 内部，完全留在 Widget Shadow DOM 中且不溢出宿主页面。
-  - 通过回调函数 props（`searchTopics`、`recentTopics`、`agentName`、`agentId`）解耦 API 与宿主差异：防抖 220ms 发起检索，用自增请求序号 `requestSeq` 丢弃乱序过期响应；支持 `↑`/`↓` 循环选中、`Enter` 触发 `select`、`Esc` 或点击遮罩触发关闭、底部展示「仅搜索「<agentName>」下的本人会话」、无命中显示「「<agentName>」里没有包含「<q>」的会话」、`has_more` 时展示「加载更多」。
+  - 通过回调函数 props（`searchTopics`、`recentTopics`、`agentName`、`agentId`）解耦 API 与宿主差异：关键词变化时立即递增 `requestSeq` 作废在途请求并清空旧结果与旧游标，防抖 220ms 后发起检索，仅允许与当前查询词和当前 `agentId` 一致的结果参与选择或「加载更多」翻页；支持 `↑`/`↓` 循环选中、`Enter` 触发 `select`、`Esc` 或点击遮罩触发关闭、底部展示「仅搜索「<agentName>」下的本人会话」、无命中显示「「<agentName>」里没有包含「<q>」的会话」。
 - **Widget 接入（`WidgetChat.vue` & `styles.js`）**：
   - 历史侧栏原 `<input v-model="searchKeyword" class="query-search-input">` 替换为按钮「搜索话题」（`data-testid="widget-search-trigger"`），点击打开内嵌 `TopicSearchModal`（`:contained="true"`）。
   - `demoMode` 下回退为对 `demoStore` 的内存标题/消息匹配，非 demo 走 `api.topicApi.searchTopics({ agent_id, q, cursor, limit })`。
@@ -137,13 +133,12 @@
 
 ## Risks / Trade-offs
 
-- **[InnoDB `ngram` 停用词导致纯停用词 2 字符英文查询在 FT 中返回空]** → 查询构建器检测长度 `< 2` 或命中 InnoDB 默认 2 字符英文停用词集合（`a/an/as/at/be/by/in/is/it/of/on/or/to` 等）的词项时，走按 `(user_id, agent_id)` 索引限定的 `LIKE` 分支，确保查询准确且范围始终受限于单用户单智能体。
-- **[SQLite 内存单测不支持 MySQL `FULLTEXT ... WITH PARSER ngram`]** → 单元测试覆覆盖路由鉴权、查询词解析、游标编解码、片段高亮偏移与 fake store 行为；同时新增 `DATAAGENT_TEST_MYSQL=1` 真实 MySQL 8.0 集成测试验证迁移、真实 `ngram` 中文匹配与隔离 SQL，在本地 Docker MySQL 与 CI 中运行。
+- **[单用户消息规模大幅增长后 `LIKE` 扫描成本上升]** → 当前目标规模为内网单用户单智能体数百会话、数千条消息，经 `idx_da_agent_topic_user_agent_updated` 裁剪后毫秒级完成且避免了 `ngram` 停用词漏召回与 `da_agent_message` 建索引锁表；未来若单用户消息量级提升再评估外部全文检索。
 - **[超长助手回复或含异步渲染图表时 `scrollToBottom` 与 `focusMessage` 冲突]** → `focusMessage` 主动置 `autoScroll = false` 并取消挂起帧，避免被后续 `@rendered` 回调拉回底部。
 - **[Widget 面板窄宽度下搜索弹窗显示空间受限]** → `TopicSearchModal` 在 `contained` 模式下使用响应式宽度（`width: min(520px, calc(100% - 24px))`、`max-height: calc(100% - 24px)`），在悬浮窗与窄内联容器中均保持可滚动且不溢出。
 
 ## Migration Plan
 
-1. 升级部署前确认 MySQL `ngram_token_size` 保持默认值 `2`，并按标准流程备份数据库（`scripts/backup-db.sh`）。
-2. 在 `dataagent-backend` 执行 `alembic upgrade head`，应用 `20261227_000057_topic_search_fulltext.py`（幂等添加 2 个 `FULLTEXT ... WITH PARSER ngram` 索引与 1 个复合 B-Tree 索引）。注意：**首次在 `da_agent_message` 上添加 `FULLTEXT` 索引会触发 InnoDB 重建表以增加隐藏列 `FTS_DOC_ID`**，历史数据量较大时建议在低峰期执行；索引创建完成后存量数据即自动可检索。
+1. 升级部署前按标准流程备份数据库（`scripts/backup-db.sh`）。
+2. 在 `dataagent-backend` 执行 `alembic upgrade head`，应用 `20261227_000057_topic_search_index.py`（仅幂等在 `da_agent_topic` 上新增复合 B-Tree 索引 `idx_da_agent_topic_user_agent_updated (user_id, agent_id, updated_at)`，不改动或重建 `da_agent_message`）。
 3. 无破坏性表结构变更，旧版应用与新版索引完全兼容；如需回滚按仓库既有规范停止服务并恢复升级前备份（`scripts/restore-db.sh`）。

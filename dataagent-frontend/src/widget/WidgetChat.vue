@@ -172,7 +172,7 @@
       v-model="searchModalOpen"
       :agent-id="agentId"
       :agent-name="agentName"
-      :recent-topics="topics"
+      :recent-topics="widgetRecentTopics"
       :search-topics="searchWidgetTopics"
       :contained="true"
       @select="handleSearchSelect"
@@ -268,7 +268,12 @@ const copyNotice = ref('')
 const demoMode = ref(false)
 const configLoaded = ref(false)
 const searchModalOpen = ref(false)
-const pendingFocus = ref({ messageId: '', query: '' })
+const pendingFocus = ref({ topicId: '', messageId: '', query: '' })
+const widgetRecentTopics = computed(() => {
+  const current = agentId.value
+  if (!current) return topics.value
+  return topics.value.filter((t) => !t?.agent_id || String(t.agent_id) === current)
+})
 
 const runtimeConfig = reactive({
   providers: [],
@@ -448,14 +453,33 @@ const updateTopicOnAcceptedSend = (targetTopicId, content, taskId) => {
   moveTopicToTop(target.topic_id)
 }
 
-const focusMessageInWidget = (messageId, query = '') => {
+const clearPendingFocus = () => {
+  pendingFocus.value = { topicId: '', messageId: '', query: '' }
+}
+
+const focusMessageInWidget = async (messageId, query = '') => {
   const normalizedId = String(messageId || '').trim()
-  if (!normalizedId) return
-  nextTick(() => (
-    query
-      ? conversationRef.value?.focusMessage?.(normalizedId, { query })
-      : conversationRef.value?.focusMessage?.(normalizedId)
-  ))
+  if (!normalizedId) return false
+  await nextTick()
+  const result = query
+    ? conversationRef.value?.focusMessage?.(normalizedId, { query })
+    : conversationRef.value?.focusMessage?.(normalizedId)
+  return Boolean(await result)
+}
+
+const tryFocusMessageInWidget = async (targetTopicId, messageId, query = '') => {
+  const normalizedTopicId = String(targetTopicId || '').trim()
+  const normalizedId = String(messageId || '').trim()
+  if (!normalizedTopicId || !normalizedId) return
+  pendingFocus.value = { topicId: normalizedTopicId, messageId: normalizedId, query: String(query || '').trim() }
+  const found = await focusMessageInWidget(normalizedId, query)
+  if (
+    found
+    && pendingFocus.value.topicId === normalizedTopicId
+    && pendingFocus.value.messageId === normalizedId
+  ) {
+    clearPendingFocus()
+  }
 }
 
 const openSearchModal = () => {
@@ -486,11 +510,14 @@ const searchWidgetTopics = async (params) => {
 
 function handleConversationReady() {
   errorText.value = ''
-  if (pendingFocus.value.messageId) {
-    const { messageId, query } = pendingFocus.value
-    pendingFocus.value = { messageId: '', query: '' }
-    focusMessageInWidget(messageId, query)
+  const { topicId: targetTopicId, messageId, query } = pendingFocus.value
+  if (!messageId) return
+  if (targetTopicId && targetTopicId !== topicId.value) {
+    clearPendingFocus()
+    return
   }
+  clearPendingFocus()
+  void focusMessageInWidget(messageId, query)
 }
 
 function handleSendStart(event) {
@@ -799,10 +826,12 @@ const selectTopic = async (targetTopicId, options = {}) => {
   clearTopicNotice(targetTopicId)
   closeHistory()
   if (targetTopicId === topicId.value) {
-    if (focusId) focusMessageInWidget(focusId, focusQuery)
+    if (focusId) await tryFocusMessageInWidget(targetTopicId, focusId, focusQuery)
     return
   }
-  pendingFocus.value = focusId ? { messageId: focusId, query: focusQuery } : { messageId: '', query: '' }
+  pendingFocus.value = focusId
+    ? { topicId: String(targetTopicId), messageId: focusId, query: focusQuery }
+    : { topicId: '', messageId: '', query: '' }
   sessionEpoch += 1
   errorText.value = ''
   activeTaskId.value = ''

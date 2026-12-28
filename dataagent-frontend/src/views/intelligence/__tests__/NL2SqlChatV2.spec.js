@@ -1100,9 +1100,18 @@ describe('NL2SqlChatV2 URL location', () => {
     expect(wrapper.get('.v2-session-section-head').text()).toContain('最近')
     expect(wrapper.find('.v2-session-section-head .v2-filter-btn').exists()).toBe(true)
 
-    // ⌘K opens the search modal when the chat workspace is active
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', metaKey: true, cancelable: true }))
+    // F9: ⌘K dispatched outside the chat workspace must NOT open the modal or preventDefault
+    const outsideEvt = new KeyboardEvent('keydown', { key: 'k', metaKey: true, cancelable: true, bubbles: true })
+    document.body.dispatchEvent(outsideEvt)
     await nextTick()
+    expect(outsideEvt.defaultPrevented).toBe(false)
+    expect(wrapper.find('[data-testid="topic-search-modal"]').exists()).toBe(false)
+
+    // F9: ⌘K dispatched inside the chat workspace (composed event) opens the modal
+    const insideEvt = new KeyboardEvent('keydown', { key: 'k', metaKey: true, cancelable: true, bubbles: true, composed: true })
+    wrapper.get('[data-testid="sidebar-search-btn"]').element.dispatchEvent(insideEvt)
+    await nextTick()
+    expect(insideEvt.defaultPrevented).toBe(true)
     expect(wrapper.find('[data-testid="topic-search-modal"]').exists()).toBe(true)
 
     await wrapper.get('[data-testid="topic-search-input"]').setValue('退货率')
@@ -1128,6 +1137,26 @@ describe('NL2SqlChatV2 URL location', () => {
     el.dispatchEvent(new CustomEvent('dataagent-ready'))
     await nextTick()
     expect(focusSpy).toHaveBeenCalledWith('msg-hit-2', { query: '退货率' })
+
+    // F5: clicking a hit in the currently open topic while history is still loading
+    // (focusMessage returns false initially) retries on dataagent-ready
+    focusSpy.mockReset()
+    focusSpy.mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    await wrapper.get('[data-testid="sidebar-search-btn"]').trigger('click')
+    await nextTick()
+    await wrapper.get('[data-testid="topic-search-input"]').setValue('退货率')
+    await new Promise((r) => setTimeout(r, 260))
+    await flushPromises()
+    await nextTick()
+    await wrapper.get('[data-testid="topic-search-item-topic-2"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(focusSpy).toHaveBeenCalledTimes(1)
+    el.dispatchEvent(new CustomEvent('dataagent-ready'))
+    await flushPromises()
+    await nextTick()
+    expect(focusSpy).toHaveBeenCalledTimes(2)
+    expect(focusSpy).toHaveBeenLastCalledWith('msg-hit-2', { query: '退货率' })
 
     // Unmounting removes the global ⌘K listener cleanly
     wrapper.unmount()

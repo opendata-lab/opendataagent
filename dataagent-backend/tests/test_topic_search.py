@@ -19,7 +19,7 @@ import main
 from core.accounts import ROLE_ADMIN, ROLE_USER, hash_password
 from core.topic_task_store import (
     TopicTaskStore,
-    _build_text_search_predicate,
+    _build_like_predicate,
     _decode_search_cursor,
     _encode_search_cursor,
     _extract_snippet,
@@ -38,30 +38,20 @@ def test_parse_search_terms_dedups_and_caps():
     assert _parse_search_terms("a b c d e f g") == ["a", "b", "c", "d", "e"]
 
 
-def test_text_search_predicate_uses_ngram_for_2plus_and_like_for_short_or_stopword():
-    sql, params = _build_text_search_predicate("m.content", ["退货"])
-    assert "MATCH(m.content) AGAINST(%s IN BOOLEAN MODE)" in sql
-    assert "m.content LIKE %s ESCAPE '!'" in sql
-    assert params == ['+"退货"', "%退货%"]
+def test_like_predicate_escapes_wildcards_and_handles_short_or_special_terms():
+    sql, params = _build_like_predicate("m.content", ["退货", "AI"])
+    assert sql == "m.content LIKE %s ESCAPE '!' AND m.content LIKE %s ESCAPE '!'"
+    assert params == ["%退货%", "%AI%"]
 
-    # Single-char falls back cleanly to scoped LIKE.
-    sql1, params1 = _build_text_search_predicate("m.content", ["率"])
-    assert "MATCH(" not in sql1
+    sql1, params1 = _build_like_predicate("m.content", ["率"])
+    assert sql1 == "m.content LIKE %s ESCAPE '!'"
     assert params1 == ["%率%"]
 
-    # Two-char InnoDB English stopword falls back cleanly to scoped LIKE.
-    sql_sw, params_sw = _build_text_search_predicate("m.content", ["in"])
-    assert "MATCH(" not in sql_sw
-    assert params_sw == ["%in%"]
+    sql_op, params_op = _build_like_predicate("m.content", ['+退货率-"test"*()'])
+    assert params_op == ['%+退货率-"test"*()%']
 
-    # Boolean operators are stripped from FT tokens while LIKE escapes wildcards.
-    sql_op, params_op = _build_text_search_predicate("m.content", ['+退货率-"test"*()'])
-    assert "MATCH(m.content) AGAINST(%s IN BOOLEAN MODE)" in sql_op
-    assert params_op[0] == '+"退货率" +"test"'
-    assert params_op[1] == '%+退货率-"test"*()%'
-
-    sql_esc, params_esc = _build_text_search_predicate("m.content", ["100%_!a"])
-    assert params_esc[-1] == "%100!%!_!!a%"
+    sql_esc, params_esc = _build_like_predicate("m.content", ["100%_!a"])
+    assert params_esc == ["%100!%!_!!a%"]
 
 
 def test_cursor_roundtrip_and_invalid_cursor():
@@ -260,11 +250,11 @@ def test_route_widget_auth_and_scoping(monkeypatch):
     assert res_denied.status_code == 404
 
 
-# ── Real MySQL 8.0 ngram FULLTEXT integration tests ──────────────────────────
+# ── Real MySQL 8.0 scoped LIKE integration tests ─────────────────────────────
 
 
 @pytest.mark.skipif(os.environ.get("DATAAGENT_TEST_MYSQL") != "1", reason="local MySQL integration opt-in")
-def test_mysql_ngram_search_isolation_ranking_and_cursor():
+def test_mysql_topic_search_isolation_ranking_cursor_and_ai_term():
     store = TopicTaskStore()
     store.init_schema()
     conn = store._connect(database=store._schema_name())
@@ -272,15 +262,15 @@ def test_mysql_ngram_search_isolation_ranking_and_cursor():
     created_users: list[int] = []
     try:
         with conn.cursor() as cur:
-            # Verify FULLTEXT ngram + composite indexes exist.
+            # Verify composite index exists and no FULLTEXT index was created.
             cur.execute("SHOW INDEX FROM da_agent_topic")
             topic_idx = {str(r["Key_name"]): str(r.get("Index_type") or "") for r in cur.fetchall() or []}
-            assert topic_idx.get("idx_da_agent_topic_title_ft") == "FULLTEXT"
             assert "idx_da_agent_topic_user_agent_updated" in topic_idx
+            assert "FULLTEXT" not in topic_idx.values()
 
             cur.execute("SHOW INDEX FROM da_agent_message")
             msg_idx = {str(r["Key_name"]): str(r.get("Index_type") or "") for r in cur.fetchall() or []}
-            assert msg_idx.get("idx_da_agent_message_content_ft") == "FULLTEXT"
+            assert "FULLTEXT" not in msg_idx.values()
 
             # Create 3 throwaway users (A, B, Admin C) in da_user.
             for uname in ("search_u_a", "search_u_b", "search_admin_c"):
@@ -367,6 +357,10 @@ def test_mysql_ngram_search_isolation_ranking_and_cursor():
         t_other_user = _mk_topic("B 的退货率报告", "agent_x", ctx_b, updated_offset_mins=1)
         _add_msg(t_other_user, "assistant", "用户 B 独享的退货率结论")
 
+        # 7. Topic whose visible message contains "AI 报表" (F2 regression: must be found by "AI").
+        t_ai = _mk_topic("周度汇报", "agent_x", ctx_a, updated_offset_mins=5)
+        m_ai = _add_msg(t_ai, "assistant", "已生成最新的 AI 报表，请查收指标明细。")
+
         # Fix timestamps after message inserts (which bump updated_at).
         c = store._connect(database=store._schema_name())
         try:
@@ -417,9 +411,16 @@ def test_mysql_ngram_search_isolation_ranking_and_cursor():
         res_w1 = store.search_topics(agent_id="agent_x", q="退货", context=ctx_a_w1)
         assert [i["topic_id"] for i in res_w1["items"]] == [t_title, t_content1, t_content2]
 
-        # Single-char LIKE path & boolean operator input do not error.
+        # Single-char, "AI" (would fail under MySQL ngram default stopwords), and operator strings.
         res_1char = store.search_topics(agent_id="agent_x", q="率", context=ctx_a)
         assert set(i["topic_id"] for i in res_1char["items"]) == {t_title, t_content1, t_content2}
+        res_ai = store.search_topics(agent_id="agent_x", q="AI", context=ctx_a)
+        assert [i["topic_id"] for i in res_ai["items"]] == [t_ai]
+        assert res_ai["items"][0]["message_id"] == m_ai
+        ai_snip = res_ai["items"][0]["snippet"]
+        assert ai_snip is not None and "AI 报表" in ai_snip["text"]
+        s_ai, e_ai = ai_snip["highlights"][0]
+        assert ai_snip["text"][s_ai:e_ai].upper() == "AI"
         res_ops = store.search_topics(agent_id="agent_x", q='+退货率-"test"*()', context=ctx_a)
         assert res_ops["items"] == []
     finally:
