@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 from croniter import croniter
 
 from config import get_settings
+from core.main_assistant import resolve_delivery_routing
 from core.skill_admin_service import resolve_runtime_provider_selection
 from core.time_utils import utc_now
 from core.topic_task_store import TopicTaskStore, get_topic_task_store
@@ -68,6 +69,9 @@ async def submit_message_task(
     source_schedule_log_id: str | None = None,
     interactive: bool = True,
     request_key: str | None = None,
+    target_agent_id: str | None = None,
+    quoted_topic_id: str | None = None,
+    allow_directed: bool = False,
     store: TopicTaskStore | None = None,
     coordinator: Any | None = None,
 ) -> dict[str, Any]:
@@ -87,22 +91,34 @@ async def submit_message_task(
     if requested_agent_id and bound_agent_id and requested_agent_id != bound_agent_id:
         raise ValueError("agent_id does not match topic agent")
 
+    routing = resolve_delivery_routing(
+        topic=topic,
+        user_id=topic.get("user_id"),
+        content=prompt,
+        target_agent_id=target_agent_id,
+        quoted_topic_id=quoted_topic_id,
+        allow_directed=allow_directed,
+    )
+
     runtime_target = resolve_runtime_provider_selection(provider_id, model)
     timeouts = resolve_task_timeouts()
-    task = store.create_task(
-        topic_id=topic_id,
-        prompt=prompt,
-        provider_id=str(runtime_target.get("provider_id") or ""),
-        model=str(runtime_target.get("model") or ""),
-        timeout_seconds=int(timeouts["timeout_seconds"]),
-        sql_read_timeout_seconds=int(timeouts["sql_read_timeout_seconds"]),
-        sql_write_timeout_seconds=int(timeouts["sql_write_timeout_seconds"]),
-        source_queue_id=source_queue_id,
-        source_schedule_id=source_schedule_id,
-        source_schedule_log_id=source_schedule_log_id,
-        interactive=interactive,
-        request_key=request_key,
-    )
+    create_kwargs: dict[str, Any] = {
+        "topic_id": topic_id,
+        "prompt": prompt,
+        "provider_id": str(runtime_target.get("provider_id") or ""),
+        "model": str(runtime_target.get("model") or ""),
+        "timeout_seconds": int(timeouts["timeout_seconds"]),
+        "sql_read_timeout_seconds": int(timeouts["sql_read_timeout_seconds"]),
+        "sql_write_timeout_seconds": int(timeouts["sql_write_timeout_seconds"]),
+        "source_queue_id": source_queue_id,
+        "source_schedule_id": source_schedule_id,
+        "source_schedule_log_id": source_schedule_log_id,
+        "interactive": interactive,
+        "request_key": request_key,
+    }
+    if routing is not None:
+        create_kwargs["routing"] = routing
+    task = store.create_task(**create_kwargs)
     task_id = str(task.get("task_id") or "")
     logger.info(
         "task.submit.created task_id=%s topic_id=%s agent_id=%s provider=%s model=%s prompt_len=%s timeout=%s sql_read_timeout=%s sql_write_timeout=%s",
@@ -156,5 +172,7 @@ async def cancel_task(
     task = await asyncio.to_thread(store.request_task_cancel, task_id, context=context)
     if not task:
         return None
-    await coordinator.request_cancel(task_id)
+    notify_ids = task.get("cancel_notify_task_ids") or [task_id]
+    for notify_id in notify_ids:
+        await coordinator.request_cancel(str(notify_id))
     return await asyncio.to_thread(store.get_task, task_id, context=context) or task

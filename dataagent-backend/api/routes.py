@@ -23,6 +23,12 @@ from core.accounts import (
 from core.agent_profile_service import DEFAULT_AGENT_ID, build_agent_snapshot
 from core.provider_runtime import normalize_api_format
 from core import live_events
+from core.main_assistant import (
+    NO_AVAILABLE_AGENT_MESSAGE,
+    DelegationConflictError,
+    DelegationDeniedError,
+    require_specialist_access,
+)
 from core.task_status import TERMINAL_TASK_STATUSES
 from core.skill_admin_service import resolved_chat_settings_payload
 from core.permission_gate import normalize_permission_decision
@@ -325,7 +331,9 @@ async def api_deliver_message(payload: DeliverMessageRequest, request: Request):
         raise HTTPException(status_code=400, detail="topic_id is required")
     if not content:
         raise HTTPException(status_code=400, detail="content is required")
-    _require_writable_topic(topic_id, ctx, check_agent_access=True)
+    topic = _require_writable_topic(topic_id, ctx, check_agent_access=True)
+    if str(topic.get("parent_topic_id") or "").strip():
+        raise HTTPException(status_code=400, detail="子会话不能直接发送消息，请从主会话引用回复")
     if payload.permission_mode is not None:
         _get_store().update_topic(
             topic_id,
@@ -340,7 +348,12 @@ async def api_deliver_message(payload: DeliverMessageRequest, request: Request):
             provider_id=payload.provider_id,
             model=payload.model,
             agent_id=payload.agent_id,
+            target_agent_id=payload.target_agent_id,
+            quoted_topic_id=payload.quoted_topic_id,
+            allow_directed=ctx.source in {"web", "widget"},
         )
+    except DelegationConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return TaskSubmissionResponse.model_validate(submitted)
@@ -592,6 +605,13 @@ def _record_permission_decision(task_id: str, payload: PermissionDecisionRequest
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
     _require_writable_topic(str(task.get("topic_id") or ""), ctx)
+    is_delegated_child = bool(str(task.get("parent_task_id") or "").strip())
+    if is_delegated_child:
+        try:
+            require_specialist_access(ctx.user.id if ctx.user else None, str(task.get("agent_id") or ""))
+        except DelegationDeniedError as exc:
+            store.terminate_delegation_on_revoke(task_id)
+            raise HTTPException(status_code=400, detail=NO_AVAILABLE_AGENT_MESSAGE) from exc
     request_id = str(payload.request_id or "").strip()
     if not request_id:
         raise HTTPException(status_code=400, detail="request_id is required")
@@ -604,7 +624,7 @@ def _record_permission_decision(task_id: str, payload: PermissionDecisionRequest
     else:
         effective_remember: str | None = None
         remember_tool_key = ""
-        if decision == "allow" and payload.remember == "session" and current:
+        if not is_delegated_child and decision == "allow" and payload.remember == "session" and current:
             is_plan = str(current.get("risk_level") or "") == "plan"
             preview = current.get("payload_preview") if isinstance(current.get("payload_preview"), dict) else {}
             annotations = preview.get("annotations") if isinstance(preview.get("annotations"), dict) else {}
@@ -660,6 +680,12 @@ def _record_question_answer(task_id: str, payload: QuestionAnswerRequest, reques
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
     _require_writable_topic(str(task.get("topic_id") or ""), ctx)
+    if str(task.get("parent_task_id") or "").strip():
+        try:
+            require_specialist_access(ctx.user.id if ctx.user else None, str(task.get("agent_id") or ""))
+        except DelegationDeniedError as exc:
+            store.terminate_delegation_on_revoke(task_id)
+            raise HTTPException(status_code=400, detail=NO_AVAILABLE_AGENT_MESSAGE) from exc
     request_id = str(payload.request_id or "").strip()
     if not request_id:
         raise HTTPException(status_code=400, detail="request_id is required")
@@ -707,7 +733,9 @@ def api_create_message_queue(payload: MessageQueueUpsertRequest, request: Reques
     topic_id = str(payload.topic_id or "").strip()
     if not topic_id:
         raise HTTPException(status_code=400, detail="topic_id is required")
-    _require_writable_topic(topic_id, ctx, check_agent_access=True)
+    topic = _require_writable_topic(topic_id, ctx, check_agent_access=True)
+    if str(topic.get("parent_topic_id") or "").strip():
+        raise HTTPException(status_code=400, detail="子会话不能直接发送消息，请从主会话引用回复")
     created = _get_store().create_message_queue(
         topic_id=topic_id,
         message_type=str(payload.message_type or "").strip() or "text",
@@ -800,7 +828,9 @@ def api_create_message_schedule(payload: MessageScheduleUpsertRequest, request: 
     message_type = str(payload.message_type or "").strip() or "text"
     if not normalize_message_prompt(message_type, payload.message_content):
         raise HTTPException(status_code=400, detail="message_content is required")
-    _require_writable_topic(topic_id, ctx, check_agent_access=True)
+    topic = _require_writable_topic(topic_id, ctx, check_agent_access=True)
+    if str(topic.get("parent_topic_id") or "").strip():
+        raise HTTPException(status_code=400, detail="子会话不能配置定时任务")
     schedule_tz = str(payload.timezone or "").strip() or get_settings().dataagent_timezone
     try:
         next_run_at = compute_next_run_at(payload.cron_expr, schedule_tz) if payload.enabled else None
@@ -832,7 +862,9 @@ def api_update_message_schedule(schedule_id: str, payload: MessageScheduleUpsert
     _require_writable_topic(existing_topic_id, ctx, check_agent_access=True)
     topic_id = str(payload.topic_id or "").strip() or existing_topic_id
     if topic_id != existing_topic_id:
-        _require_writable_topic(topic_id, ctx, check_agent_access=True)
+        switched = _require_writable_topic(topic_id, ctx, check_agent_access=True)
+        if str(switched.get("parent_topic_id") or "").strip():
+            raise HTTPException(status_code=400, detail="子会话不能配置定时任务")
     name = str(payload.name or "").strip()
     if not name:
         raise HTTPException(status_code=400, detail="name is required")

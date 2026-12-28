@@ -174,3 +174,51 @@ async def test_poll_after_timeout_never_overtakes_queued_deltas(live, monkeypatc
     await asyncio.wait_for(consumer, timeout=5)
 
     assert _summary(got) == [("content.started", 1), ("text", "hel"), ("delta", "lo"), ("content.completed", 2)]
+
+
+@pytest.mark.asyncio
+async def test_parent_stream_stays_open_during_waiting_child_and_resumes_after_id(live):
+    store, writer = live
+    writer.ingest(_event(1, "turn.started", {"turn_id": "t-1"}))
+    store.append_sdk_record(
+        task_id=TASK, topic_id="topic-1", turn_index=1,
+        record_type="delegation", event_type=None,
+        data={"delegation_no": 1, "status": "running", "child_task_id": "child-1", "agent_name": "销售问数"},
+    )
+    live_events.close_channel(TASK)
+    store.status = "waiting_child"
+
+    got: list[dict[str, Any]] = []
+    consumer = asyncio.create_task(_collect(0, got))
+    await asyncio.sleep(0.15)
+    assert not consumer.done()
+    assert _summary(got) == [("turn.started", 1), ("delegation", 2)]
+
+    # Projected card and delegation finish land while waiting_child; stream must still stay open!
+    store.append_sdk_record(
+        task_id=TASK, topic_id="topic-1", turn_index=0,
+        record_type="permission_request", event_type=None,
+        data={"request_id": "r1", "child_task_id": "child-1"},
+    )
+    store.append_sdk_record(
+        task_id=TASK, topic_id="topic-1", turn_index=0,
+        record_type="delegation", event_type=None,
+        data={"delegation_no": 1, "status": "finished", "child_task_id": "child-1"},
+    )
+    await asyncio.sleep(1.2)
+    assert not consumer.done()
+    assert _summary(got)[2:] == [("permission_request", 3), ("delegation", 4)]
+
+    # Only parent terminal event + terminal status closes the parent stream.
+    store.append_sdk_record(
+        task_id=TASK, topic_id="topic-1", turn_index=2,
+        record_type="agent_event", event_type="run.completed", data={"terminal_status": "success"},
+    )
+    store.status = "finished"
+    await asyncio.wait_for(consumer, timeout=5)
+    assert _summary(got)[-1] == ("run.completed", 5)
+
+    # Reconnect from after_id=2 delivers only seq 3..5 without duplicates.
+    reconnected: list[dict[str, Any]] = []
+    await asyncio.wait_for(_collect(2, reconnected), timeout=5)
+    assert _summary(reconnected) == [("permission_request", 3), ("delegation", 4), ("run.completed", 5)]

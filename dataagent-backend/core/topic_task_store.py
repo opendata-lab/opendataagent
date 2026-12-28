@@ -182,6 +182,7 @@ def _project_sdk_records(records: list[dict[str, Any]]) -> dict[str, Any]:
     current_turn_id = ""
     blocks_by_tool_id: dict[str, dict[str, Any]] = {}
     perm_blocks_by_request_id: dict[str, dict[str, Any]] = {}
+    delegation_blocks_by_child_task_id: dict[str, dict[str, Any]] = {}
     max_seq_id = 0
 
     for record in records:
@@ -396,6 +397,9 @@ def _project_sdk_records(records: list[dict[str, Any]]) -> dict[str, Any]:
                 block["destructive"] = bool(data.get("destructive"))
             if isinstance(data.get("tool_title"), str) and data["tool_title"]:
                 block["tool_title"] = data["tool_title"]
+            for key in ("child_task_id", "child_topic_id", "agent_id", "agent_name"):
+                if data.get(key):
+                    block[key] = str(data[key])
             ordered_blocks.append(block)
             if current_turn_blocks is not None:
                 current_turn_blocks.append(block)
@@ -437,6 +441,9 @@ def _project_sdk_records(records: list[dict[str, Any]]) -> dict[str, Any]:
                 "source": "",
                 "_idx": len(ordered_blocks),
             }
+            for key in ("child_task_id", "child_topic_id", "agent_id", "agent_name"):
+                if data.get(key):
+                    block[key] = str(data[key])
             ordered_blocks.append(block)
             if current_turn_blocks is not None:
                 current_turn_blocks.append(block)
@@ -452,6 +459,41 @@ def _project_sdk_records(records: list[dict[str, Any]]) -> dict[str, Any]:
                 block["answered"] = True
                 block["answered_at"] = str(data.get("answered_at") or "")
                 block["source"] = str(data.get("source") or "user")
+
+        elif record_type == "delegation":
+            child_task_id = str(data.get("child_task_id") or "")
+            block = delegation_blocks_by_child_task_id.get(child_task_id) if child_task_id else None
+            if block is None:
+                block = {
+                    "type": "delegation",
+                    "delegation_no": int(data.get("delegation_no") or 0),
+                    "agent_id": str(data.get("agent_id") or ""),
+                    "agent_name": str(data.get("agent_name") or ""),
+                    "child_topic_id": str(data.get("child_topic_id") or ""),
+                    "child_task_id": child_task_id,
+                    "status": str(data.get("status") or "running"),
+                    "_idx": len(ordered_blocks),
+                }
+                if data.get("task"):
+                    block["task"] = str(data["task"])
+                if data.get("tool_call_id"):
+                    block["tool_call_id"] = str(data["tool_call_id"])
+                if "truncated" in data:
+                    block["truncated"] = bool(data.get("truncated"))
+                ordered_blocks.append(block)
+                if current_turn_blocks is not None:
+                    current_turn_blocks.append(block)
+                if child_task_id:
+                    delegation_blocks_by_child_task_id[child_task_id] = block
+            else:
+                if data.get("status"):
+                    block["status"] = str(data["status"])
+                if data.get("agent_name"):
+                    block["agent_name"] = str(data["agent_name"])
+                if data.get("child_topic_id"):
+                    block["child_topic_id"] = str(data["child_topic_id"])
+                if "truncated" in data:
+                    block["truncated"] = bool(data.get("truncated"))
 
         elif record_type == "tool_result":
             tool_use_id = str(data.get("tool_use_id") or "")
@@ -511,10 +553,12 @@ SYSTEM_PROMPT_MAX_BYTES = 16 * 1024 * 1024 - 1
 SYSTEM_PROMPT_IO_TIMEOUT_SECONDS = 5
 
 
+from core.delegation_store import DelegationStore, _IMMEDIATE_CANCEL_STATUSES
 from core.session_checkpoint import SessionCheckpointStore
+from core.task_status import TERMINAL_TASK_STATUSES
 
 
-class TopicTaskStore(SessionCheckpointStore):
+class TopicTaskStore(SessionCheckpointStore, DelegationStore):
     def __init__(self):
         self._ready = False
         self._ready_lock = threading.Lock()
@@ -668,6 +712,57 @@ class TopicTaskStore(SessionCheckpointStore):
             conn.close()
         return len(rows)
 
+    def _insert_topic_cur(
+        self,
+        cur,
+        *,
+        title: str,
+        snapshot: dict[str, Any],
+        permission_mode: str | None,
+        normalized_context: dict[str, Any],
+        parent_topic_id: str | None = None,
+        is_agent_preview: bool = False,
+        digest_target_agent_id: str | None = None,
+        digest_context: dict[str, Any] | None = None,
+        daily_digest_key: str | None = None,
+    ) -> str:
+        agent_id = str(snapshot.get("agent_id") or DEFAULT_AGENT_ID)
+        target_agent_id = str(digest_target_agent_id or "").strip() or None
+        digest_context_json = _json_dump(digest_context) if isinstance(digest_context, dict) else None
+        resolved_daily_digest_key = str(daily_digest_key or "").strip() or None
+        resolved_permission_mode = normalize_permission_mode(permission_mode)
+        resolved_parent = str(parent_topic_id or "").strip() or None
+        topic_id = _new_id("topic")
+        cur.execute(
+            """
+            INSERT INTO da_agent_topic (
+                topic_id, title,
+                current_task_id, current_task_status, last_message_seq,
+                agent_id, agent_snapshot_json, permission_mode,
+                source, website_id, user_id, external_user_id, visitor_id,
+                auth_user_id, auth_username, is_agent_preview, digest_target_agent_id,
+                digest_context_json, daily_digest_key, parent_topic_id
+            ) VALUES (%s, %s, NULL, NULL, 0, %s, %s, %s, %s, %s, %s, %s, '', '', '', %s, %s, %s, %s, %s)
+            """,
+            (
+                topic_id,
+                title or "新话题",
+                agent_id,
+                _json_dump(snapshot),
+                resolved_permission_mode,
+                normalized_context["source"],
+                normalized_context["website_id"],
+                normalized_context["user_id"],
+                "",
+                1 if is_agent_preview else 0,
+                target_agent_id,
+                digest_context_json,
+                resolved_daily_digest_key,
+                resolved_parent,
+            ),
+        )
+        return topic_id
+
     def create_topic(
         self,
         *,
@@ -683,42 +778,19 @@ class TopicTaskStore(SessionCheckpointStore):
         self._ensure_ready()
         normalized_context = self._normalize_context(context)
         snapshot = normalize_agent_snapshot(agent_snapshot or default_agent_payload())
-        agent_id = str(snapshot.get("agent_id") or DEFAULT_AGENT_ID)
-        target_agent_id = str(digest_target_agent_id or "").strip() or None
-        digest_context_json = _json_dump(digest_context) if isinstance(digest_context, dict) else None
-        resolved_daily_digest_key = str(daily_digest_key or "").strip() or None
-        resolved_permission_mode = normalize_permission_mode(permission_mode)
-        topic_id = _new_id("topic")
         conn = self._connect(database=self._schema_name())
-        affected = 0
         try:
             with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO da_agent_topic (
-                        topic_id, title,
-                        current_task_id, current_task_status, last_message_seq,
-                        agent_id, agent_snapshot_json, permission_mode,
-                        source, website_id, user_id, external_user_id, visitor_id,
-                        auth_user_id, auth_username, is_agent_preview, digest_target_agent_id,
-                        digest_context_json, daily_digest_key
-                    ) VALUES (%s, %s, NULL, NULL, 0, %s, %s, %s, %s, %s, %s, %s, '', '', '', %s, %s, %s, %s)
-                    """,
-                    (
-                        topic_id,
-                        title or "新话题",
-                        agent_id,
-                        _json_dump(snapshot),
-                        resolved_permission_mode,
-                        normalized_context["source"],
-                        normalized_context["website_id"],
-                        normalized_context["user_id"],
-                        "",
-                        1 if is_agent_preview else 0,
-                        target_agent_id,
-                        digest_context_json,
-                        resolved_daily_digest_key,
-                    ),
+                topic_id = self._insert_topic_cur(
+                    cur,
+                    title=title,
+                    snapshot=snapshot,
+                    permission_mode=permission_mode,
+                    normalized_context=normalized_context,
+                    is_agent_preview=is_agent_preview,
+                    digest_target_agent_id=digest_target_agent_id,
+                    digest_context=digest_context,
+                    daily_digest_key=daily_digest_key,
                 )
             conn.commit()
         finally:
@@ -751,7 +823,7 @@ class TopicTaskStore(SessionCheckpointStore):
                            t.user_id, u.username AS user_username, u.display_name AS user_display_name,
                            t.external_user_id, t.visitor_id, t.auth_user_id, t.auth_username, t.agent_id, t.agent_snapshot_json,
                            t.permission_mode, t.is_agent_preview, t.digest_target_agent_id, t.digest_context_json,
-                           t.created_at, t.updated_at,
+                           t.parent_topic_id, t.created_at, t.updated_at,
                            COALESCE(stats.message_count, 0) AS message_count,
                            COALESCE(stats.last_message_preview, '') AS last_message_preview
                     FROM da_agent_topic t
@@ -1022,7 +1094,7 @@ class TopicTaskStore(SessionCheckpointStore):
                            t.user_id, u.username AS user_username, u.display_name AS user_display_name,
                            t.external_user_id, t.visitor_id, t.auth_user_id, t.auth_username, t.agent_id, t.agent_snapshot_json,
                            t.permission_mode, t.is_agent_preview, t.digest_target_agent_id, t.digest_context_json,
-                           t.created_at, t.updated_at,
+                           t.parent_topic_id, t.created_at, t.updated_at,
                            COALESCE(stats.message_count, 0) AS message_count,
                            COALESCE(stats.last_message_preview, '') AS last_message_preview
                     FROM da_agent_topic t
@@ -1069,7 +1141,7 @@ class TopicTaskStore(SessionCheckpointStore):
                            t.user_id, u.username AS user_username, u.display_name AS user_display_name,
                            t.external_user_id, t.visitor_id, t.auth_user_id, t.auth_username, t.agent_id, t.agent_snapshot_json,
                            t.permission_mode, t.is_agent_preview, t.digest_target_agent_id, t.digest_context_json,
-                           t.created_at, t.updated_at,
+                           t.parent_topic_id, t.created_at, t.updated_at,
                            COALESCE(stats.message_count, 0) AS message_count,
                            COALESCE(stats.last_message_preview, '') AS last_message_preview
                     FROM da_agent_topic t
@@ -1247,7 +1319,7 @@ class TopicTaskStore(SessionCheckpointStore):
                     """
                     SELECT m.message_id, m.topic_id, m.task_id, m.sender_type, m.type, m.status, m.content,
                            m.seq_id, m.usage_json, m.feedback, m.error_json, m.attachments_json, m.fork_blocks_json, m.show_in_ui,
-                           m.created_at, m.updated_at, task.finished_at
+                           m.quoted_topic_id, m.created_at, m.updated_at, task.finished_at
                     FROM da_agent_message m
                     LEFT JOIN da_agent_task task ON task.task_id = m.task_id AND m.sender_type = 'assistant'
                     WHERE m.topic_id = %s AND m.show_in_ui = 1
@@ -1300,7 +1372,7 @@ class TopicTaskStore(SessionCheckpointStore):
                     f"""
                     SELECT m.message_id, m.topic_id, m.task_id, m.sender_type, m.type, m.status, m.content,
                            m.seq_id, m.usage_json, m.feedback, m.error_json, m.attachments_json, m.fork_blocks_json, m.show_in_ui,
-                           m.created_at, m.updated_at, task.finished_at
+                           m.quoted_topic_id, m.created_at, m.updated_at, task.finished_at
                     FROM da_agent_message m
                     LEFT JOIN da_agent_task task ON task.task_id = m.task_id AND m.sender_type = 'assistant'
                     WHERE m.topic_id = %s AND m.show_in_ui = 1
@@ -1328,21 +1400,67 @@ class TopicTaskStore(SessionCheckpointStore):
             ],
         }
 
-    def append_user_message(self, *, topic_id: str, task_id: str, content: str) -> dict[str, Any]:
-        self._ensure_ready()
+    def _insert_user_message_cur(
+        self,
+        cur,
+        *,
+        topic_id: str,
+        task_id: str,
+        content: str,
+        quoted_topic_id: str | None = None,
+    ) -> str:
         message_id = _new_id("msg")
+        seq_id = self._next_topic_seq(cur, topic_id)
+        cur.execute(
+            """
+            INSERT INTO da_agent_message (
+                message_id, topic_id, task_id, sender_type, type, status, content,
+                seq_id, usage_json, error_json, show_in_ui, quoted_topic_id
+            ) VALUES (%s, %s, %s, 'user', 'chat', 'success', %s, %s, NULL, NULL, 1, %s)
+            """,
+            (message_id, topic_id, task_id, content or "", seq_id, str(quoted_topic_id or "").strip() or None),
+        )
+        return message_id
+
+    def _insert_assistant_placeholder_cur(
+        self,
+        cur,
+        *,
+        topic_id: str,
+        task_id: str,
+        status: str = "waiting",
+    ) -> tuple[str, int]:
+        message_id = _new_id("msg")
+        seq_id = self._next_topic_seq(cur, topic_id)
+        cur.execute(
+            """
+            INSERT INTO da_agent_message (
+                message_id, topic_id, task_id, sender_type, type, status, content,
+                seq_id, usage_json, error_json, show_in_ui
+            ) VALUES (%s, %s, %s, 'assistant', 'assistant', %s, '', %s, NULL, NULL, 1)
+            """,
+            (message_id, topic_id, task_id, status, seq_id),
+        )
+        return message_id, seq_id
+
+    def append_user_message(
+        self,
+        *,
+        topic_id: str,
+        task_id: str,
+        content: str,
+        quoted_topic_id: str | None = None,
+    ) -> dict[str, Any]:
+        self._ensure_ready()
         conn = self._connect(database=self._schema_name())
         try:
             with conn.cursor() as cur:
-                seq_id = self._next_topic_seq(cur, topic_id)
-                cur.execute(
-                    """
-                    INSERT INTO da_agent_message (
-                        message_id, topic_id, task_id, sender_type, type, status, content,
-                        seq_id, usage_json, error_json, show_in_ui
-                    ) VALUES (%s, %s, %s, 'user', 'chat', 'success', %s, %s, NULL, NULL, 1)
-                    """,
-                    (message_id, topic_id, task_id, content or "", seq_id),
+                message_id = self._insert_user_message_cur(
+                    cur,
+                    topic_id=topic_id,
+                    task_id=task_id,
+                    content=content,
+                    quoted_topic_id=quoted_topic_id,
                 )
             conn.commit()
         finally:
@@ -1372,19 +1490,11 @@ class TopicTaskStore(SessionCheckpointStore):
             return self.get_assistant_message(task_id) or existing
 
         self._ensure_ready()
-        message_id = _new_id("msg")
         conn = self._connect(database=self._schema_name())
         try:
             with conn.cursor() as cur:
-                seq_id = self._next_topic_seq(cur, topic_id)
-                cur.execute(
-                    """
-                    INSERT INTO da_agent_message (
-                        message_id, topic_id, task_id, sender_type, type, status, content,
-                        seq_id, usage_json, error_json, show_in_ui
-                    ) VALUES (%s, %s, %s, 'assistant', 'assistant', %s, '', %s, NULL, NULL, 1)
-                    """,
-                    (message_id, topic_id, task_id, status, seq_id),
+                message_id, seq_id = self._insert_assistant_placeholder_cur(
+                    cur, topic_id=topic_id, task_id=task_id, status=status
                 )
             conn.commit()
         finally:
@@ -1473,7 +1583,7 @@ class TopicTaskStore(SessionCheckpointStore):
                     """
                     SELECT m.message_id, m.topic_id, m.task_id, m.sender_type, m.type, m.status, m.content,
                            m.seq_id, m.usage_json, m.feedback, m.error_json, m.attachments_json, m.show_in_ui,
-                           m.created_at, m.updated_at, task.finished_at
+                           m.quoted_topic_id, m.created_at, m.updated_at, task.finished_at
                     FROM da_agent_message m
                     LEFT JOIN da_agent_task task ON task.task_id = m.task_id
                     WHERE m.task_id = %s AND m.sender_type = 'assistant' AND m.show_in_ui = 1
@@ -1604,7 +1714,7 @@ class TopicTaskStore(SessionCheckpointStore):
                     f"""
                     SELECT m.message_id, m.topic_id, m.task_id, m.sender_type, m.type, m.status, m.content,
                            m.seq_id, m.usage_json, m.feedback, m.error_json, m.attachments_json, m.show_in_ui,
-                           m.created_at, m.updated_at, task.finished_at
+                           m.quoted_topic_id, m.created_at, m.updated_at, task.finished_at
                     FROM da_agent_message m
                     JOIN da_agent_topic t ON t.topic_id = m.topic_id
                     LEFT JOIN da_agent_task task ON task.task_id = m.task_id AND m.sender_type = 'assistant'
@@ -1696,6 +1806,73 @@ class TopicTaskStore(SessionCheckpointStore):
             conn.close()
         return self.get_task(row["task_id"]) if row else None
 
+    def _insert_task_cur(
+        self,
+        cur,
+        *,
+        topic_id: str,
+        prompt: str,
+        provider_id: str,
+        model: str,
+        timeout_seconds: int,
+        sql_read_timeout_seconds: int,
+        sql_write_timeout_seconds: int,
+        snapshot: dict[str, Any],
+        source_queue_id: str | None = None,
+        source_schedule_id: str | None = None,
+        source_schedule_log_id: str | None = None,
+        interactive: bool = True,
+        request_key: str | None = None,
+        parent_task_id: str | None = None,
+        delegation_no: int | None = None,
+        routing: dict[str, Any] | None = None,
+    ) -> str:
+        agent_id = str(snapshot.get("agent_id") or DEFAULT_AGENT_ID)
+        task_id = _new_id("task")
+        routing_json = _json_dump(routing) if isinstance(routing, dict) else None
+        cur.execute(
+            """
+            INSERT INTO da_agent_task (
+                task_id, topic_id, source_queue_id, source_schedule_id, source_schedule_log_id,
+                task_status, prompt, provider_id, model_name, agent_id, agent_snapshot_json,
+                timeout_seconds, sql_read_timeout_seconds,
+                sql_write_timeout_seconds, interactive, request_key,
+                parent_task_id, delegation_no, routing_json
+            ) VALUES (%s, %s, %s, %s, %s, 'waiting', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                task_id,
+                topic_id,
+                source_queue_id,
+                source_schedule_id,
+                source_schedule_log_id,
+                prompt or "",
+                provider_id or "",
+                model or "",
+                agent_id,
+                _json_dump(snapshot),
+                int(timeout_seconds or 0),
+                int(sql_read_timeout_seconds or 0),
+                int(sql_write_timeout_seconds or 0),
+                1 if interactive else 0,
+                request_key,
+                str(parent_task_id or "").strip() or None,
+                int(delegation_no) if delegation_no is not None else None,
+                routing_json,
+            ),
+        )
+        cur.execute(
+            """
+            UPDATE da_agent_topic
+            SET current_task_id = %s,
+                current_task_status = 'waiting',
+                updated_at = CURRENT_TIMESTAMP
+            WHERE topic_id = %s
+            """,
+            (task_id, topic_id),
+        )
+        return task_id
+
     def create_task(
         self,
         *,
@@ -1712,51 +1889,31 @@ class TopicTaskStore(SessionCheckpointStore):
         agent_snapshot: dict[str, Any] | None = None,
         interactive: bool = True,
         request_key: str | None = None,
+        routing: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         self._ensure_ready()
         topic = self.get_topic(topic_id) or {}
         snapshot = normalize_agent_snapshot(agent_snapshot or topic.get("agent_snapshot") or default_agent_payload())
         agent_id = str(snapshot.get("agent_id") or DEFAULT_AGENT_ID)
-        task_id = _new_id("task")
         conn = self._connect(database=self._schema_name())
         try:
             with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO da_agent_task (
-                        task_id, topic_id, source_queue_id, source_schedule_id, source_schedule_log_id,
-                        task_status, prompt, provider_id, model_name, agent_id, agent_snapshot_json,
-                        timeout_seconds, sql_read_timeout_seconds,
-                        sql_write_timeout_seconds, interactive, request_key
-                    ) VALUES (%s, %s, %s, %s, %s, 'waiting', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    """,
-                    (
-                        task_id,
-                        topic_id,
-                        source_queue_id,
-                        source_schedule_id,
-                        source_schedule_log_id,
-                        prompt or "",
-                        provider_id or "",
-                        model or "",
-                        agent_id,
-                        _json_dump(snapshot),
-                        int(timeout_seconds or 0),
-                        int(sql_read_timeout_seconds or 0),
-                        int(sql_write_timeout_seconds or 0),
-                        1 if interactive else 0,
-                        request_key,
-                    ),
-                )
-                cur.execute(
-                    """
-                    UPDATE da_agent_topic
-                    SET current_task_id = %s,
-                        current_task_status = 'waiting',
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE topic_id = %s
-                    """,
-                    (task_id, topic_id),
+                task_id = self._insert_task_cur(
+                    cur,
+                    topic_id=topic_id,
+                    prompt=prompt,
+                    provider_id=provider_id,
+                    model=model,
+                    timeout_seconds=timeout_seconds,
+                    sql_read_timeout_seconds=sql_read_timeout_seconds,
+                    sql_write_timeout_seconds=sql_write_timeout_seconds,
+                    snapshot=snapshot,
+                    source_queue_id=source_queue_id,
+                    source_schedule_id=source_schedule_id,
+                    source_schedule_log_id=source_schedule_log_id,
+                    interactive=interactive,
+                    request_key=request_key,
+                    routing=routing,
                 )
             conn.commit()
         finally:
@@ -1791,7 +1948,8 @@ class TopicTaskStore(SessionCheckpointStore):
                            task.sql_read_timeout_seconds, task.sql_write_timeout_seconds,
                            task.cancel_requested_at, task.started_at,
                            task.heartbeat_at, task.finished_at, task.error_json,
-                           task.created_at, task.updated_at, task.interactive, task.request_key
+                           task.created_at, task.updated_at, task.interactive, task.request_key,
+                           task.parent_task_id, task.delegation_no, task.routing_json
                     FROM da_agent_task task
                     JOIN da_agent_topic topic ON topic.topic_id = task.topic_id
                     WHERE task.task_id = %s
@@ -1818,7 +1976,7 @@ class TopicTaskStore(SessionCheckpointStore):
                            timeout_seconds, sql_read_timeout_seconds,
                            sql_write_timeout_seconds, cancel_requested_at, started_at,
                            heartbeat_at, finished_at, error_json, created_at, updated_at,
-                           interactive, request_key
+                           interactive, request_key, parent_task_id, delegation_no, routing_json
                     FROM da_agent_task
                     WHERE task_status = 'waiting'
                       AND finished_at IS NULL
@@ -1845,7 +2003,7 @@ class TopicTaskStore(SessionCheckpointStore):
                            timeout_seconds, sql_read_timeout_seconds,
                            sql_write_timeout_seconds, cancel_requested_at, started_at,
                            heartbeat_at, finished_at, error_json, created_at, updated_at,
-                           interactive, request_key
+                           interactive, request_key, parent_task_id, delegation_no, routing_json
                     FROM da_agent_task
                     WHERE task_status = 'running'
                       AND finished_at IS NULL
@@ -1872,7 +2030,7 @@ class TopicTaskStore(SessionCheckpointStore):
                            timeout_seconds, sql_read_timeout_seconds,
                            sql_write_timeout_seconds, cancel_requested_at, started_at,
                            heartbeat_at, finished_at, error_json, created_at, updated_at,
-                           interactive, request_key
+                           interactive, request_key, parent_task_id, delegation_no, routing_json
                     FROM da_agent_task
                     WHERE task_status IN ('waiting_permission', 'waiting_input')
                       AND finished_at IS NULL
@@ -1993,6 +2151,33 @@ class TopicTaskStore(SessionCheckpointStore):
                     """,
                     (task_id,),
                 )
+                cur.execute(
+                    "SELECT parent_task_id FROM da_agent_task WHERE task_id = %s LIMIT 1",
+                    (task_id,),
+                )
+                child_meta = cur.fetchone() or {}
+                parent_task_id = str(child_meta.get("parent_task_id") or "").strip()
+                if parent_task_id:
+                    cur.execute(
+                        "SELECT task_status, routing_json FROM da_agent_task WHERE task_id = %s LIMIT 1",
+                        (parent_task_id,),
+                    )
+                    parent_row = cur.fetchone() or {}
+                    parent_routing = _safe_json_load(parent_row.get("routing_json")) or {}
+                    active = parent_routing.get("active_delegation") if isinstance(parent_routing, dict) else None
+                    if (
+                        str(parent_row.get("task_status") or "") == "waiting_child"
+                        and isinstance(active, dict)
+                        and str(active.get("child_task_id") or "") == task_id
+                    ):
+                        cur.execute(
+                            """
+                            UPDATE da_agent_message_schedule_log
+                            SET status = 'running'
+                            WHERE task_id = %s AND finished_at IS NULL
+                            """,
+                            (parent_task_id,),
+                        )
             conn.commit()
         finally:
             conn.close()
@@ -2145,8 +2330,28 @@ class TopicTaskStore(SessionCheckpointStore):
         try:
             with conn.cursor() as cur:
                 cur.execute(
+                    "SELECT parent_task_id FROM da_agent_task WHERE task_id = %s LIMIT 1",
+                    (task_id,),
+                )
+                peek = cur.fetchone() or {}
+                conn.rollback()
+                parent_task_id = str(peek.get("parent_task_id") or "").strip() or None
+                parent_row = None
+                if parent_task_id:
+                    cur.execute(
+                        """
+                        SELECT topic_id, task_status, cancel_requested_at, routing_json
+                        FROM da_agent_task
+                        WHERE task_id = %s
+                        LIMIT 1
+                        FOR UPDATE
+                        """,
+                        (parent_task_id,),
+                    )
+                    parent_row = cur.fetchone()
+                cur.execute(
                     """
-                    SELECT task_status, cancel_requested_at
+                    SELECT topic_id, task_status, cancel_requested_at, agent_id, agent_snapshot_json
                     FROM da_agent_task
                     WHERE task_id = %s
                     LIMIT 1
@@ -2179,6 +2384,18 @@ class TopicTaskStore(SessionCheckpointStore):
                 if str(task_row.get("task_status") or "") != waiting_status or task_row.get("cancel_requested_at") is not None:
                     conn.rollback()
                     return "status_mismatch"
+                if parent_task_id:
+                    parent_routing = _safe_json_load((parent_row or {}).get("routing_json")) or {}
+                    active = parent_routing.get("active_delegation") if isinstance(parent_routing, dict) else None
+                    if (
+                        not parent_row
+                        or str(parent_row.get("task_status") or "") != "waiting_child"
+                        or parent_row.get("cancel_requested_at") is not None
+                        or not isinstance(active, dict)
+                        or str(active.get("child_task_id") or "") != task_id
+                    ):
+                        conn.rollback()
+                        return "status_mismatch"
                 cur.execute(
                     """
                     INSERT INTO da_agent_sdk_record (topic_id, task_id, turn_index, record_type, event_type, data)
@@ -2213,6 +2430,31 @@ class TopicTaskStore(SessionCheckpointStore):
                     "UPDATE da_agent_message_schedule_log SET status='running' WHERE task_id=%s AND finished_at IS NULL",
                     (task_id,),
                 )
+                if parent_task_id and parent_row:
+                    snap = _safe_json_load(task_row.get("agent_snapshot_json")) or {}
+                    projected_decision = {
+                        **payload,
+                        "child_task_id": task_id,
+                        "child_topic_id": str(task_row.get("topic_id") or ""),
+                        "agent_id": str(task_row.get("agent_id") or snap.get("agent_id") or ""),
+                        "agent_name": str(snap.get("name") or task_row.get("agent_id") or ""),
+                    }
+                    cur.execute(
+                        """
+                        INSERT INTO da_agent_sdk_record (topic_id, task_id, turn_index, record_type, event_type, data)
+                        VALUES (%s, %s, 0, %s, NULL, %s)
+                        """,
+                        (
+                            str(parent_row["topic_id"]),
+                            parent_task_id,
+                            resolved_type,
+                            json.dumps(projected_decision, ensure_ascii=False, default=_json_default),
+                        ),
+                    )
+                    cur.execute(
+                        "UPDATE da_agent_message_schedule_log SET status='running' WHERE task_id=%s AND finished_at IS NULL",
+                        (parent_task_id,),
+                    )
             conn.commit()
         except Exception:
             conn.rollback()
@@ -2328,222 +2570,121 @@ class TopicTaskStore(SessionCheckpointStore):
         finally:
             conn.close()
 
+    def _lock_task_cur(self, cur, task_id: str) -> dict[str, Any] | None:
+        cur.execute(
+            "SELECT task_id, topic_id, task_status, finished_at, cancel_requested_at, "
+            "parent_task_id, delegation_no, agent_id, agent_snapshot_json, timeout_seconds, "
+            "routing_json, source_queue_id, source_schedule_id, source_schedule_log_id "
+            "FROM da_agent_task WHERE task_id = %s LIMIT 1 FOR UPDATE",
+            (task_id,),
+        )
+        return cur.fetchone()
+
     def finish_task(self, *, task_id: str, task_status: str, error: dict[str, Any] | None = None) -> dict[str, Any] | None:
         self._ensure_ready()
-        error_json = json.dumps(error, ensure_ascii=False, default=_json_default) if error else None
-        error_message = str((error or {}).get("message") or "").strip() or None
-        # Raises on an unrecognised terminal status instead of defaulting to
-        # "failed". That default is how every successful Pi run reached the
-        # queue as a failure: 'success' simply was not 'finished'.
         downstream_status = to_downstream_status(task_status)
         conn = self._connect(database=self._schema_name())
         task_affected = 0
-        topic_affected = 0
-        source_queue_id = None
-        source_schedule_id = None
-        source_schedule_log_id = None
+        source_queue_id = source_schedule_id = source_schedule_log_id = None
+        wake_parent_task_id: str | None = None
         try:
             with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    UPDATE da_agent_task
-                    SET task_status = %s,
-                        error_json = %s,
-                        heartbeat_at = CURRENT_TIMESTAMP,
-                        finished_at = CURRENT_TIMESTAMP,
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE task_id = %s
-                    """,
-                    (task_status, error_json, task_id),
-                )
-                task_affected = cur.rowcount
-                cur.execute(
-                    """
-                    UPDATE da_agent_topic t
-                    JOIN da_agent_task k ON k.topic_id = t.topic_id
-                    SET t.current_task_status = %s,
-                        t.updated_at = CURRENT_TIMESTAMP
-                    WHERE k.task_id = %s
-                      AND t.current_task_id = k.task_id
-                    """,
-                    (task_status, task_id),
-                )
-                topic_affected = cur.rowcount
-                cur.execute(
-                    """
-                    SELECT source_queue_id, source_schedule_id, source_schedule_log_id
-                    FROM da_agent_task
-                    WHERE task_id = %s
-                    LIMIT 1
-                    """,
-                    (task_id,),
-                )
-                source_row = cur.fetchone() or {}
-                source_queue_id = str(source_row.get("source_queue_id") or "") or None
-                source_schedule_id = str(source_row.get("source_schedule_id") or "") or None
-                source_schedule_log_id = str(source_row.get("source_schedule_log_id") or "") or None
-
-                if source_queue_id:
-                    cur.execute(
-                        """
-                        UPDATE da_agent_message_queue
-                        SET status = %s,
-                            last_task_id = %s,
-                            error_message = %s,
-                            consumed_at = COALESCE(consumed_at, CURRENT_TIMESTAMP),
-                            updated_at = CURRENT_TIMESTAMP
-                        WHERE queue_id = %s
-                        """,
-                        (downstream_status, task_id, error_message, source_queue_id),
+                cur.execute("SELECT parent_task_id FROM da_agent_task WHERE task_id = %s LIMIT 1", (task_id,))
+                parent_task_id = str((cur.fetchone() or {}).get("parent_task_id") or "").strip() or None
+                conn.rollback()
+                parent_row = self._lock_task_cur(cur, parent_task_id) if parent_task_id else None
+                task_row = self._lock_task_cur(cur, task_id)
+                if task_row:
+                    source_queue_id = str(task_row.get("source_queue_id") or "") or None
+                    source_schedule_id = str(task_row.get("source_schedule_id") or "") or None
+                    source_schedule_log_id = str(task_row.get("source_schedule_log_id") or "") or None
+                    task_affected = self._finalize_task_cur(
+                        cur, task_row=task_row, task_status=task_status, error=error, only_if_unfinished=bool(parent_task_id),
                     )
-
-                if source_schedule_id:
-                    cur.execute(
-                        """
-                        UPDATE da_agent_message_schedule
-                        SET last_task_id = %s,
-                            last_error_message = %s,
-                            updated_at = CURRENT_TIMESTAMP
-                        WHERE schedule_id = %s
-                        """,
-                        (task_id, error_message, source_schedule_id),
-                    )
-
-                if source_schedule_log_id:
-                    cur.execute(
-                        """
-                        UPDATE da_agent_message_schedule_log
-                        SET task_id = %s,
-                            status = %s,
-                            error_message = %s,
-                            finished_at = CURRENT_TIMESTAMP
-                        WHERE schedule_log_id = %s
-                        """,
-                        (task_id, downstream_status, error_message, source_schedule_log_id),
-                    )
+                    if task_affected > 0 and parent_row is not None:
+                        wake_parent_task_id = self._settle_child_into_parent_cur(
+                            cur, parent_row=parent_row, child_row=task_row, child_status=task_status, child_error=error,
+                        )
             conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
         finally:
             conn.close()
         logger.info(
-            "task.store.finished task_id=%s task_status=%s error_code=%s task_affected=%s topic_affected=%s queue_link=%s schedule_link=%s schedule_log_link=%s downstream_status=%s",
-            task_id,
-            task_status,
-            str((error or {}).get("code") or ""),
-            task_affected,
-            topic_affected,
-            bool(source_queue_id),
-            bool(source_schedule_id),
-            bool(source_schedule_log_id),
-            downstream_status,
+            "task.store.finished task_id=%s task_status=%s error_code=%s task_affected=%s downstream_status=%s wake_parent=%s",
+            task_id, task_status, str((error or {}).get("code") or ""), task_affected, downstream_status, wake_parent_task_id or "",
         )
-        return self.get_task(task_id)
+        result = self.get_task(task_id)
+        if result is not None and wake_parent_task_id:
+            result["wake_parent_task_id"] = wake_parent_task_id
+        return result
 
     def request_task_cancel(self, task_id: str, context: dict[str, Any] | None = None) -> dict[str, Any] | None:
         self._ensure_ready()
-        if not self.get_task(task_id, context=context):
+        target = self.get_task(task_id, context=context)
+        if not target:
             logger.warning("task.cancel.missing task_id=%s", task_id)
             return None
         cancel_error = {"code": "task_cancelled", "message": "任务已取消"}
-        cancel_error_json = json.dumps(cancel_error, ensure_ascii=False, default=_json_default)
         conn = self._connect(database=self._schema_name())
-        previous_status = ""
-        topic_id = ""
-        waiting_cancelled = False
+        notify_ids: list[str] = []
         try:
             with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    UPDATE da_agent_task
-                    SET cancel_requested_at = COALESCE(cancel_requested_at, CURRENT_TIMESTAMP),
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE task_id = %s
-                    """,
-                    (task_id,),
-                )
-                cur.execute(
-                    """
-                    SELECT task_status, topic_id, source_queue_id, source_schedule_id, source_schedule_log_id
-                    FROM da_agent_task
-                    WHERE task_id = %s
-                    LIMIT 1
-                    """,
-                    (task_id,),
-                )
-                row = cur.fetchone() or {}
-                previous_status = str(row.get("task_status") or "")
-                topic_id = str(row.get("topic_id") or "")
-                if str(row.get("task_status") or "") == "waiting":
+                target_parent_id = str(target.get("parent_task_id") or "").strip() or None
+                pair_parent_id = target_parent_id or task_id
+                parent_row = self._lock_task_cur(cur, pair_parent_id)
+                parent_routing = _safe_json_load((parent_row or {}).get("routing_json")) or {}
+                active = parent_routing.get("active_delegation") if isinstance(parent_routing, dict) else None
+                active_child_id = str((active or {}).get("child_task_id") or "").strip() or None
+
+                tasks_to_cancel: list[dict[str, Any]] = []
+                if target_parent_id is None:
+                    if parent_row:
+                        tasks_to_cancel.append(parent_row)
+                    if active_child_id:
+                        child_row = self._lock_task_cur(cur, active_child_id)
+                        if child_row and str(child_row.get("task_status") or "") not in TERMINAL_TASK_STATUSES:
+                            tasks_to_cancel.append(child_row)
+                else:
+                    child_row = self._lock_task_cur(cur, task_id)
+                    if parent_row and str(parent_row.get("task_status") or "") not in TERMINAL_TASK_STATUSES and active_child_id == task_id:
+                        tasks_to_cancel.append(parent_row)
+                    if child_row:
+                        tasks_to_cancel.append(child_row)
+
+                for row in tasks_to_cancel:
+                    tid, status = str(row["task_id"]), str(row.get("task_status") or "")
+                    if status in TERMINAL_TASK_STATUSES:
+                        continue
+                    notify_ids.append(tid)
                     cur.execute(
-                        """
-                        UPDATE da_agent_task
-                        SET task_status = 'suspended',
-                            heartbeat_at = CURRENT_TIMESTAMP,
-                            finished_at = CURRENT_TIMESTAMP,
-                            error_json = %s,
-                            updated_at = CURRENT_TIMESTAMP
-                        WHERE task_id = %s
-                        """,
-                        (cancel_error_json, task_id),
+                        "UPDATE da_agent_task SET cancel_requested_at = COALESCE(cancel_requested_at, CURRENT_TIMESTAMP), "
+                        "updated_at = CURRENT_TIMESTAMP WHERE task_id = %s",
+                        (tid,),
                     )
-                    waiting_cancelled = True
-                    cur.execute(
-                        """
-                        UPDATE da_agent_topic
-                        SET current_task_status = 'suspended',
-                            updated_at = CURRENT_TIMESTAMP
-                        WHERE current_task_id = %s
-                        """,
-                        (task_id,),
-                    )
-                    source_queue_id = str(row.get("source_queue_id") or "") or None
-                    source_schedule_id = str(row.get("source_schedule_id") or "") or None
-                    source_schedule_log_id = str(row.get("source_schedule_log_id") or "") or None
-                    if source_queue_id:
-                        cur.execute(
-                            """
-                            UPDATE da_agent_message_queue
-                            SET status = 'suspended',
-                                error_message = %s,
-                                consumed_at = COALESCE(consumed_at, CURRENT_TIMESTAMP),
-                                updated_at = CURRENT_TIMESTAMP
-                            WHERE queue_id = %s
-                            """,
-                            (cancel_error["message"], source_queue_id),
-                        )
-                    if source_schedule_id:
-                        cur.execute(
-                            """
-                            UPDATE da_agent_message_schedule
-                            SET last_task_id = %s,
-                                last_error_message = %s,
-                                updated_at = CURRENT_TIMESTAMP
-                            WHERE schedule_id = %s
-                            """,
-                            (task_id, cancel_error["message"], source_schedule_id),
-                        )
-                    if source_schedule_log_id:
-                        cur.execute(
-                            """
-                            UPDATE da_agent_message_schedule_log
-                            SET task_id = %s,
-                                status = 'suspended',
-                                error_message = %s,
-                                finished_at = CURRENT_TIMESTAMP
-                            WHERE schedule_log_id = %s
-                            """,
-                            (task_id, cancel_error["message"], source_schedule_log_id),
-                        )
+                    if status in _IMMEDIATE_CANCEL_STATUSES:
+                        if tid == pair_parent_id and isinstance(active, dict) and active_child_id:
+                            self._insert_delegation_record_cur(
+                                cur, topic_id=str(row["topic_id"]), task_id=tid, turn_index=0,
+                                data={"delegation_no": int(active.get("delegation_no") or 0), "status": "suspended",
+                                      "agent_id": str(active.get("agent_id") or ""), "agent_name": str(active.get("agent_name") or ""),
+                                      "child_topic_id": str(active.get("child_topic_id") or ""), "child_task_id": active_child_id,
+                                      "tool_call_id": str(active.get("tool_call_id") or "")},
+                            )
+                            parent_routing["active_delegation"] = None
+                            cur.execute("UPDATE da_agent_task SET routing_json = %s WHERE task_id = %s", (_json_dump(parent_routing), tid))
+                        self._finalize_task_cur(cur, task_row=row, task_status="suspended", error=cancel_error, assistant_content="", only_if_unfinished=True)
             conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
         finally:
             conn.close()
-        logger.info(
-            "task.cancel.requested task_id=%s topic_id=%s previous_status=%s waiting_cancelled=%s",
-            task_id,
-            topic_id,
-            previous_status,
-            waiting_cancelled,
-        )
-        return self.get_task(task_id, context=context)
+        updated = self.get_task(task_id, context=context)
+        if updated is not None and notify_ids:
+            updated["cancel_notify_task_ids"] = notify_ids
+        return updated
 
     def is_task_cancel_requested(self, task_id: str) -> bool:
         task = self.get_task(task_id)
@@ -3313,6 +3454,7 @@ class TopicTaskStore(SessionCheckpointStore):
             "is_agent_preview": bool(row.get("is_agent_preview")),
             "digest_target_agent_id": str(row.get("digest_target_agent_id") or "") or None,
             "digest_context": raw_digest_ctx if isinstance(raw_digest_ctx, dict) else None,
+            "parent_topic_id": str(row.get("parent_topic_id") or "") or None,
             "current_task_id": str(row.get("current_task_id") or "") or None,
             "current_task_status": str(row.get("current_task_status") or "") or None,
             "source": str(row.get("source") or "web"),
@@ -3416,6 +3558,7 @@ class TopicTaskStore(SessionCheckpointStore):
             "attachments": _safe_json_load(row.get("attachments_json")) or [],
             "feedback": str(row.get("feedback") or ""),
             "show_in_ui": bool(row.get("show_in_ui")),
+            "quoted_topic_id": str(row.get("quoted_topic_id") or "") or None,
             "error": _safe_json_load(row.get("error_json")),
             "created_at": to_rfc3339(row.get("created_at")),
             "updated_at": to_rfc3339(row.get("updated_at")),
@@ -3455,6 +3598,9 @@ class TopicTaskStore(SessionCheckpointStore):
             "task_status": str(row.get("task_status") or "waiting"),
             "interactive": bool(row.get("interactive", 1)),
             "request_key": str(row.get("request_key") or "") or None,
+            "parent_task_id": str(row.get("parent_task_id") or "") or None,
+            "delegation_no": int(row["delegation_no"]) if row.get("delegation_no") is not None else None,
+            "routing": _safe_json_load(row.get("routing_json")),
             "prompt": str(row.get("prompt") or ""),
             "provider_id": str(row.get("provider_id") or ""),
             "model": str(row.get("model_name") or ""),
