@@ -47,9 +47,9 @@ describe('FeedbackView', () => {
   it('opens both sources with the same read-only location', async () => {
     const wrapper = await mountView()
     await wrapper.get('[data-testid="feedback-open-msg-1"]').trigger('click')
-    expect(push).toHaveBeenCalledWith({ path: '/chat', query: { agent_id: 'agent_a', topic_id: 'topic-1', message_id: 'msg-1' } })
+    expect(push).toHaveBeenCalledWith({ path: '/settings/topics', query: { topic_id: 'topic-1', message_id: 'msg-1' } })
     await wrapper.get('[data-testid="feedback-open-msg-2"]').trigger('click')
-    expect(push).toHaveBeenLastCalledWith({ path: '/chat', query: { agent_id: 'agent_a', topic_id: 'topic-2', message_id: 'msg-2' } })
+    expect(push).toHaveBeenLastCalledWith({ path: '/settings/topics', query: { topic_id: 'topic-2', message_id: 'msg-2' } })
     wrapper.unmount()
   })
 

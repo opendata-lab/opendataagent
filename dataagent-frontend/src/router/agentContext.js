@@ -19,6 +19,16 @@ export function conversationLocation({ agent_id, topic_id, message_id }) {
   }
 }
 
+export function adminTopicLocation({ topic_id, message_id }) {
+  return {
+    path: '/settings/topics',
+    query: {
+      topic_id,
+      ...(message_id ? { message_id } : {})
+    }
+  }
+}
+
 // Page navigation carries only the selected assistant. Chat-local topic/message
 // coordinates must never leak into Skills, agent administration, or settings.
 export function withAgentContext(location, sourceQuery = {}) {

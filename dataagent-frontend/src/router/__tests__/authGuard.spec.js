@@ -30,6 +30,7 @@ vi.mock('@/views/intelligence/AgentStudio.vue', () => ({ default: { template: '<
 vi.mock('@/views/intelligence/AgentDetailView.vue', () => ({ default: { template: '<div>agent</div>' } }))
 vi.mock('@/views/settings/DataAgentConfig.vue', () => ({ default: { template: '<div>models</div>' } }))
 vi.mock('@/views/settings/WidgetAccessConfig.vue', () => ({ default: { template: '<div>widget</div>' } }))
+vi.mock('@/views/settings/AdminTopicsView.vue', () => ({ default: { template: '<div>topics</div>' } }))
 
 import router from '../index'
 
@@ -81,7 +82,7 @@ describe('auth router guard', () => {
     expect(route.path).toBe('/chat')
   })
 
-  it.each(['/settings/models', '/settings/users', '/settings/roles', '/settings/widget-access', '/settings/evaluations', '/settings/evaluation-results', '/feedback', '/knowledge'])(
+  it.each(['/settings/models', '/settings/topics', '/settings/users', '/settings/roles', '/settings/widget-access', '/settings/evaluations', '/settings/evaluation-results', '/feedback', '/knowledge'])(
     'blocks regular users from privileged route %s',
     async (path) => {
       signInAsUser()
@@ -115,7 +116,7 @@ describe('auth router guard', () => {
     expect(route.path).toBe('/chat')
   })
 
-  it.each(['/settings/models', '/settings/users', '/settings/roles'])(
+  it.each(['/settings/models', '/settings/topics', '/settings/users', '/settings/roles'])(
     'lets admins into admin route %s',
     async (path) => {
       signInAsAdmin()
