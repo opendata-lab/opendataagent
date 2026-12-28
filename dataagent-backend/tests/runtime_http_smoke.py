@@ -344,23 +344,28 @@ def run_main_assistant_smoke():
     finance_id,finance_name=make_specialist('财务问数','负责财务成本与利润查询','selected')
     odw_id,odw_name=make_specialist('ODW开发','负责工作流查询与任务创建','selected')
 
-    # Enable widget site and remote MCP on agent_default (restored in cleanup).
+    # Enable two widget sites (site A & site B) and remote MCP on agent_default (restored in cleanup).
     cur_settings=request('GET',ADMIN+'/settings')
     saved_widget_sites=cur_settings.get('widget_allowed_sites') or []
-    widget_site='smoke-site-'+SUFFIX
-    request('PUT',ADMIN+'/settings',json={'widget_allowed_sites':[*saved_widget_sites,{'website_id':widget_site,'allowed_origins':['http://127.0.0.1:'+PORT]}]})
+    widget_site='smoke-site-a-'+SUFFIX
+    widget_site_b='smoke-site-b-'+SUFFIX
+    request('PUT',ADMIN+'/settings',json={'widget_allowed_sites':[
+        *saved_widget_sites,
+        {'website_id':widget_site,'allowed_origins':['http://127.0.0.1:'+PORT]},
+        {'website_id':widget_site_b,'allowed_origins':['http://127.0.0.1:'+PORT]},
+    ]})
     default_prof=request('GET',AGENTS+'/agents/agent_default')
     saved_default_remote_mcp=bool(default_prof.get('remote_mcp_enabled'))
     request('PUT',AGENTS+'/agents/agent_default/remote-mcp',json={'enabled':True})
 
-    # 1) Direct QA on agent_default -> zero child topics.
+    # 1) Direct QA on agent_default -> zero child topics (later reused as legacy default topic to start a child).
     t_direct=request('POST',API+'/topics',json={'title':'MA:direct','agent_id':'agent_default'})['topic_id']
     topics.append(t_direct)
     sub=request('POST',API+'/tasks/deliver-message',json={'topic_id':t_direct,'content':'SMOKE:MA_DIRECT 如何计算环比','provider_id':PROVIDER,'model':'smoke'})
     assert_finished(sub['task_id'],'环比')
     assert not any(r['record_type']=='delegation' for r in records(sub['task_id']))
 
-    # 2) P1: unspecified routing to 销售问数, query history shows specialist account.
+    # 2) P1 -> P5: unspecified routing to 销售问数, then quoted continuation "按品类拆" reuses child topic & context.
     q_before=len(json.loads(queries_log.read_text())) if queries_log.exists() else 0
     t_p1=request('POST',API+'/topics',json={'title':'MA:P1','agent_id':'agent_default'})['topic_id']
     topics.append(t_p1)
@@ -368,9 +373,28 @@ def run_main_assistant_smoke():
     assert_finished(sub_p1['task_id'],'销售问数')
     p1_delegs=[r['data'] for r in records(sub_p1['task_id']) if r['record_type']=='delegation']
     assert p1_delegs and p1_delegs[-1]['agent_id']==sales_id and p1_delegs[-1]['status']=='finished',p1_delegs
-    topics.append(p1_delegs[0]['child_topic_id'])
+    p1_child_id=p1_delegs[0]['child_topic_id']
+    topics.append(p1_child_id)
     q_after=json.loads(queries_log.read_text())[q_before:]
     assert any(entry['agent_id']==sales_id and entry['user']==SMOKE_USER for entry in q_after),q_after
+
+    # P5 quoted follow-up on t_p1 quoting p1_child_id.
+    sub_p5=request('POST',API+'/tasks/deliver-message',json={
+        'topic_id':t_p1,'content':'SMOKE:MA_P5_QUOTE 按品类拆','quoted_topic_id':p1_child_id,'provider_id':PROVIDER,'model':'smoke'})
+    assert_finished(sub_p5['task_id'],'按品类拆解')
+    p5_delegs=[r['data'] for r in records(sub_p5['task_id']) if r['record_type']=='delegation']
+    assert p5_delegs and p5_delegs[-1]['child_topic_id']==p1_child_id and p5_delegs[-1]['status']=='finished',p5_delegs
+    p1_parent_msgs=request('GET',API+f'/topics/{t_p1}/messages')['items']
+    p5_user_msg=next(m for m in reversed(p1_parent_msgs) if m['sender_type']=='user')
+    assert p5_user_msg['quoted_topic_id']==p1_child_id,p5_user_msg
+    p1_child_msgs=request('GET',API+f'/topics/{p1_child_id}/messages')['items']
+    assert len([m for m in p1_child_msgs if m['sender_type']=='user'])==2,p1_child_msgs
+    assert any('3.2%' in m['content'] and '家电' in m['content'] for m in p1_child_msgs if m['sender_type']=='assistant'),p1_child_msgs
+    web_hist_p5=request('GET',API+'/topics?include_children=true')
+    assert [t['topic_id'] for t in web_hist_p5 if t.get('parent_topic_id')==t_p1]==[p1_child_id]
+    assert client.post(API+'/tasks/deliver-message',json={'topic_id':p1_child_id,'content':'直接发子会话'}).status_code==400
+    assert client.post(API+'/tasks/deliver-message',json={'topic_id':t_p1,'content':'冲突','quoted_topic_id':p1_child_id,'target_agent_id':sales_id}).status_code==400
+    print('PASS main-assistant P1->P5: quote reuses child topic & checkpoint context, persists quoted_topic_id',flush=True)
 
     # 3) P2: @财务问数 runs only 财务问数, next plain question routes to 销售问数.
     t_p2=request('POST',API+'/topics',json={'title':'MA:P2','agent_id':'agent_default'})['topic_id']
@@ -407,7 +431,21 @@ def run_main_assistant_smoke():
         if d['child_topic_id'] not in topics: topics.append(d['child_topic_id'])
     p3_msg=request('GET',API+f"/tasks/{sub_p3['task_id']}/message")
     assert '销售问数' in p3_msg['content'] and '财务问数' in p3_msg['content'],p3_msg
-    print('PASS main-assistant P1/P2/P3: direct QA, sales identity, @specify, and 1-slot dual specialist',flush=True)
+    p3_sales_child=next(d['child_topic_id'] for d in p3_delegs if d['agent_id']==sales_id)
+    p3_fin_child=next(d['child_topic_id'] for d in p3_delegs if d['agent_id']==finance_id)
+    # P3 -> P7: history, child details, child tool/result messages, and cross-agent search.
+    p7_hist=request('GET',API+'/topics?include_children=true')
+    p7_by_id={item['topic_id']:item for item in p7_hist}
+    assert p7_by_id[t_p3]['parent_topic_id'] is None
+    assert p7_by_id[p3_sales_child]['parent_topic_id']==t_p3 and p7_by_id[p3_sales_child]['agent_id']==sales_id
+    assert p7_by_id[p3_fin_child]['parent_topic_id']==t_p3 and p7_by_id[p3_fin_child]['agent_id']==finance_id
+    assert request('GET',API+f'/topics/{p3_sales_child}')['parent_topic_id']==t_p3
+    assert request('GET',API+f'/topics/{p3_fin_child}')['parent_topic_id']==t_p3
+    sales_child_msgs=request('GET',API+f'/topics/{p3_sales_child}/messages')['items']
+    fin_child_msgs=request('GET',API+f'/topics/{p3_fin_child}/messages')['items']
+    assert any('smoke_read_large' in json.dumps(m.get('records') or []) and '3.2%' in m['content'] for m in sales_child_msgs if m['sender_type']=='assistant'),sales_child_msgs
+    assert any('smoke_read_large' in json.dumps(m.get('records') or []) and '120' in m['content'] for m in fin_child_msgs if m['sender_type']=='assistant'),fin_child_msgs
+    print('PASS main-assistant P1/P2/P3/P7: direct QA, sales identity, @specify, 1-slot dual specialist, history & child process',flush=True)
 
     # 5) P4: ODW write approval projected to parent, survives restart, duplicate approve writes once.
     before_w=write_count()
@@ -537,6 +575,67 @@ def run_main_assistant_smoke():
     for tid in (t_lim,t_w,rmcp_sc.get('thread_id')):
         if tid: lim_client.delete(API+f'/topics/{tid}')
     print('PASS main-assistant P6: unauthorized target rejected across Web, Widget, Remote MCP, and Schedule',flush=True)
+
+    # 9) Task 2.4 (PR B): dual-site Widget delegation/quote/isolation, legacy direct specialist & legacy default topic, cross-agent search.
+    wa_headers={'X-DataAgent-Client':'widget','X-DataAgent-Website-Id':widget_site,'X-DataAgent-User-Id':SMOKE_USER,'Origin':'http://127.0.0.1:'+PORT}
+    wb_headers={'X-DataAgent-Client':'widget','X-DataAgent-Website-Id':widget_site_b,'X-DataAgent-User-Id':SMOKE_USER,'Origin':'http://127.0.0.1:'+PORT}
+    wa_client=httpx.Client(base_url=BASE,timeout=20,headers=wa_headers)
+    wb_client=httpx.Client(base_url=BASE,timeout=20,headers=wb_headers)
+    t_wa=wa_client.post(API+'/topics',json={'title':'MA:WidgetA','agent_id':'agent_default'}).json()['topic_id']
+    topics.append(t_wa)
+    sub_wa1=wa_client.post(API+'/tasks/deliver-message',json={'topic_id':t_wa,'content':'SMOKE:MA_P1 上月华东退货率','provider_id':PROVIDER,'model':'smoke'}).json()
+    assert_finished(sub_wa1['task_id'],'销售问数')
+    wa_child=next(r['data']['child_topic_id'] for r in records(sub_wa1['task_id']) if r['record_type']=='delegation')
+    topics.append(wa_child)
+    wa_hist=wa_client.get(API+'/topics',params={'agent_id':'agent_default','include_children':'true'}).json()
+    wa_ids={item['topic_id'] for item in wa_hist}
+    assert {t_wa,wa_child}<=wa_ids,wa_ids
+    sub_wa2=wa_client.post(API+'/tasks/deliver-message',json={'topic_id':t_wa,'content':'SMOKE:MA_P5_QUOTE 按品类拆','quoted_topic_id':wa_child,'provider_id':PROVIDER,'model':'smoke'}).json()
+    assert_finished(sub_wa2['task_id'],'按品类拆解')
+    wa_hist2=wa_client.get(API+'/topics',params={'agent_id':'agent_default','include_children':'true'}).json()
+    assert [t['topic_id'] for t in wa_hist2 if t.get('parent_topic_id')==t_wa]==[wa_child]
+    wa_msgs=wa_client.get(API+f'/topics/{t_wa}/messages').json()['items']
+    assert next(m for m in reversed(wa_msgs) if m['sender_type']=='user')['quoted_topic_id']==wa_child
+    # Site B cannot list, inspect, search, or quote Site A's Widget topics.
+    wb_ids={item['topic_id'] for item in wb_client.get(API+'/topics',params={'agent_id':'agent_default','include_children':'true'}).json()}
+    assert t_wa not in wb_ids and wa_child not in wb_ids,wb_ids
+    assert wb_client.get(API+f'/topics/{t_wa}').status_code==404
+    assert wb_client.get(API+f'/topics/{wa_child}').status_code==404
+    wb_search_ids={item['topic_id'] for item in wb_client.get(API+'/topics/search',params={'agent_id':'agent_default','q':'退货率'}).json()['items']}
+    assert t_wa not in wb_search_ids and wa_child not in wb_search_ids
+    t_wb=wb_client.post(API+'/topics',json={'title':'MA:WidgetB','agent_id':'agent_default'}).json()['topic_id']
+    topics.append(t_wb)
+    assert wb_client.post(API+'/tasks/deliver-message',json={'topic_id':t_wb,'content':'跨站点引用','quoted_topic_id':wa_child}).status_code==400
+
+    # Legacy specialist direct topic continues in place (same topic ID, no child, no quote) and is excluded from default widget.
+    t_legacy_sales=request('POST',API+'/topics',json={'title':'MA:LegacySales','agent_id':sales_id})['topic_id']
+    topics.append(t_legacy_sales)
+    sub_ls1=request('POST',API+'/tasks/deliver-message',json={'topic_id':t_legacy_sales,'content':'SMOKE:MA_SALES_SUB 上月华东退货率','provider_id':PROVIDER,'model':'smoke'})
+    assert_finished(sub_ls1['task_id'],'3.2%')
+    sub_ls2=request('POST',API+'/tasks/deliver-message',json={'topic_id':t_legacy_sales,'content':'SMOKE:MA_P5_QUOTE 按品类拆','provider_id':PROVIDER,'model':'smoke'})
+    assert_finished(sub_ls2['task_id'],'家电')
+    ls_msgs=request('GET',API+f'/topics/{t_legacy_sales}/messages')['items']
+    assert all(m.get('quoted_topic_id') is None for m in ls_msgs)
+    assert not any(t.get('parent_topic_id')==t_legacy_sales for t in request('GET',API+'/topics?include_children=true'))
+    assert t_legacy_sales not in {t['topic_id'] for t in wa_client.get(API+'/topics',params={'agent_id':'agent_default','include_children':'true'}).json()}
+
+    # Legacy default assistant topic (`t_direct`) initiates a new child topic on the same parent topic ID.
+    sub_ld=request('POST',API+'/tasks/deliver-message',json={'topic_id':t_direct,'content':'SMOKE:MA_P1 上月华东退货率','provider_id':PROVIDER,'model':'smoke'})
+    assert_finished(sub_ld['task_id'],'销售问数')
+    ld_child=next(r['data']['child_topic_id'] for r in records(sub_ld['task_id']) if r['record_type']=='delegation')
+    topics.append(ld_child)
+    assert request('GET',API+f'/topics/{ld_child}')['parent_topic_id']==t_direct
+
+    # Web unified history excludes Widget/Remote topics, while Web cross-agent search finds main, child, direct, widget & remote!
+    web_all_ids={item['topic_id'] for item in request('GET',API+'/topics?include_children=true')}
+    assert {t_direct,ld_child,t_legacy_sales,t_p1,p1_child_id,t_p3,p3_sales_child,p3_fin_child}<=web_all_ids
+    assert t_wa not in web_all_ids and wa_child not in web_all_ids and sc['thread_id'] not in web_all_ids
+    search_ret=request('GET',API+'/topics/search',params={'q':'退货率','limit':50})
+    search_ret_ids={item['topic_id'] for item in search_ret['items']}
+    assert {t_p1,p1_child_id,t_p3,p3_sales_child,t_legacy_sales,t_wa,wa_child}<=search_ret_ids,search_ret_ids
+    search_remote=request('GET',API+'/topics/search',params={'q':'工作流','limit':50})
+    assert sc['thread_id'] in {item['topic_id'] for item in search_remote['items']},search_remote
+    print('PASS main-assistant PR B (2.4): dual-site widget, legacy direct/default continuation, unified history & cross-agent search',flush=True)
 
 
 if __name__=='__main__':

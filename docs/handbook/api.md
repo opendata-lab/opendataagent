@@ -33,11 +33,12 @@ GET /health
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | `POST` | `/topics` | 创建会话，请求体 `{"title"?, "agent_id"?, "permission_mode"?}` |
-| `GET` | `/topics` | 当前用户的会话列表 |
-| `GET` | `/topics/{topic_id}` | 会话详情 |
+| `GET` | `/topics` | 当前用户的会话列表（返回 `parent_topic_id`）。主站传 `include_children=true` 返回本人全部非预览 Web 主会话、子会话与旧直聊；默认助手 Widget 传 `agent_id=agent_default&include_children=true` 返回当前站点可见的默认助手主项及其直接子项，不返回其他专家直聊 |
+| `GET` | `/topics/search` | 会话搜索（参数 `q`、`cursor`、`limit`、Widget 必填 `agent_id`）。主站跨助手检索本人全部非预览会话（涵盖 Web、Widget、远程，忽略旧链接传入的 `agent_id`）；Widget 校验 `agent_id` 授权与当前站点范围。标题命中优先于正文命中，正文返回 `message_id`、`sender_type` 与高亮 `snippet` |
+| `GET` | `/topics/{topic_id}` | 会话详情（含 `parent_topic_id`） |
 | `PUT` | `/topics/{topic_id}` | 修改标题或权限模式 |
 | `DELETE` | `/topics/{topic_id}` | 删除会话 |
-| `GET` | `/topics/{topic_id}/messages` | 会话消息 |
+| `GET` | `/topics/{topic_id}/messages` | 会话消息分页（父用户引用消息返回 `quoted_topic_id`） |
 | `POST` / `GET` | `/topics/{topic_id}/files` | 上传 / 列出会话附件 |
 | `PUT` | `/topics/{topic_id}/messages/{message_id}/feedback` | 消息反馈 |
 
@@ -54,11 +55,12 @@ POST /tasks/deliver-message
   "topic_id": "<topic_id>",
   "content": "最近 30 天工作流发布次数趋势",
   "agent_id": "<可选，默认用会话绑定的智能体>",
-  "target_agent_id": "<可选，仅默认助手主会话在 Web/Widget 中指定本轮专家>"
+  "target_agent_id": "<可选，仅默认助手主会话在 Web/Widget 中指定本轮专家>",
+  "quoted_topic_id": "<可选，仅默认助手主会话在 Web/Widget 中引用直接子会话续聊>"
 }
 ```
 
-默认助手（`agent_default`）的正式主会话在 Web、Widget、远程 MCP 和定时任务中均可按会话所有者权限委派专家。Web 与 Widget 主会话还支持通过 `target_agent_id` 或前导 `@专家名称` 指定本轮唯一专家；无权、未知或歧义目标返回 `400` 与「没有可用的助手」。专家子会话不能直接投递新消息或创建队列/定时任务。
+默认助手（`agent_default`）的正式主会话在 Web、Widget、远程 MCP 和定时任务中均可按会话所有者权限委派专家。Web 与 Widget 主会话支持通过 `target_agent_id` 或前导 `@专家名称` 指定本轮唯一专家，或通过 `quoted_topic_id` 引用该主会话下的直接子会话继续追问（两者互斥）：引用续聊复用原子会话的专家快照、工作区和会话检查点并新增一轮子任务，父用户消息持久化 `quoted_topic_id`；跨父、跨用户、跨站点或与指定冲突返回 `400`，父或子会话忙碌返回 `409`，专家撤权或无权目标返回 `400` 与「没有可用的助手」。专家子会话不能直接投递新消息或创建队列/定时任务。
 
 所有任务使用同一档预算（总超时默认 1800 秒）。旧字段 `execution_mode`、`debug` 已删除，旧客户端继续发送会被忽略；旧入口 `POST /tasks` 已移除。
 

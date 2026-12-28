@@ -72,6 +72,7 @@ async def submit_message_task(
     target_agent_id: str | None = None,
     quoted_topic_id: str | None = None,
     allow_directed: bool = False,
+    context: dict[str, Any] | None = None,
     store: TopicTaskStore | None = None,
     coordinator: Any | None = None,
 ) -> dict[str, Any]:
@@ -83,7 +84,7 @@ async def submit_message_task(
     prompt = normalize_message_prompt(message_type, message_content)
     if not prompt:
         raise ValueError("message_content is required")
-    topic = store.get_topic(topic_id)
+    topic = store.get_topic(topic_id, context=context) if context is not None else store.get_topic(topic_id)
     if not topic:
         raise ValueError("topic not found")
     bound_agent_id = str(topic.get("agent_id") or "").strip()
@@ -102,24 +103,48 @@ async def submit_message_task(
 
     runtime_target = resolve_runtime_provider_selection(provider_id, model)
     timeouts = resolve_task_timeouts()
-    create_kwargs: dict[str, Any] = {
-        "topic_id": topic_id,
-        "prompt": prompt,
-        "provider_id": str(runtime_target.get("provider_id") or ""),
-        "model": str(runtime_target.get("model") or ""),
-        "timeout_seconds": int(timeouts["timeout_seconds"]),
-        "sql_read_timeout_seconds": int(timeouts["sql_read_timeout_seconds"]),
-        "sql_write_timeout_seconds": int(timeouts["sql_write_timeout_seconds"]),
-        "source_queue_id": source_queue_id,
-        "source_schedule_id": source_schedule_id,
-        "source_schedule_log_id": source_schedule_log_id,
-        "interactive": interactive,
-        "request_key": request_key,
-    }
-    if routing is not None:
-        create_kwargs["routing"] = routing
-    task = store.create_task(**create_kwargs)
-    task_id = str(task.get("task_id") or "")
+    if isinstance(routing, dict) and routing.get("mode") == "quote":
+        created = store.create_quoted_task_turn(
+            parent_topic_id=topic_id,
+            quoted_topic_id=str(routing.get("quoted_topic_id") or ""),
+            prompt=prompt,
+            provider_id=str(runtime_target.get("provider_id") or ""),
+            model=str(runtime_target.get("model") or ""),
+            timeout_seconds=int(timeouts["timeout_seconds"]),
+            sql_read_timeout_seconds=int(timeouts["sql_read_timeout_seconds"]),
+            sql_write_timeout_seconds=int(timeouts["sql_write_timeout_seconds"]),
+            source_queue_id=source_queue_id,
+            source_schedule_id=source_schedule_id,
+            source_schedule_log_id=source_schedule_log_id,
+            interactive=interactive,
+            request_key=request_key,
+            context=context,
+        )
+        task = created["task"]
+        task_id = str(task.get("task_id") or "")
+        user_message = created["user_message"]
+        assistant_message = created["assistant_message"]
+    else:
+        create_kwargs: dict[str, Any] = {
+            "topic_id": topic_id,
+            "prompt": prompt,
+            "provider_id": str(runtime_target.get("provider_id") or ""),
+            "model": str(runtime_target.get("model") or ""),
+            "timeout_seconds": int(timeouts["timeout_seconds"]),
+            "sql_read_timeout_seconds": int(timeouts["sql_read_timeout_seconds"]),
+            "sql_write_timeout_seconds": int(timeouts["sql_write_timeout_seconds"]),
+            "source_queue_id": source_queue_id,
+            "source_schedule_id": source_schedule_id,
+            "source_schedule_log_id": source_schedule_log_id,
+            "interactive": interactive,
+            "request_key": request_key,
+        }
+        if routing is not None:
+            create_kwargs["routing"] = routing
+        task = store.create_task(**create_kwargs)
+        task_id = str(task.get("task_id") or "")
+        user_message = store.append_user_message(topic_id=topic_id, task_id=task_id, content=prompt)
+        assistant_message = store.ensure_assistant_message(topic_id=topic_id, task_id=task_id, status="waiting")
     logger.info(
         "task.submit.created task_id=%s topic_id=%s agent_id=%s provider=%s model=%s prompt_len=%s timeout=%s sql_read_timeout=%s sql_write_timeout=%s",
         task_id,
@@ -132,8 +157,6 @@ async def submit_message_task(
         int(timeouts["sql_read_timeout_seconds"]),
         int(timeouts["sql_write_timeout_seconds"]),
     )
-    user_message = store.append_user_message(topic_id=topic_id, task_id=task_id, content=prompt)
-    assistant_message = store.ensure_assistant_message(topic_id=topic_id, task_id=task_id, status="waiting")
     if source_queue_id:
         store.mark_message_queue_submitted(queue_id=source_queue_id, task_id=task_id)
     task = await coordinator.submit_task(task_id) or task
