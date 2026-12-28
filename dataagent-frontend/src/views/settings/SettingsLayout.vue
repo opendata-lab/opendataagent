@@ -58,7 +58,7 @@
 <script setup>
 import { computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ArrowLeft, Avatar, Collection, Connection, Cpu, Key, Lock, Monitor, User } from '@element-plus/icons-vue'
+import { ArrowLeft, Avatar, ChatDotRound, Collection, Connection, Cpu, Key, Lock, Monitor, User } from '@element-plus/icons-vue'
 import { useAuthStore } from '@/stores/auth'
 
 const route = useRoute()
@@ -71,7 +71,8 @@ const GROUPS = [
     items: [
       { index: 'skills', label: 'Skills', icon: Collection, path: '/settings/skills' },
       { index: 'mcp', label: 'MCP 服务', icon: Connection, path: '/settings/mcp' },
-      { index: 'models', label: '模型管理', icon: Cpu, path: '/settings/models', adminOnly: true }
+      { index: 'models', label: '模型管理', icon: Cpu, path: '/settings/models', adminOnly: true },
+      { index: 'topics', label: '会话记录', icon: ChatDotRound, path: '/settings/topics', adminOnly: true }
     ]
   },
   {

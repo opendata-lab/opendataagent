@@ -465,4 +465,45 @@ describe('mixed snapshot reconciliation and HTTP error mapping', () => {
       globalThis.fetch = origFetch
     }
   })
+
+  it('forwards target_agent_id and quoted_topic_id, hydrates quotedTopicId, and keeps waiting_child active', async () => {
+    const api = makeApi({
+      topicApi: {
+        getTopicMessages: vi.fn(async () => ({
+          items: [
+            { message_id: 'u1', sender_type: 'user', content: '按品类拆', quoted_topic_id: 'child-1' },
+            { message_id: 'a1', sender_type: 'assistant', task_id: 't-parent', status: 'waiting_child', resume_after_seq: 3 },
+          ],
+          total: 2,
+        })),
+        getTopic: vi.fn(async () => ({ current_task_id: 't-parent', current_task_status: 'waiting_child' })),
+      },
+      taskApi: {
+        deliverMessage: vi.fn(async () => ({ task_id: 't-new', task_status: 'waiting' })),
+        streamSdkEvents: vi.fn(async () => {}),
+        getTask: vi.fn(async () => ({ task_id: 't-parent', task_status: 'waiting_child' })),
+      },
+    })
+    const transport = createNl2SqlTransport(api, TOPIC, { getAgentId: () => 'agent_default' })
+    const loaded = await transport.loadConversation()
+    expect(loaded.messages[0].quotedTopicId).toBe('child-1')
+    expect(loaded.run).toMatchObject({ taskId: 't-parent', status: 'waiting_child' })
+
+    // Stream ending while task is still waiting_child must interrupt & reconnect, not finish
+    await expect(drain(transport.streamEvents({ taskId: 't-parent', afterId: 3 }))).rejects.toBeInstanceOf(StreamInterrupted)
+
+    await transport.sendMessage({ content: '11 月成本', targetAgentId: 'agent_finance' })
+    expect(api.taskApi.deliverMessage).toHaveBeenCalledWith(expect.objectContaining({
+      topic_id: TOPIC,
+      content: '11 月成本',
+      target_agent_id: 'agent_finance',
+    }))
+
+    await transport.sendMessage({ content: '按品类拆', quotedTopicId: 'child-1' })
+    expect(api.taskApi.deliverMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+      topic_id: TOPIC,
+      content: '按品类拆',
+      quoted_topic_id: 'child-1',
+    }))
+  })
 })

@@ -4,6 +4,7 @@ import {
   buildV2StateFromStoredBlocks,
   compareTopicsByRecency,
   extractErrorText,
+  groupTopicsForHistory,
   hydrateMessageFromApi,
   getMessageCopyText,
   isPlainEnterSubmit,
@@ -178,5 +179,27 @@ describe('chatMessage helpers', () => {
   it('falls back to default error copy when the error object is empty', () => {
     const v2 = buildV2StateFromStoredBlocks({ status: 'error', error: {} })
     expect(v2.errorText).toBe('会话执行失败')
+  })
+
+  it('groups sub-conversations under parents, deduplicates, sorts by max activity, and tags only children and legacy direct topics', () => {
+    const rows = groupTopicsForHistory([
+      normalizeTopic({ topic_id: 'main-old', title: '旧默认会话', agent_id: 'agent_default', updated_at: '2026-12-27T08:00:00Z' }),
+      normalizeTopic({ topic_id: 'direct-sales', title: '旧销售直聊', agent_id: 'agent_sales', agent: { agent_id: 'agent_sales', name: '销售问数' }, updated_at: '2026-12-28T07:00:00Z' }),
+      normalizeTopic({ topic_id: 'main-p3', title: '对比退货率和成本', agent_id: 'agent_default', updated_at: '2026-12-28T06:00:00Z' }),
+      normalizeTopic({ topic_id: 'child-fin', title: '11 月成本', agent_id: 'agent_finance', parent_topic_id: 'main-p3', agent: { agent_id: 'agent_finance', name: '财务问数' }, updated_at: '2026-12-28T06:30:00Z' }),
+      normalizeTopic({ topic_id: 'child-sales', title: '华东退货率', agent_id: 'agent_sales', parent_topic_id: 'main-p3', agent: { agent_id: 'agent_sales', name: '销售问数' }, updated_at: '2026-12-28T09:00:00Z' }),
+      // Duplicate child should be deduplicated
+      normalizeTopic({ topic_id: 'child-sales', title: '华东退货率', agent_id: 'agent_sales', parent_topic_id: 'main-p3', updated_at: '2026-12-28T09:00:00Z' }),
+    ])
+
+    // main-p3 floats to top because child-sales was updated at 09:00 (after P5 continuation);
+    // child-sales moves ahead of child-fin inside the group.
+    expect(rows.map((r) => ({ id: r.topic.topic_id, isChild: r.isChild, tag: r.agentTag }))).toEqual([
+      { id: 'main-p3', isChild: false, tag: '' },
+      { id: 'child-sales', isChild: true, tag: '销售问数 · 子会话' },
+      { id: 'child-fin', isChild: true, tag: '财务问数 · 子会话' },
+      { id: 'direct-sales', isChild: false, tag: '销售问数' },
+      { id: 'main-old', isChild: false, tag: '' },
+    ])
   })
 })

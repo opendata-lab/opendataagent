@@ -15,7 +15,12 @@ const runStatusFromEvent = (event, currentStatus) => {
   const type = String(event?.record_type || '')
   if (type === 'permission_request') return 'waiting_permission'
   if (type === 'question_request') return 'waiting_input'
-  if (type === 'permission_decision' || type === 'question_answer') return 'running'
+  if (type === 'permission_decision' || type === 'question_answer') {
+    return event?.data?.child_task_id ? 'waiting_child' : 'running'
+  }
+  if (type === 'delegation') {
+    return String(event?.data?.status || 'running') === 'running' ? 'waiting_child' : 'running'
+  }
   if (PROGRESS_RECORD_TYPES.has(type) && currentStatus !== 'running') return 'running'
   return ''
 }
@@ -383,7 +388,7 @@ export function useConversation({ transport, generation, emit, settings }) {
    * is still settling the previous run) resolves 'busy' without reporting an
    * error, so the message queue can try again shortly.
    */
-  async function send(content, { metadata, clearDraft = true, attachments = [], settings: callSettings, quietBusy = false, onAccepted } = {}) {
+  async function send(content, { metadata, clearDraft = true, attachments = [], settings: callSettings, targetAgentId, quotedTopicId, quietBusy = false, onAccepted } = {}) {
     const text = String(content ?? draft.value).trim()
     const files = Array.isArray(attachments) ? attachments.filter((file) => file?.relPath) : []
     if ((!text && !files.length) || !canSend.value) return false
@@ -394,6 +399,8 @@ export function useConversation({ transport, generation, emit, settings }) {
       const request = { content: text, metadata }
       if (files.length) request.attachments = files
       if (activeSettings && Object.keys(activeSettings).length) request.settings = { ...activeSettings }
+      if (targetAgentId) request.targetAgentId = String(targetAgentId).trim()
+      if (quotedTopicId) request.quotedTopicId = String(quotedTopicId).trim()
       const started = await transport.value.sendMessage(request)
       if (stale(at)) return false
       if (clearDraft) draft.value = ''
@@ -410,6 +417,7 @@ export function useConversation({ transport, generation, emit, settings }) {
           role: 'user',
           content: text,
           attachments: files,
+          ...(request.quotedTopicId ? { quotedTopicId: request.quotedTopicId } : {}),
           createdAt: new Date().toISOString(),
         },
         { ...openAssistant(started?.taskId), createdAt: new Date().toISOString() },

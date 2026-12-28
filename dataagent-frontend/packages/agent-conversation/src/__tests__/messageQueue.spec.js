@@ -351,4 +351,63 @@ describe('message queue', () => {
     expect(el.shadowRoot.querySelector('[part~="stop-button"]')).not.toBeNull()
     el.remove()
   })
+
+  it('keeps @ target and quote scoped per queued item and restores them on edit', async () => {
+    const { transport, end } = makeTransport()
+    const restoredQuotes = []
+    const el = mount(transport)
+    el.composerConfig = {
+      mentionAgents: [
+        { agent_id: 'agent_finance', name: '财务问数', description: '成本' },
+        { agent_id: 'agent_sales', name: '销售问数', description: '退货' },
+      ],
+    }
+    el.addEventListener('dataagent-restore-quote', (e) => restoredQuotes.push(e.detail.quotedTopic))
+    await settle()
+
+    // First turn running
+    await type(el, '首轮问题')
+    sendButton(el).click()
+    await settle()
+
+    // Enqueue item 1 with @财务问数
+    el.shadowRoot.querySelector('[data-action="mention"]').click()
+    await settle()
+    el.shadowRoot.querySelectorAll('.dac-mention-item')[0].dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
+    await settle()
+    await type(el, '11 月成本')
+    sendButton(el).click()
+    await settle()
+
+    // Enqueue item 2 plain (must NOT inherit @财务问数!)
+    await type(el, '上月退货率')
+    sendButton(el).click()
+    await settle()
+
+    expect(el.shadowRoot.querySelectorAll('.dac-queue-tag')).toHaveLength(1)
+    expect(el.shadowRoot.querySelector('.dac-queue-tag')?.textContent).toBe('@财务问数')
+
+    // Edit item 1 -> restores @财务问数 chip and content, then re-enqueue
+    el.shadowRoot.querySelectorAll('[part~="queue-edit"]')[0].click()
+    await settle()
+    expect(el.value).toBe('11 月成本')
+    expect(el.shadowRoot.querySelector('.dac-target-chip')?.textContent).toContain('@财务问数')
+    sendButton(el).click()
+    await settle()
+
+    // Finish t-1 -> item 2 ('上月退货率', now first) runs without targetAgentId, then item 1 runs with agent_finance
+    end('t-1', 'finished')
+    await settle()
+    expect(transport.sendMessage.mock.calls[1][0]).toMatchObject({ content: '上月退货率' })
+    expect(transport.sendMessage.mock.calls[1][0].targetAgentId).toBeUndefined()
+
+    end('t-2', 'finished')
+    await settle()
+    expect(transport.sendMessage.mock.calls[2][0]).toMatchObject({
+      content: '11 月成本',
+      targetAgentId: 'agent_finance',
+    })
+    expect(restoredQuotes).toEqual([])
+    el.remove()
+  })
 })

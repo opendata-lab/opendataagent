@@ -76,7 +76,7 @@ import { onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { dataagentApi } from '@/api/dataagent'
-import { conversationLocation } from '@/router/agentContext'
+import { adminTopicLocation } from '@/router/agentContext'
 import { formatDateTime, localDayRange } from '@/utils/time'
 
 const router = useRouter()
@@ -138,7 +138,7 @@ async function load() {
 }
 
 function openConversation(row) {
-  router.push(conversationLocation(row))
+  router.push(adminTopicLocation({ topic_id: row.topic_id, message_id: row.message_id }))
 }
 
 watch(() => [filters.agentId, filters.feedback, filters.range], () => {

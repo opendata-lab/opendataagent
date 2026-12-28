@@ -10,6 +10,7 @@ describe('topicStatusKind', () => {
   it('gives waiting_input and waiting_permission their own awaiting kinds', () => {
     expect(topicStatusKind('waiting_input')).toBe('awaiting')
     expect(topicStatusKind('waiting_permission')).toBe('awaiting_permission')
+    expect(topicStatusKind('waiting_child')).toBe('running')
     expect(topicStatusKind('waiting_other')).toBe('running')
   })
 
