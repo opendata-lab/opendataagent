@@ -162,7 +162,10 @@ export class Cell {
     const park = (kind: string, request_id: string, payload: Record<string, unknown>) => {
       if (parked) throw new Error("Interaction already pending");
       parked = { kind, request_id: `${init.run_id}:${request_id}`, payload };
-      return { content: [{ type: "text" as const, text: "Waiting for user; this execution segment has ended." }], details: { waiting: true } };
+      const text = kind === "delegate"
+        ? "Delegated to specialist; waiting for specialist result."
+        : "Waiting for user; this execution segment has ended.";
+      return { content: [{ type: "text" as const, text }], details: { waiting: true } };
     };
 
     try {
@@ -203,8 +206,32 @@ export class Cell {
       ];
       if (!interactive) interactionTools.length = 0;
       else if (init.allow_questions === false) interactionTools.splice(0, 1);
+      const delegationTools: ToolDefinition[] = init.delegation?.enabled
+        ? [{
+            name: "delegate_agent",
+            label: "delegate_agent",
+            description: "Delegate a domain or data task to an authorized specialist agent and wait for its summarized result.",
+            parameters: Type.Object({
+              target: Type.String({ minLength: 1 }),
+              task: Type.String({ minLength: 1 }),
+            }, { additionalProperties: false }),
+            execute: async (id, args) => {
+              const raw = args && typeof args === "object" && !Array.isArray(args) ? args as Record<string, unknown> : null;
+              const extraKeys = raw ? Object.keys(raw).filter((k) => k !== "target" && k !== "task") : [];
+              const target = raw ? String(raw.target ?? "").trim() : "";
+              const task = raw ? String(raw.task ?? "").trim() : "";
+              if (!raw || extraKeys.length > 0 || !target || !task) {
+                return { content: [{ type: "text" as const, text: "Invalid delegate_agent arguments: target and task are required with no extra fields." }], details: { invalid: true } };
+              }
+              if (typeof init.delegation?.remaining === "number" && init.delegation.remaining <= 0) {
+                return { content: [{ type: "text" as const, text: "本轮委派次数已达上限，请直接基于已有信息汇总并说明缺口。" }], details: { limit_reached: true } };
+              }
+              return park("delegate", id, { tool_call_id: id, target, task });
+            },
+          }]
+        : [];
       sdk = await createDataAgentSession(init, model, streamFn,
-        [...baseTools, ...interactionTools] as ToolDefinition[], mcp);
+        [...baseTools, ...interactionTools, ...delegationTools] as ToolDefinition[], mcp);
       await sdk.session.bindExtensions({});
       const agent = sdk.session.agent;
       const { beforeToolCall, afterToolCall } = agent;
@@ -342,7 +369,10 @@ export class Cell {
           if (decision?.block) return decision;
           if (parked) {
             normalizer.markNotExecuted(String(context.toolCall?.id ?? ""));
-            return { block: true, reason: "Not executed: waiting for user" };
+            const reason = parked.kind === "delegate"
+              ? "Not executed: waiting for specialist delegation"
+              : "Not executed: waiting for user";
+            return { block: true, reason };
           }
           if (segmentError) return { block: true, reason: segmentError };
           toolCalls += 1;

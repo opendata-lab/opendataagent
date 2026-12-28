@@ -68,7 +68,7 @@ def wait_http(url):
     raise TimeoutError(url)
 
 
-def start_backend():
+def start_backend(*, extra_env=None):
     global backend
     env=os.environ.copy()
     env.pop('DATAAGENT_CONFIG',None)
@@ -80,11 +80,12 @@ def start_backend():
         DATAAGENT_NODE_BIN=os.environ.get('DATAAGENT_NODE_BIN',str(Path.home()/'.nvm/versions/node/v22.22.0/bin/node')),
         AGENT_TIMEOUT_SECONDS='60',AGENT_BASH_TIMEOUT_SECONDS='2',DATAAGENT_RUN_IDLE_TIMEOUT_SECONDS='5',
         SCHEDULE_SCAN_INTERVAL_SECONDS='5')
+    if extra_env: env.update(extra_env)
     backend=spawn('backend',[sys.executable,'-m','uvicorn','main:app','--host','127.0.0.1','--port',PORT],env)
     wait_http(BASE+API+'/health')
     subprocess.run(
         [sys.executable,'-m','core.accounts','create-user','--username',SMOKE_USER,'--password',SMOKE_PASS,'--admin'],
-        cwd=BACKEND,env=env,check=True,
+        cwd=BACKEND,env=env,check=False,
     )
     request('POST',API+'/auth/login',json={'username':SMOKE_USER,'password':SMOKE_PASS})
 
@@ -317,6 +318,226 @@ def main():
     assert marked['is_read'] is True and marked['read_at'],marked
     print('PASS scheduled tasks: current_topic and new_topic modes fired, logged, persisted, and marked read',flush=True)
 
+    run_main_assistant_smoke()
+
+
+extra_agents=[]
+saved_widget_sites=None
+saved_default_remote_mcp=None
+
+
+def run_main_assistant_smoke():
+    """PR A offline HTTP smoke: P1-P4, P6 across 4 channels, Remote MCP, and scheduled card approval."""
+    global saved_widget_sites, saved_default_remote_mcp
+    stop(backend)
+    start_backend(extra_env={'TASK_MAX_CONCURRENCY':'1'})
+    queries_log=LOGS/'queries.json'
+
+    def make_specialist(name,desc,visibility='all'):
+        d=request('POST',AGENTS+'/agents',json={
+            'name':name+' '+SUFFIX,'description':desc,'mcp_server_ids':[MCP],'visibility':{'mode':visibility}})
+        request('POST',AGENTS+f"/agents/{d['agent_id']}/publish",json={'expected_revision':d['revision']})
+        extra_agents.append(d['agent_id'])
+        return d['agent_id'], name+' '+SUFFIX
+
+    sales_id,sales_name=make_specialist('销售问数','负责销售与退货率查询','selected')
+    finance_id,finance_name=make_specialist('财务问数','负责财务成本与利润查询','selected')
+    odw_id,odw_name=make_specialist('ODW开发','负责工作流查询与任务创建','selected')
+
+    # Enable widget site and remote MCP on agent_default (restored in cleanup).
+    cur_settings=request('GET',ADMIN+'/settings')
+    saved_widget_sites=cur_settings.get('widget_allowed_sites') or []
+    widget_site='smoke-site-'+SUFFIX
+    request('PUT',ADMIN+'/settings',json={'widget_allowed_sites':[*saved_widget_sites,{'website_id':widget_site,'allowed_origins':['http://127.0.0.1:'+PORT]}]})
+    default_prof=request('GET',AGENTS+'/agents/agent_default')
+    saved_default_remote_mcp=bool(default_prof.get('remote_mcp_enabled'))
+    request('PUT',AGENTS+'/agents/agent_default/remote-mcp',json={'enabled':True})
+
+    # 1) Direct QA on agent_default -> zero child topics.
+    t_direct=request('POST',API+'/topics',json={'title':'MA:direct','agent_id':'agent_default'})['topic_id']
+    topics.append(t_direct)
+    sub=request('POST',API+'/tasks/deliver-message',json={'topic_id':t_direct,'content':'SMOKE:MA_DIRECT 如何计算环比','provider_id':PROVIDER,'model':'smoke'})
+    assert_finished(sub['task_id'],'环比')
+    assert not any(r['record_type']=='delegation' for r in records(sub['task_id']))
+
+    # 2) P1: unspecified routing to 销售问数, query history shows specialist account.
+    q_before=len(json.loads(queries_log.read_text())) if queries_log.exists() else 0
+    t_p1=request('POST',API+'/topics',json={'title':'MA:P1','agent_id':'agent_default'})['topic_id']
+    topics.append(t_p1)
+    sub_p1=request('POST',API+'/tasks/deliver-message',json={'topic_id':t_p1,'content':'SMOKE:MA_P1 上月华东退货率','provider_id':PROVIDER,'model':'smoke'})
+    assert_finished(sub_p1['task_id'],'销售问数')
+    p1_delegs=[r['data'] for r in records(sub_p1['task_id']) if r['record_type']=='delegation']
+    assert p1_delegs and p1_delegs[-1]['agent_id']==sales_id and p1_delegs[-1]['status']=='finished',p1_delegs
+    topics.append(p1_delegs[0]['child_topic_id'])
+    q_after=json.loads(queries_log.read_text())[q_before:]
+    assert any(entry['agent_id']==sales_id and entry['user']==SMOKE_USER for entry in q_after),q_after
+
+    # 3) P2: @财务问数 runs only 财务问数, next plain question routes to 销售问数.
+    t_p2=request('POST',API+'/topics',json={'title':'MA:P2','agent_id':'agent_default'})['topic_id']
+    topics.append(t_p2)
+    sub_p2a=request('POST',API+'/tasks/deliver-message',json={
+        'topic_id':t_p2,'content':f'@{finance_name} SMOKE:MA_P2 11 月成本是多少','provider_id':PROVIDER,'model':'smoke'})
+    assert_finished(sub_p2a['task_id'],'财务问数')
+    p2a_delegs=[r['data'] for r in records(sub_p2a['task_id']) if r['record_type']=='delegation']
+    assert {d['agent_id'] for d in p2a_delegs}=={finance_id},p2a_delegs
+    topics.append(p2a_delegs[0]['child_topic_id'])
+    sub_p2b=request('POST',API+'/tasks/deliver-message',json={'topic_id':t_p2,'content':'SMOKE:MA_P1 上月华东退货率','provider_id':PROVIDER,'model':'smoke'})
+    assert_finished(sub_p2b['task_id'],'销售问数')
+    p2b_delegs=[r['data'] for r in records(sub_p2b['task_id']) if r['record_type']=='delegation']
+    assert {d['agent_id'] for d in p2b_delegs}=={sales_id},p2b_delegs
+    topics.append(p2b_delegs[0]['child_topic_id'])
+
+    # 4) P3: dual-specialist sequential execution under TASK_MAX_CONCURRENCY=1 with parent SSE across waiting_child.
+    t_p3=request('POST',API+'/topics',json={'title':'MA:P3','agent_id':'agent_default'})['topic_id']
+    topics.append(t_p3)
+    sub_p3=request('POST',API+'/tasks/deliver-message',json={'topic_id':t_p3,'content':'SMOKE:MA_P3 对比华东退货率和 11 月成本','provider_id':PROVIDER,'model':'smoke'})
+    with client.stream('GET',API+f"/tasks/{sub_p3['task_id']}/sdk-events/stream",timeout=45) as stream:
+        stream.raise_for_status()
+        p3_events=[json.loads(line[6:]) for line in stream.iter_lines() if line.startswith('data: ')]
+    assert any(e.get('event_type')=='run.completed' for e in p3_events)
+    p3_delegs=[e['data'] for e in p3_events if e.get('record_type')=='delegation']
+    seen_order=[]
+    for d in p3_delegs:
+        if d['child_task_id'] not in seen_order: seen_order.append(d['child_task_id'])
+    assert len(seen_order)==2,p3_delegs
+    first_agent=next(d['agent_id'] for d in p3_delegs if d['child_task_id']==seen_order[0])
+    second_agent=next(d['agent_id'] for d in p3_delegs if d['child_task_id']==seen_order[1])
+    assert (first_agent,second_agent)==(sales_id,finance_id),(first_agent,second_agent)
+    for d in p3_delegs:
+        if d['child_topic_id'] not in topics: topics.append(d['child_topic_id'])
+    p3_msg=request('GET',API+f"/tasks/{sub_p3['task_id']}/message")
+    assert '销售问数' in p3_msg['content'] and '财务问数' in p3_msg['content'],p3_msg
+    print('PASS main-assistant P1/P2/P3: direct QA, sales identity, @specify, and 1-slot dual specialist',flush=True)
+
+    # 5) P4: ODW write approval projected to parent, survives restart, duplicate approve writes once.
+    before_w=write_count()
+    t_p4=request('POST',API+'/topics',json={'title':'MA:P4','agent_id':'agent_default'})['topic_id']
+    topics.append(t_p4)
+    sub_p4=request('POST',API+'/tasks/deliver-message',json={'topic_id':t_p4,'content':'SMOKE:MA_P4 请 ODW开发 创建一个任务','provider_id':PROVIDER,'model':'smoke'})
+    until=time.monotonic()+30
+    parent_card=None
+    while time.monotonic()<until:
+        cards=[r['data'] for r in records(sub_p4['task_id']) if r['record_type']=='permission_request']
+        if cards: parent_card=cards[-1]; break
+        time.sleep(.15)
+    assert parent_card and parent_card.get('child_task_id'),parent_card
+    assert request('GET',API+f"/tasks/{sub_p4['task_id']}")['task_status']=='waiting_child'
+    assert write_count()==before_w
+    topics.append(parent_card['child_topic_id'])
+    stop(backend); start_backend(extra_env={'TASK_MAX_CONCURRENCY':'1'})
+    reply={'request_id':parent_card['request_id'],'decision':'allow'}
+    request('POST',API+f"/tasks/{parent_card['child_task_id']}/permission-decision",json=reply)
+    request('POST',API+f"/tasks/{parent_card['child_task_id']}/permission-decision",json=reply)
+    assert_finished(sub_p4['task_id'],'ODW开发')
+    assert write_count()==before_w+1
+    print('PASS main-assistant P4: projected card, restart, single write, parent summary',flush=True)
+
+    # 6) Task 1.8 Remote MCP: read succeeds, write requiring approval is skipped, 0 approval cards.
+    tok=request('POST',AGENTS+'/mcp-tokens',headers={'Origin':BASE},json={'name':'ma-smoke'})['token']
+    before_mcp_w=write_count()
+    mcp_headers={'Authorization':'Bearer '+tok,'Accept':'application/json, text/event-stream'}
+    mcp_resp=client.post('/api/v1/remote-agents/agent_default/mcp',headers=mcp_headers,json={
+        'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':'ask','arguments':{
+            'question':'SMOKE:MA_REMOTE_RW 查工作流并创建任务','request_key':'ma-remote-'+SUFFIX}}})
+    assert mcp_resp.status_code==200,mcp_resp.text
+    mcp_payload=[json.loads(line[6:]) for line in mcp_resp.text.splitlines() if line.startswith('data: ')][-1]['result']
+    sc=mcp_payload['structuredContent']
+    while sc.get('status')=='in_progress':
+        time.sleep(.5)
+        gr=client.post('/api/v1/remote-agents/agent_default/mcp',headers=mcp_headers,json={
+            'jsonrpc':'2.0','id':2,'method':'tools/call','params':{'name':'get_run','arguments':{'run_id':sc['run_id']}}})
+        sc=[json.loads(line[6:]) for line in gr.text.splitlines() if line.startswith('data: ')][-1]['result']['structuredContent']
+    assert sc['status']=='answered' and '跳过' in sc['answer'],sc
+    assert write_count()==before_mcp_w
+    topics.append(sc['thread_id'])
+    print('PASS main-assistant 1.8: remote MCP read succeeded and write skipped with zero writes',flush=True)
+
+    # 7) Task 1.9 Scheduled task on agent_default: child approval syncs parent schedule log -> approve -> completed.
+    before_sch_w=write_count()
+    t_sch=request('POST',API+'/topics',json={'title':'MA:Sched','agent_id':'agent_default'})['topic_id']
+    topics.append(t_sch)
+    sch_ma=request('POST',API+'/message-schedule',json={
+        'topic_id':t_sch,'name':'MA sched '+SUFFIX,'message_type':'text',
+        'message_content':'SMOKE:MA_P4 定时创建任务','cron_expr':'* * * * *','timezone':'UTC','run_mode':'current_topic','enabled':True})
+    schedules.append(sch_ma['schedule_id'])
+    until=time.monotonic()+95
+    waiting_log=None
+    while time.monotonic()<until:
+        logs=request('POST',API+f"/message-schedule/{sch_ma['schedule_id']}/logs",json={'page':1,'page_size':10})['list']
+        if logs and logs[0]['status']=='waiting_permission':
+            waiting_log=logs[0]; break
+        time.sleep(1)
+    request('PUT',API+f"/message-schedule/{sch_ma['schedule_id']}",json={
+        'topic_id':t_sch,'name':sch_ma['name'],'message_type':'text',
+        'message_content':'SMOKE:MA_P4 定时创建任务','cron_expr':'* * * * *','timezone':'UTC','run_mode':'current_topic','enabled':False})
+    assert waiting_log and waiting_log['topic_id']==t_sch and waiting_log['task_id'],waiting_log
+    assert write_count()==before_sch_w
+    sch_card=card(waiting_log['task_id'],'permission_request')
+    topics.append(sch_card['child_topic_id'])
+    request('POST',API+f"/tasks/{sch_card['child_task_id']}/permission-decision",json={'request_id':sch_card['request_id'],'decision':'allow'})
+    assert_finished(waiting_log['task_id'],'ODW开发')
+    assert write_count()==before_sch_w+1
+    done_logs=request('POST',API+f"/message-schedule/{sch_ma['schedule_id']}/logs",json={'page':1,'page_size':10})['list']
+    assert done_logs[0]['status']=='completed',done_logs
+    print('PASS main-assistant 1.9: scheduled delegation card synced to parent log, approved once, completed',flush=True)
+
+    # 8) P6: limited user without 财务问数 rejected across Web, Widget, Remote MCP, and Schedule.
+    limited_user='smoke_lim_'+SUFFIX
+    limited_pass='LimPass!'+SUFFIX
+    created_u=request('POST',AGENTS+'/users',json={'username':limited_user,'display_name':'Limited','role_keys':['user']})
+    request('POST',AGENTS+f"/users/{created_u['id']}/reset-password")
+    request('PUT',AGENTS+f'/agents/{sales_id}/grants',json={'user_ids':[created_u['id']],'role_ids':[]})
+    lim_client=httpx.Client(base_url=BASE,timeout=20)
+    lim_client.post(API+'/auth/login',json={'username':limited_user,'password':SMOKE_PASS}).raise_for_status()
+    t_lim=lim_client.post(API+'/topics',json={'title':'MA:P6','agent_id':'agent_default'}).json()['topic_id']
+    # Web structured target & @mention -> 400 没有可用的助手.
+    r1=lim_client.post(API+'/tasks/deliver-message',json={'topic_id':t_lim,'content':'11月成本','target_agent_id':finance_id})
+    assert r1.status_code==400 and '没有可用的助手' in r1.text,(r1.status_code,r1.text)
+    r2=lim_client.post(API+'/tasks/deliver-message',json={'topic_id':t_lim,'content':f'@{finance_name} 11月成本'})
+    assert r2.status_code==400 and '没有可用的助手' in r2.text,(r2.status_code,r2.text)
+    # Web model-forged target -> error 没有可用的助手, zero delegation records.
+    r3=lim_client.post(API+'/tasks/deliver-message',json={'topic_id':t_lim,'content':f'SMOKE:MA_P6_FORGE FORGE:{finance_id}','provider_id':PROVIDER,'model':'smoke'}).json()
+    res3,_=wait_task(r3['task_id']) if False else (None,None)
+    until=time.monotonic()+30
+    while time.monotonic()<until:
+        res3=lim_client.get(API+f"/tasks/{r3['task_id']}").json()
+        if res3['task_status'] in {'finished','error','suspended'}: break
+        time.sleep(.1)
+    assert res3['task_status']=='error' and '没有可用的助手' in str(res3.get('error')),res3
+    # Widget model-forged target.
+    w_headers={'X-DataAgent-Client':'widget','X-DataAgent-Website-Id':widget_site,'X-DataAgent-User-Id':limited_user}
+    w_client=httpx.Client(base_url=BASE,timeout=20,headers=w_headers)
+    t_w=w_client.post(API+'/topics',json={'title':'MA:P6:W','agent_id':'agent_default'}).json()['topic_id']
+    rw=w_client.post(API+'/tasks/deliver-message',json={'topic_id':t_w,'content':f'SMOKE:MA_P6_FORGE FORGE:{finance_id}','provider_id':PROVIDER,'model':'smoke'}).json()
+    until=time.monotonic()+30
+    while time.monotonic()<until:
+        resw=w_client.get(API+f"/tasks/{rw['task_id']}").json()
+        if resw['task_status'] in {'finished','error','suspended'}: break
+        time.sleep(.1)
+    assert resw['task_status']=='error' and '没有可用的助手' in str(resw.get('error')),resw
+    # Remote MCP model-forged target.
+    lim_tok=lim_client.post(AGENTS+'/mcp-tokens',headers={'Origin':BASE},json={'name':'lim-p6'}).json()['token']
+    rmcp=lim_client.post('/api/v1/remote-agents/agent_default/mcp',headers={'Authorization':'Bearer '+lim_tok,'Accept':'application/json, text/event-stream'},json={
+        'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':'ask','arguments':{
+            'question':f'SMOKE:MA_P6_FORGE FORGE:{finance_id}','request_key':'lim-p6-'+SUFFIX}}})
+    rmcp_sc=[json.loads(line[6:]) for line in rmcp.text.splitlines() if line.startswith('data: ')][-1]['result']['structuredContent']
+    assert rmcp_sc['status']=='failed' and '没有可用的助手' in str(rmcp_sc.get('error')),rmcp_sc
+    # Schedule model-forged target.
+    sch_lim=lim_client.post(API+'/message-schedule',json={
+        'topic_id':t_lim,'name':'Lim P6 '+SUFFIX,'message_type':'text',
+        'message_content':f'SMOKE:MA_P6_FORGE FORGE:{finance_id}','cron_expr':'* * * * *','timezone':'UTC','run_mode':'current_topic','enabled':True}).json()
+    until=time.monotonic()+95
+    lim_log=None
+    while time.monotonic()<until:
+        logs=lim_client.post(API+f"/message-schedule/{sch_lim['schedule_id']}/logs",json={'page':1,'page_size':10}).json()['list']
+        if logs and logs[0]['status']=='failed': lim_log=logs[0]; break
+        time.sleep(1)
+    lim_client.delete(API+f"/message-schedule/{sch_lim['schedule_id']}")
+    assert lim_log and '没有可用的助手' in str(lim_log.get('error_message')),lim_log
+    for tid in (t_lim,t_w,rmcp_sc.get('thread_id')):
+        if tid: lim_client.delete(API+f'/topics/{tid}')
+    print('PASS main-assistant P6: unauthorized target rejected across Web, Widget, Remote MCP, and Schedule',flush=True)
+
 
 if __name__=='__main__':
     try:
@@ -332,7 +553,13 @@ if __name__=='__main__':
             if saved_default_provider:
                 try: request('PUT',ADMIN+'/settings',json={'provider_id':saved_default_provider[0],'model':saved_default_provider[1]})
                 except Exception as error: print('restore default provider:',error,file=sys.stderr)
-            for path in ([AGENTS+f'/agents/{agent_id}'] if agent_id else [])+[AGENTS+'/mcp/servers/'+MCP,ADMIN+'/providers/'+PROVIDER]:
+            if saved_widget_sites is not None:
+                try: request('PUT',ADMIN+'/settings',json={'widget_allowed_sites':saved_widget_sites})
+                except Exception: pass
+            if saved_default_remote_mcp is not None:
+                try: request('PUT',AGENTS+'/agents/agent_default/remote-mcp',json={'enabled':saved_default_remote_mcp})
+                except Exception: pass
+            for path in ([AGENTS+f'/agents/{a}' for a in extra_agents]+([AGENTS+f'/agents/{agent_id}'] if agent_id else [])+[AGENTS+'/mcp/servers/'+MCP,ADMIN+'/providers/'+PROVIDER]):
                 try: request('DELETE',path)
                 except Exception: pass
         for process in reversed(processes): stop(process)

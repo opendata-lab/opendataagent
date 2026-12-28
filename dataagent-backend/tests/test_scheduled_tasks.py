@@ -645,3 +645,73 @@ def test_migration_000053_links_from_000052():
     spec.loader.exec_module(mod)
     assert mod.revision == "20261213_000053"
     assert mod.down_revision == "20261213_000052"
+
+
+def test_commit_session_segment_syncs_child_card_status_to_parent_schedule_log():
+    executed: list[tuple[str, tuple]] = []
+
+    class _FakeCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params=()):
+            executed.append((sql.strip(), params))
+            self._last_sql = sql
+            self._last_params = params
+
+        def fetchone(self):
+            if "SELECT parent_task_id" in self._last_sql:
+                return {"parent_task_id": "task_parent"}
+            if "FROM da_agent_task" in self._last_sql and self._last_params == ("task_parent",):
+                return {
+                    "topic_id": "topic_parent",
+                    "task_status": "waiting_child",
+                    "cancel_requested_at": None,
+                    "routing_json": '{"active_delegation":{"child_task_id":"task_child"}}',
+                }
+            if "FROM da_agent_task" in self._last_sql:
+                return {
+                    "topic_id": "topic_child",
+                    "task_status": "running",
+                    "cancel_requested_at": None,
+                    "agent_id": "agent_odw",
+                    "agent_snapshot_json": '{"agent_id":"agent_odw","name":"ODW开发"}',
+                    "routing_json": None,
+                }
+            return {"version": 0}
+
+    class _FakeConn:
+        def cursor(self):
+            return _FakeCursor()
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    class _Store(SessionCheckpointStore):
+        def _schema_name(self):
+            return "dataagent"
+
+        def _connect(self, database=None):
+            return _FakeConn()
+
+    _Store().commit_session_segment(
+        task_id="task_child",
+        checkpoint={"header": {}, "entries": [], "leaf_id": None},
+        expected_version=0,
+        state={},
+        card={"record_type": "permission_request", "data": {"request_id": "req_child_1", "tool_name": "create_task"}},
+    )
+    schedule_updates = [params for sql, params in executed if "UPDATE da_agent_message_schedule_log" in sql]
+    assert ("waiting_permission", "task_parent") in schedule_updates
+    projected_inserts = [params for sql, params in executed if "INSERT INTO da_agent_sdk_record" in sql and params[1] == "task_parent"]
+    assert len(projected_inserts) == 1
+    assert '"child_task_id": "task_child"' in projected_inserts[0][3]

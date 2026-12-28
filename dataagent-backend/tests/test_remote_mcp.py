@@ -856,3 +856,58 @@ def test_cancel_run_on_terminal_task_returns_terminal_status_without_error(store
     assert result.structuredContent == observed.structuredContent
     assert store.fake.cancel_requests == []
     assert store.coordinator.cancelled == []
+
+
+def test_waiting_child_long_poll_keeps_parent_run_id_and_cancels_or_finishes_cleanly(store, monkeypatch):
+    monkeypatch.setattr(remote_mcp, "WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(remote_mcp, "WAIT_POLL_SECONDS", 0.01)
+    store.fake.tasks["task-parent"] = {
+        "task_id": "task-parent", "topic_id": "t-alice", "prompt": "查工作流并创建任务",
+        "request_key": "k-parent", "task_status": "waiting_child", "agent_id": "a1",
+    }
+
+    # While waiting_child, get_run returns in_progress with the same parent run_id.
+    waiting = asyncio.run(remote_mcp.get_run("task-parent", ctx=store.ctx))
+    assert waiting.isError is False
+    assert waiting.structuredContent["status"] == "in_progress"
+    assert waiting.structuredContent["run_id"] == "task-parent"
+    assert waiting.structuredContent["thread_id"] == "t-alice"
+    assert waiting.structuredContent["retry_after_ms"] == 2000
+
+    # Once parent finishes summarizing, the same parent run_id returns answered.
+    store.fake.tasks["task-parent"]["task_status"] = "finished"
+    monkeypatch.setattr(
+        store.fake,
+        "list_topic_messages_page",
+        lambda **_kw: {
+            "total": 1,
+            "items": [{
+                "message_id": "m-parent", "task_id": "task-parent", "sender_type": "assistant",
+                "content": "已查询工作流，创建任务需要确认已跳过未执行。", "attachments": [],
+            }],
+        },
+    )
+    done = asyncio.run(remote_mcp.get_run("task-parent", ctx=store.ctx))
+    assert done.isError is False
+    assert done.structuredContent["status"] == "answered"
+    assert "跳过" in done.structuredContent["answer"]
+
+    # Unauthorized delegation error surfaces "没有可用的助手".
+    store.fake.tasks["task-denied"] = {
+        "task_id": "task-denied", "topic_id": "t-alice", "prompt": "查财务",
+        "request_key": "k-denied", "task_status": "error", "agent_id": "a1",
+        "error": {"code": "agent_access_denied", "message": "没有可用的助手"},
+    }
+    denied = asyncio.run(remote_mcp.get_run("task-denied", ctx=store.ctx))
+    assert denied.structuredContent["status"] == "failed"
+    assert denied.structuredContent["error"]["code"] == "agent_access_denied"
+    assert denied.structuredContent["error"]["message"] == "没有可用的助手"
+
+    # Direct ask against a child topic is rejected.
+    store.fake.topics["t-child"] = {
+        "topic_id": "t-child", "agent_id": "a1", "user_id": 10, "title": "child",
+        "source": "remote", "parent_topic_id": "t-alice", "current_task_status": "finished",
+    }
+    direct_child = asyncio.run(remote_mcp.ask("绕过主会话", "req-child-1234", thread_id="t-child", ctx=store.ctx))
+    assert direct_child.isError is True
+    assert direct_child.structuredContent["error"]["code"] == "request_failed"
