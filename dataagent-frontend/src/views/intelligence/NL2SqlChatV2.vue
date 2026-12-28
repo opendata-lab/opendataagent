@@ -58,7 +58,25 @@
       </div>
 
       <div class="v2-sidebar-toolbar">
-        <input v-model="searchKeyword" class="v2-search-input" type="text" aria-label="搜索会话" placeholder="搜索会话">
+        <button
+          type="button"
+          class="v2-search-trigger"
+          data-testid="sidebar-search-btn"
+          @click="openSearchModal"
+        >
+          <span class="v2-search-trigger-left">
+            <svg class="v2-search-trigger-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="14" height="14" aria-hidden="true">
+              <circle cx="11" cy="11" r="8" />
+              <line x1="21" y1="21" x2="16.65" y2="16.65" />
+            </svg>
+            <span>搜索会话</span>
+          </span>
+          <kbd class="v2-search-kbd">{{ searchShortcutLabel }}</kbd>
+        </button>
+      </div>
+
+      <div class="v2-session-section-head">
+        <span class="v2-session-section-title">最近</span>
         <el-popover
           v-model:visible="filterPopoverVisible"
           placement="bottom-end"
@@ -73,7 +91,7 @@
               :class="{ active: hasActiveFilters }"
               title="筛选与排序"
             >
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="15" height="15"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" /></svg>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="14" height="14"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" /></svg>
             </button>
           </template>
           <div class="v2-filter-panel">
@@ -282,6 +300,14 @@
       :share-api="api.shareApi"
       :has-active-run="isStreaming"
     />
+    <TopicSearchModal
+      v-model="searchModalOpen"
+      :agent-id="agentSelectValue"
+      :agent-name="currentAgentName"
+      :recent-topics="searchRecentTopics"
+      :search-topics="searchOwnTopics"
+      @select="handleSearchSelect"
+    />
 
     <!-- Right-side conversation artifact panel -->
     <aside v-if="artifactsPanelOpen && activeTopicId" class="v2-artifacts-panel" aria-label="会话文件">
@@ -357,7 +383,7 @@
 </template>
 
 <script setup>
-import { computed, h, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { computed, h, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { MoreFilled } from '@element-plus/icons-vue'
@@ -375,6 +401,7 @@ import { extractLinkedWorkspacePaths, filterDeliverableFiles } from './deliverab
 import AgentSelector from './AgentSelector.vue'
 import ChatMcpConfigDialog from './ChatMcpConfigDialog.vue'
 import ScheduleFormDialog from './ScheduleFormDialog.vue'
+import TopicSearchModal from './TopicSearchModal.vue'
 import TopicShareDialog from './TopicShareDialog.vue'
 import { buildCommands } from '@opendataagent/agent-conversation'
 
@@ -409,17 +436,22 @@ const transitioningAgentId = ref('')
 const initializedAgentId = ref('')
 // Session permission mode (latest selection). Default per design: 'default'.
 const permissionMode = ref('default')
-const searchKeyword = ref('')
 const topics = ref([])
 const activeTopicId = ref('')
 const mcpConfigOpen = ref(false)
 const scheduleDialogOpen = ref(false)
 const shareDialogOpen = ref(false)
+const searchModalOpen = ref(false)
+const adminOwnRecentTopics = ref([])
 const digestingTopic = ref(false)
 const activeTaskId = ref('')
 const isStreaming = computed(() => Boolean(activeTaskId.value))
 const conversationRef = ref(null)
 const pendingMessageId = ref('')
+const pendingFocusQuery = ref('')
+
+const isMacPlatform = typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent || '')
+const searchShortcutLabel = isMacPlatform ? '⌘K' : 'Ctrl K'
 
 const usesAdminList = computed(() => authStore.isAdmin)
 const canDigestCurrentTopic = computed(() => Boolean(
@@ -470,11 +502,12 @@ const STATUS_FILTER_KIND = {
   finished: '',
 }
 
+const searchRecentTopics = computed(() => (
+  usesAdminList.value ? adminOwnRecentTopics.value : topics.value
+))
+
 const filteredTopics = computed(() => {
-  const kw = searchKeyword.value.trim().toLowerCase()
-  let list = kw
-    ? topics.value.filter((t) => (t.title || '').toLowerCase().includes(kw))
-    : topics.value.slice()
+  let list = topics.value.slice()
 
   if (filterSource.value) list = list.filter((t) => (t.source || 'web') === filterSource.value)
 
@@ -668,10 +701,59 @@ async function handleChatAction(command) {
   }
 }
 
-function focusMessage(messageId) {
+function focusMessage(messageId, query = '') {
   const normalizedMessageId = normalizeQueryValue(messageId)
   if (!normalizedMessageId) return
-  nextTick(() => conversationRef.value?.focusMessage?.(normalizedMessageId))
+  nextTick(() => (
+    query
+      ? conversationRef.value?.focusMessage?.(normalizedMessageId, { query })
+      : conversationRef.value?.focusMessage?.(normalizedMessageId)
+  ))
+}
+
+async function openSearchModal() {
+  if (!hasWorkspace.value) return
+  searchModalOpen.value = true
+  const agentId = currentAgentFilterId()
+  if (usesAdminList.value && agentId) {
+    try {
+      const data = await topicApi.listTopics({ agent_id: agentId })
+      if (agentId !== currentAgentFilterId()) return
+      const raw = Array.isArray(data?.list) ? data.list : (Array.isArray(data) ? data : [])
+      adminOwnRecentTopics.value = raw.map(normalizeTopic).filter((t) => t.topic_id)
+    } catch {
+      adminOwnRecentTopics.value = []
+    }
+  }
+}
+
+function searchOwnTopics(params) {
+  return topicApi.searchTopics(params)
+}
+
+let suppressRouteFocusId = ''
+
+async function handleSearchSelect({ topicId, messageId, query }) {
+  const normalizedTopicId = normalizeQueryValue(topicId)
+  const normalizedMessageId = normalizeQueryValue(messageId)
+  if (!normalizedTopicId) return
+  if (normalizedTopicId === activeTopicId.value) {
+    suppressRouteFocusId = normalizedMessageId
+    replaceRouteTopic(normalizedTopicId, normalizedMessageId)
+    if (normalizedMessageId) focusMessage(normalizedMessageId, query)
+    return
+  }
+  suppressRouteFocusId = normalizedMessageId
+  await selectTopic(normalizedTopicId, { messageId: normalizedMessageId, query })
+  replaceRouteTopic(normalizedTopicId, normalizedMessageId)
+}
+
+function handleGlobalSearchShortcut(event) {
+  if (!hasWorkspace.value) return
+  if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && String(event.key || '').toLowerCase() === 'k') {
+    event.preventDefault()
+    void openSearchModal()
+  }
 }
 
 // ── Data loading ───────────────────────────────────────────────────────────
@@ -808,7 +890,7 @@ function resetActiveConversationView() {
   activeTopicId.value = ''
   activeTaskId.value = ''
   pendingMessageId.value = ''
-  searchKeyword.value = ''
+  pendingFocusQuery.value = ''
   closeArtifactPreview()
 }
 
@@ -910,6 +992,7 @@ async function selectTopic(topicId, options = {}) {
   const normalizedTopicId = normalizeQueryValue(topicId)
   if (!normalizedTopicId) return
   pendingMessageId.value = normalizeQueryValue(options.messageId)
+  pendingFocusQuery.value = String(options.query || '').trim()
   activeTaskId.value = ''
   activeTopicId.value = normalizedTopicId
   await ensureTopicListed(normalizedTopicId)
@@ -1147,8 +1230,10 @@ function handleConversationError(event) {
 function handleConversationReady() {
   if (!pendingMessageId.value) return
   const messageId = pendingMessageId.value
+  const query = pendingFocusQuery.value
   pendingMessageId.value = ''
-  focusMessage(messageId)
+  pendingFocusQuery.value = ''
+  focusMessage(messageId, query)
 }
 
 const ARTIFACTS_PREF_KEY = 'nl2sql.artifactsPanelOpen'
@@ -1324,11 +1409,20 @@ watch(activeTopicId, () => {
 
 // ── Lifecycle ─────────────────────────────────────────────────────────────
 onMounted(async () => {
+  window.addEventListener('keydown', handleGlobalSearchShortcut)
   await loadAgents()
   if (agentSelectValue.value) await initializeWorkspace(agentSelectValue.value)
 })
 
-watch(agentSelectValue, () => { mcpConfigOpen.value = false })
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', handleGlobalSearchShortcut)
+})
+
+watch(agentSelectValue, () => {
+  mcpConfigOpen.value = false
+  searchModalOpen.value = false
+  adminOwnRecentTopics.value = []
+})
 
 watch(() => route.query.agent_id, async (rawAgentId) => {
   if (agentLoading.value) return
@@ -1374,7 +1468,14 @@ watch(
     // Nothing to clear when there is no target: the element highlights the
     // message briefly and lets the highlight expire on its own, so the shell
     // no longer tracks which message it pointed at.
-    if (normalizedMessageId) focusMessage(normalizedMessageId)
+    if (normalizedMessageId) {
+      if (suppressRouteFocusId === normalizedMessageId) {
+        suppressRouteFocusId = ''
+        return
+      }
+      if (pendingMessageId.value === normalizedMessageId) return
+      focusMessage(normalizedMessageId)
+    }
   }
 )
 </script>
@@ -1653,27 +1754,71 @@ watch(
 
 .v2-btn-new:hover { background: var(--odw-primary-light); }
 
-/* ── Source tabs + filter ────────────────────────────────────────────────── */
+/* ── Search trigger + recent heading + filter ────────────────────────────── */
 .v2-sidebar-toolbar {
   display: flex;
   align-items: center;
+  padding: 0 8px 10px;
+}
+
+.v2-search-trigger {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
-  padding: 0 8px 12px;
-}
-
-.v2-sidebar-toolbar .v2-search-input {
-  flex: 1;
-  min-width: 0;
   box-sizing: border-box;
-  padding: 6px 10px;
+  padding: 7px 10px;
   border: 1px solid #dbe3ef;
-  border-radius: 6px;
+  border-radius: 8px;
+  background: #f8fafc;
+  color: #64748b;
   font-size: 13px;
-  outline: none;
-  background: #f9fafc;
+  cursor: pointer;
+  transition: border-color var(--odw-transition), background var(--odw-transition), color var(--odw-transition);
 }
 
-.v2-sidebar-toolbar .v2-search-input:focus { border-color: var(--odw-primary); }
+.v2-search-trigger:hover {
+  border-color: #cbd5e1;
+  background: #f1f5f9;
+  color: #334155;
+}
+
+.v2-search-trigger-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.v2-search-trigger-icon {
+  flex: none;
+}
+
+.v2-search-kbd {
+  flex: none;
+  padding: 1px 5px;
+  border: 1px solid #dbe3ef;
+  border-radius: 5px;
+  background: #ffffff;
+  color: #94a3b8;
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.v2-session-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 10px 6px;
+}
+
+.v2-session-section-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #64748b;
+}
 
 .v2-filter-source {
   width: 100%;
@@ -1689,14 +1834,19 @@ watch(
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
-  border: 1px solid #dbe3ef;
-  border-radius: 8px;
-  background: #ffffff;
+  width: 24px;
+  height: 24px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
   color: #8a96a6;
   cursor: pointer;
-  transition: border-color var(--odw-transition), color var(--odw-transition);
+  transition: border-color var(--odw-transition), color var(--odw-transition), background var(--odw-transition);
+}
+
+.v2-filter-btn:hover {
+  background: #f1f5f9;
+  color: #475569;
 }
 
 .v2-filter-btn:hover { border-color: var(--odw-primary); color: var(--odw-primary); }

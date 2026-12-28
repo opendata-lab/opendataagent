@@ -50,6 +50,7 @@ const apiMocks = vi.hoisted(() => ({
   topicApi: {
     createTopic: vi.fn(),
     listTopics: vi.fn(),
+    searchTopics: vi.fn(),
     getTopic: vi.fn(),
     getTopicMessages: vi.fn(),
     deleteTopic: vi.fn(),
@@ -294,19 +295,51 @@ describe('WidgetChat unified conversation', () => {
     expect(apiMocks.topicApi.getTopicMessages).not.toHaveBeenCalled()
   })
 
-  it('filters, switches, and creates conversations through the history UI', async () => {
+  it('searches via modal, switches, and creates conversations through the history UI', async () => {
+    apiMocks.topicApi.searchTopics.mockResolvedValue({
+      items: [
+        {
+          topic_id: 'topic-2',
+          title: 'smoke-ok 测试',
+          title_highlights: [],
+          updated_at: '2026-04-29T00:00:00Z',
+          match_kind: 'content',
+          message_id: 'msg-2',
+          sender_type: 'assistant',
+          snippet: { text: '华东区退货率上升', highlights: [[3, 6]] },
+        },
+      ],
+      next_cursor: null,
+      has_more: false,
+    })
+
     const { wrapper, state } = mountChat({ config: { displayMode: 'inline' } })
     await settle(false)
     expect(state.topicId).toBeNull()
+    expect(wrapper.find('.query-search-input').exists()).toBe(false)
 
-    await wrapper.get('.query-search-input').setValue('smoke')
-    expect(wrapper.findAll('.query-session-title').map((item) => item.text())).toEqual(['smoke-ok 测试'])
+    await wrapper.get('[data-testid="widget-search-trigger"]').trigger('click')
+    await nextTick()
+    expect(wrapper.get('[data-testid="topic-search-backdrop"]').classes()).toContain('is-contained')
 
-    await wrapper.get('[data-testid="history-topic-topic-2"]').trigger('click')
+    await wrapper.get('[data-testid="topic-search-input"]').setValue('退货率')
+    await new Promise((r) => setTimeout(r, 260))
     await settle(false)
+    expect(apiMocks.topicApi.searchTopics).toHaveBeenCalledWith({
+      agent_id: 'agent_widget',
+      q: '退货率',
+      limit: 20,
+    })
+
+    await vi.waitFor(() => expect(convEl(wrapper)?._instance?.exposed).toBeTruthy())
+    const focusSpy = vi.spyOn(convEl(wrapper)._instance.exposed, 'focusMessage').mockResolvedValue(true)
+    await wrapper.get('[data-testid="topic-search-item-topic-2"]').trigger('click')
+    await settle(false)
+    expect(wrapper.find('[data-testid="topic-search-modal"]').exists()).toBe(false)
     expect(apiMocks.topicApi.getTopicMessages).toHaveBeenLastCalledWith('topic-2', { page: 1, page_size: 500 })
     expect(convText(wrapper)).toContain('topic-2 历史回复')
     expect(state.topicId).toBe('topic-2')
+    expect(focusSpy).toHaveBeenCalledWith('msg-2', { query: '退货率' })
 
     await wrapper.get('[data-testid="new-conversation"]').trigger('click')
     await settle(false)

@@ -572,6 +572,28 @@ class TopicMessagePageResponse(BaseModel):
     items: List[TopicMessage] = Field(default_factory=list)
 
 
+class TopicSearchSnippet(BaseModel):
+    text: str = ""
+    highlights: List[List[int]] = Field(default_factory=list)
+
+
+class TopicSearchItem(BaseModel):
+    topic_id: str
+    title: str = ""
+    title_highlights: List[List[int]] = Field(default_factory=list)
+    updated_at: str = ""
+    match_kind: Literal["title", "content"]
+    message_id: Optional[str] = None
+    sender_type: Optional[Literal["user", "assistant"]] = None
+    snippet: Optional[TopicSearchSnippet] = None
+
+
+class TopicSearchResponse(BaseModel):
+    items: List[TopicSearchItem] = Field(default_factory=list)
+    next_cursor: Optional[str] = None
+    has_more: bool = False
+
+
 class TopicShareSummary(BaseModel):
     share_id: str
     source_topic_id: str

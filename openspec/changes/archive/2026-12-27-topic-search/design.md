@@ -79,7 +79,7 @@
 - **索引定义与迁移（`20261227_000057_topic_search_fulltext.py`，`down_revision = "20261220_000056"`）**：
   - `da_agent_topic`：`FULLTEXT INDEX idx_da_agent_topic_title_ft (title) WITH PARSER ngram` + 复合 B-Tree 索引 `idx_da_agent_topic_user_agent_updated (user_id, agent_id, updated_at)`。
   - `da_agent_message`：`FULLTEXT INDEX idx_da_agent_message_content_ft (content) WITH PARSER ngram`。
-  - **回填行为**：MySQL InnoDB 执行 `CREATE FULLTEXT INDEX` DDL 时自动对表内全部存量数据构建倒排索引，后续 `INSERT`/`UPDATE`/`DELETE` 由 InnoDB 自动增量维护，无需独立回填脚本或同步任务。迁移脚本先通过 `inspect(bind)` 幂等检查索引是否存在（与 `20261127_000048` 一致），并在非 MySQL 方言（如本地 SQLite 单测）跳过 `WITH PARSER ngram` DDL。
+  - **回填与锁表说明**：MySQL InnoDB 为 `da_agent_message` 首次创建 `FULLTEXT` 索引时会重建该表以新增隐藏列 `FTS_DOC_ID`（同样适用于无显式 `FTS_DOC_ID` 的 `da_agent_topic`），并在 DDL 执行期间自动完成存量数据的倒排索引构建，无需独立回填脚本或同步任务；后续 `INSERT`/`UPDATE`/`DELETE` 由 InnoDB 自动增量维护。生产/本地 MySQL 的 `ngram_token_size` **必须保持默认值 `2`**（改动该参数会导致 2 字中文分词失效）。迁移脚本先通过 `inspect(bind)` 幂等检查索引是否存在（与 `20261127_000048` 一致），并在非 MySQL 方言（如本地 SQLite 单测）跳过 `WITH PARSER ngram` DDL。
 - **查询谓词与 `ngram` 边界处理（单层明确分支）**：
   - 将 `q` 按空白拆分为去重词项（最多 5 个词，多词取 AND 语义）。
   - 过滤布尔模式保留运算符（`+ - > < ( ) ~ * " @`）以防止 `IN BOOLEAN MODE` 抛出 `1064` 语法错误。
@@ -99,10 +99,12 @@
   - 跨会话跳转：保存 `pendingFocus = { messageId, query }`，切换 `topicId` 后在 `handleConversationReady()` 中消费并调用 `conversationRef.value?.focusMessage?.(messageId, { query })`。
   - 同会话跳转（`targetTopicId === activeTopicId`）：`<dataagent-conversation>` 不会重新触发 `dataagent-ready`，因此直接调用 `focusMessage(messageId, { query })`。
   - 纯标题命中（`message_id` 为空）：仅切换并打开会话，不调用 `focusMessage`。
-- **修复 `MessageList.vue` 滚动竞态与临时关键词高亮**：
+- **修复 `MessageList.vue` 滚动竞态与临时关键词高亮（CSS Custom Highlight API）**：
   - 向后兼容扩展 `focusMessage(messageId, options = {})`（签名更新同步至 `ConversationRoot.vue`、`types/index.d.ts`）。
   - 在 `focusMessage` 内立即置 `autoScroll = false`、清除 `followScroll`/`forceScroll` 及挂起的 `scrollFrame`，避免会话刚加载完时的 `scrollToBottom()` 帧或 `<MarkdownText @rendered>` 把视口拉回底部。
-  - 若传入非空 `options.query`：在目标 `[data-message-id]` 内的 `.dac-bubble` 元素中运行 `TreeWalker(NodeFilter.SHOW_TEXT)`，将忽略大小写命中的关键词包裹为 `<mark class="dac-search-mark">` 并记录节点；优先对首个 `<mark>`（无则对消息容器）执行 `scrollIntoView({ block: 'center', behavior: 'smooth' })`。约 2000ms 后（或下次 `focusMessage` / 组件卸载时）移除 `.is-focused` 并解包还原所有 `<mark>` 后调用 `parent.normalize()`，不污染底层消息数据或 Markdown 状态。
+  - **为什么不用 DOM 包裹 `<mark>`**：用户消息气泡（`MessageItem.vue:11`）是 Vue 托管的单个文本节点 `{{ message.content }}`，直接拆分包裹 DOM 节点会与 Vue 虚拟 DOM patch 冲突。改用浏览器原生 **CSS Custom Highlight API**：在目标 `[data-message-id]` 内的 `.dac-bubble` 元素中用 `TreeWalker(NodeFilter.SHOW_TEXT)` 扫描不区分大小写的关键词命中区间，为每处命中创建只读 `Range`（不修改 DOM 树），以 `new Highlight(...ranges)` 注册到 `CSS.highlights.set('dac-search', highlight)`，并在 SDK 样式表中声明 `::highlight(dac-search)`（随组件样式表注入 Shadow DOM，平台与 Widget 均生效）。
+  - 滚动定位：优先将目标消息元素 `scrollIntoView({ block: 'center', behavior: 'smooth' })`，若命中 `Range` 存在且位于超长消息内部，可按首个 `Range` 的几何位置微调滚动容器居中；若运行环境不支持 `CSS.highlights` / `Highlight`，则单层降级为仅保留消息容器 `.is-focused` 聚焦边框高亮。
+  - 清理：约 2000ms 后、下一次调用 `focusMessage` 前或组件卸载时，移除 `.is-focused` 并仅在当前注册项仍为本次 `Highlight` 实例时执行 `CSS.highlights.delete('dac-search')`。
 
 ### 4. 侧栏布局调整、快捷键与平台/Widget 共享弹窗
 
@@ -137,10 +139,11 @@
 
 - **[InnoDB `ngram` 停用词导致纯停用词 2 字符英文查询在 FT 中返回空]** → 查询构建器检测长度 `< 2` 或命中 InnoDB 默认 2 字符英文停用词集合（`a/an/as/at/be/by/in/is/it/of/on/or/to` 等）的词项时，走按 `(user_id, agent_id)` 索引限定的 `LIKE` 分支，确保查询准确且范围始终受限于单用户单智能体。
 - **[SQLite 内存单测不支持 MySQL `FULLTEXT ... WITH PARSER ngram`]** → 单元测试覆覆盖路由鉴权、查询词解析、游标编解码、片段高亮偏移与 fake store 行为；同时新增 `DATAAGENT_TEST_MYSQL=1` 真实 MySQL 8.0 集成测试验证迁移、真实 `ngram` 中文匹配与隔离 SQL，在本地 Docker MySQL 与 CI 中运行。
-- **[超长助手回复或含异步渲染图表时 `scrollToBottom` 与 `focusMessage` 冲突]** → `focusMessage` 主动置 `autoScroll = false` 并取消挂起帧，同时优先滚动到首个 `<mark>` 元素，防止被后续 `@rendered` 回调拉回底部。
+- **[超长助手回复或含异步渲染图表时 `scrollToBottom` 与 `focusMessage` 冲突]** → `focusMessage` 主动置 `autoScroll = false` 并取消挂起帧，避免被后续 `@rendered` 回调拉回底部。
 - **[Widget 面板窄宽度下搜索弹窗显示空间受限]** → `TopicSearchModal` 在 `contained` 模式下使用响应式宽度（`width: min(520px, calc(100% - 24px))`、`max-height: calc(100% - 24px)`），在悬浮窗与窄内联容器中均保持可滚动且不溢出。
 
 ## Migration Plan
 
-1. 升级部署时按标准流程在 `dataagent-backend` 执行 `alembic upgrade head`，应用 `20261227_000057_topic_search_fulltext.py`（幂等添加 2 个 `FULLTEXT ... WITH PARSER ngram` 索引与 1 个复合 B-Tree 索引，MySQL 自动完成存量索引构建）。
-2. 无破坏性表结构变更，旧版应用与新版索引完全兼容；如需回滚按仓库既有规范停止服务并恢复升级前备份（`scripts/restore-db.sh`）。
+1. 升级部署前确认 MySQL `ngram_token_size` 保持默认值 `2`，并按标准流程备份数据库（`scripts/backup-db.sh`）。
+2. 在 `dataagent-backend` 执行 `alembic upgrade head`，应用 `20261227_000057_topic_search_fulltext.py`（幂等添加 2 个 `FULLTEXT ... WITH PARSER ngram` 索引与 1 个复合 B-Tree 索引）。注意：**首次在 `da_agent_message` 上添加 `FULLTEXT` 索引会触发 InnoDB 重建表以增加隐藏列 `FTS_DOC_ID`**，历史数据量较大时建议在低峰期执行；索引创建完成后存量数据即自动可检索。
+3. 无破坏性表结构变更，旧版应用与新版索引完全兼容；如需回滚按仓库既有规范停止服务并恢复升级前备份（`scripts/restore-db.sh`）。

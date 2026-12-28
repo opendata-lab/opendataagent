@@ -1,8 +1,10 @@
+# conversation/topic-search Specification
+
 ## Purpose
 
 定义当前智能体下本人历史会话的服务端搜索能力，覆盖会话标题与可见消息正文的全文检索（含中文两字及以上分词）、严格的用户与智能体权限隔离、平台侧栏与 Widget 历史抽屉共享搜索弹窗交互，以及点击命中结果后的跨分页跳转定位与消息关键词高亮。
 
-## ADDED Requirements
+## Requirements
 
 ### Requirement: 按当前智能体范围服务端搜索会话标题与可见消息正文
 系统 MUST 提供 `GET /api/v1/nl2sql/topics/search` 接口，按指定 `agent_id` 在当前用户本人的非预览会话（`is_agent_preview = 0`）中检索会话标题与可见消息正文（仅 `show_in_ui = 1` 且 `sender_type` 为 `user` 或 `assistant` 的消息内容，MUST NOT 检索工具调用输入/输出、思考过程、执行步骤、工作区文件或知识库内容）。结果 MUST 按「每会话仅返回一行、标题命中优先于正文命中、同组按会话更新时间倒序」排列；正文命中项 MUST 返回命中的 `message_id`、`sender_type` 以及由服务端生成的摘要文本与高亮偏移（`snippet`），标题命中项 MUST 返回标题高亮偏移（`title_highlights`）。接口 MUST 支持基于游标（`cursor` / `limit`）的分页。
@@ -65,7 +67,7 @@
 
 #### Scenario: 点击跨页历史消息命中项后加载并滚动高亮消息与关键词
 - **WHEN** 会话 T1 包含超过单页消息上限的历史消息，目标命中消息 `msg_early` 位于较早分页中；用户在搜索弹窗点击 T1 的正文命中结果（关键词「退货率」）
-- **THEN** 搜索弹窗关闭，主对话区切换至 T1 并加载包含 `msg_early` 的全部历史消息页，随后滚动将 `msg_early` 带入视口，消息容器呈现聚焦高亮态且正文中「退货率」被 `<mark>` 标注，约 2 秒后高亮态与标注自动清除，期间不被滚底逻辑拉回底部
+- **THEN** 搜索弹窗关闭，主对话区切换至 T1 并加载包含 `msg_early` 的全部历史消息页，随后滚动将 `msg_early` 带入视口，消息容器呈现聚焦高亮态且正文中「退货率」被高亮标注（不支持 CSS Custom Highlight API 时仅保留消息聚焦边框高亮），约 2 秒后高亮态与关键词标注自动清除，期间不被滚底逻辑拉回底部
 
 #### Scenario: 当前已打开会话与纯标题命中项的跳转行为
 - **WHEN** 用户已在会话 T1 中打开搜索弹窗并点击 T1 内另一条历史消息 `msg_2` 的正文命中结果；另点击会话 T2 的纯标题命中结果（`message_id` 为空）

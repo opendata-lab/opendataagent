@@ -344,7 +344,7 @@ export interface AgentConversationElement extends HTMLElement {
    * message is not in this conversation. Use this instead of reaching through
    * the shadow root, which couples the host to internal markup.
    */
-  focusMessage(messageId: string): Promise<boolean>
+  focusMessage(messageId: string, options?: { query?: string }): Promise<boolean>
   /**
    * Open the built-in preview overlay for a workspace file (or pass `null` to
    * close it). Requires the transport to implement `readFile`; returns false

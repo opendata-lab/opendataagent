@@ -213,4 +213,60 @@ describe('deep linking', () => {
     expect(await el.focusMessage('missing')).toBe(false)
     el.remove()
   })
+
+  it('registers CSS Custom Highlight ranges without mutating user bubble DOM and clears after 2s', async () => {
+    const originalCSS = globalThis.CSS
+    const originalHighlight = globalThis.Highlight
+    const registry = new Map()
+    class FakeHighlight {
+      constructor(...ranges) { this.ranges = ranges }
+    }
+    globalThis.CSS = { highlights: registry }
+    globalThis.Highlight = FakeHighlight
+    try {
+      const el = await mount(makeTransport({
+        loadConversation: async () => ({
+          messages: [
+            { id: 'u-1', role: 'user', content: '查一下华东区退货率走势' },
+            { id: 'a-1', role: 'assistant', content: '华东区退货率环比上升 1.8%' },
+          ],
+          run: null,
+        }),
+      }))
+      const bubble = el.shadowRoot.querySelector('[data-message-id="u-1"] .dac-bubble')
+      const originalChildNodes = bubble.childNodes.length
+
+      vi.useFakeTimers()
+      const found = await el.focusMessage('u-1', { query: '退货率' })
+      expect(found).toBe(true)
+      expect(bubble.childNodes.length).toBe(originalChildNodes)
+      expect(bubble.querySelector('mark')).toBeNull()
+      expect(registry.has('dac-search')).toBe(true)
+      expect(registry.get('dac-search').ranges).toHaveLength(1)
+      expect(registry.get('dac-search').ranges[0].toString()).toBe('退货率')
+
+      vi.advanceTimersByTime(2000)
+      expect(registry.has('dac-search')).toBe(false)
+      expect(el.shadowRoot.querySelector('[data-message-id="u-1"]').classList.contains('is-focused')).toBe(false)
+      vi.useRealTimers()
+      el.remove()
+    } finally {
+      globalThis.CSS = originalCSS
+      globalThis.Highlight = originalHighlight
+    }
+  })
+
+  it('falls back to message ring highlight when CSS.highlights is unavailable', async () => {
+    const originalCSS = globalThis.CSS
+    globalThis.CSS = undefined
+    try {
+      const el = await mount(makeTransport())
+      const found = await el.focusMessage('a-1', { query: 'first' })
+      expect(found).toBe(true)
+      expect(el.shadowRoot.querySelector('[data-message-id="a-1"]').classList.contains('is-focused')).toBe(true)
+      el.remove()
+    } finally {
+      globalThis.CSS = originalCSS
+    }
+  })
 })

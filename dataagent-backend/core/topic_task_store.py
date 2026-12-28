@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
@@ -64,6 +65,127 @@ WIDGET_EVENT_TYPES = frozenset({
 MAX_WIDGET_EVENTS_PER_BATCH = 50
 MAX_WIDGET_PAYLOAD_BYTES = 4096
 SKILL_LAUNCH_OUTPUT_RE = re.compile(r"^Launching skill(?::\s*(.+))?$", re.IGNORECASE)
+MAX_SEARCH_TERMS = 5
+_FT_OPERATOR_RE = re.compile(r'[+\-><()~*"@]+')
+# Two-character entries in MySQL's INNODB_FT_DEFAULT_STOPWORD are dropped by the
+# ngram (token_size=2) parser; queries whose terms have no non-stopword bigram
+# use the (user_id, agent_id)-scoped LIKE path instead.
+_INNODB_2CHAR_STOPWORDS = frozenset({
+    "an", "as", "at", "be", "by", "de", "en", "in", "is", "it", "la", "of", "on", "or", "to",
+})
+
+
+def _parse_search_terms(raw_query: str) -> list[str]:
+    terms: list[str] = []
+    seen: set[str] = set()
+    for part in str(raw_query or "").strip().split():
+        lowered = part.lower()
+        if lowered in seen:
+            continue
+        seen.add(lowered)
+        terms.append(part)
+        if len(terms) >= MAX_SEARCH_TERMS:
+            break
+    return terms
+
+
+def _escape_like(term: str) -> str:
+    return term.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+
+
+def _has_indexable_ngram(token: str) -> bool:
+    if len(token) < 2:
+        return False
+    lowered = token.lower()
+    for idx in range(len(lowered) - 1):
+        bigram = lowered[idx : idx + 2]
+        if not any(ch.isspace() for ch in bigram) and bigram not in _INNODB_2CHAR_STOPWORDS:
+            return True
+    return False
+
+
+def _build_like_predicate(column: str, terms: list[str]) -> tuple[str, list[Any]]:
+    clauses = [f"{column} LIKE %s ESCAPE '!'" for _ in terms]
+    params = [f"%{_escape_like(term)}%" for term in terms]
+    return " AND ".join(clauses), params
+
+
+def _build_text_search_predicate(column: str, terms: list[str]) -> tuple[str, list[Any]]:
+    like_sql, like_params = _build_like_predicate(column, terms)
+    ft_tokens: list[str] = []
+    all_indexable = True
+    for term in terms:
+        cleaned_parts = [p for p in _FT_OPERATOR_RE.sub(" ", term).split() if _has_indexable_ngram(p)]
+        if not cleaned_parts:
+            all_indexable = False
+            break
+        ft_tokens.extend(cleaned_parts)
+    if all_indexable and ft_tokens:
+        boolean_expr = " ".join(f'+"{tok}"' for tok in ft_tokens)
+        return f"MATCH({column}) AGAINST(%s IN BOOLEAN MODE) AND {like_sql}", [boolean_expr, *like_params]
+    return like_sql, like_params
+
+
+def _encode_search_cursor(rank: int, updated_at: Any, topic_id: str) -> str:
+    ts = to_rfc3339(updated_at) if isinstance(updated_at, datetime) else str(updated_at or "").strip()
+    raw = json.dumps({"r": int(rank), "u": ts, "t": str(topic_id)}, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _decode_search_cursor(cursor: str | None) -> tuple[int, datetime, str] | None:
+    text = str(cursor or "").strip()
+    if not text:
+        return None
+    try:
+        padded = text + "=" * (-len(text) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("cursor must be object")
+        rank = int(payload["r"])
+        if rank not in (0, 1):
+            raise ValueError("invalid cursor rank")
+        ts_raw = str(payload["u"] or "").strip()
+        ts = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+        if ts.tzinfo is None or ts.utcoffset() is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        else:
+            ts = ts.astimezone(timezone.utc)
+        topic_id = str(payload["t"] or "").strip()
+        if not topic_id:
+            raise ValueError("missing cursor topic_id")
+        return rank, ts, topic_id
+    except Exception as exc:
+        raise ValueError("invalid cursor") from exc
+
+
+def _compile_highlight_pattern(terms: list[str]) -> re.Pattern[str] | None:
+    ordered = sorted((t for t in terms if t), key=len, reverse=True)
+    if not ordered:
+        return None
+    return re.compile("|".join(re.escape(t) for t in ordered), re.IGNORECASE)
+
+
+def _find_highlight_ranges(text: str, terms: list[str]) -> list[list[int]]:
+    pattern = _compile_highlight_pattern(terms)
+    if pattern is None or not text:
+        return []
+    return [[match.start(), match.end()] for match in pattern.finditer(text)]
+
+
+def _extract_snippet(content: str, terms: list[str], *, before: int = 25, after: int = 55) -> dict[str, Any]:
+    normalized = re.sub(r"\s+", " ", str(content or "")).strip()
+    if not normalized:
+        return {"text": "", "highlights": []}
+    pattern = _compile_highlight_pattern(terms)
+    first = pattern.search(normalized) if pattern is not None else None
+    if first is None:
+        max_len = before + after
+        truncated = normalized[:max_len] + ("…" if len(normalized) > max_len else "")
+        return {"text": truncated, "highlights": []}
+    start = max(0, first.start() - before)
+    end = min(len(normalized), first.end() + after)
+    window = ("…" if start > 0 else "") + normalized[start:end] + ("…" if end < len(normalized) else "")
+    return {"text": window, "highlights": _find_highlight_ranges(window, terms)}
 
 
 def _parse_client_ts(value: Any) -> datetime | None:
@@ -694,6 +816,179 @@ class TopicTaskStore(SessionCheckpointStore):
             for item in result:
                 item["messages"] = self.list_topic_messages(item["topic_id"])
         return result
+
+    def search_topics(
+        self,
+        *,
+        agent_id: str,
+        q: str,
+        context: dict[str, Any],
+        cursor: str | None = None,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """Search the caller's own non-preview topics of one agent by title and
+        visible user/assistant message text. Admins are restricted to their own
+        topics just like regular users."""
+        self._ensure_ready()
+        safe_agent_id = str(agent_id or "").strip()
+        terms = _parse_search_terms(q)
+        decoded_cursor = _decode_search_cursor(cursor)
+        normalized = self._normalize_context(context)
+        user_id = normalized["user_id"]
+        if not safe_agent_id or not terms or user_id is None:
+            return {"items": [], "next_cursor": None, "has_more": False}
+
+        safe_limit = max(1, min(50, int(limit or 20)))
+        if normalized["source"] == "widget":
+            owner_sql = (
+                "(t.source IN (%s, %s) OR (t.source = %s AND t.website_id = %s)) "
+                "AND t.user_id = %s AND t.agent_id = %s AND t.is_agent_preview = 0"
+            )
+            owner_params: list[Any] = ["web", "remote", "widget", normalized["website_id"], user_id, safe_agent_id]
+        else:
+            owner_sql = (
+                "t.source IN (%s, %s, %s) "
+                "AND t.user_id = %s AND t.agent_id = %s AND t.is_agent_preview = 0"
+            )
+            owner_params = ["web", "widget", "remote", user_id, safe_agent_id]
+
+        title_match_sql, title_match_params = _build_text_search_predicate("t.title", terms)
+        title_like_sql, title_like_params = _build_like_predicate("t.title", terms)
+        msg_match_sql, msg_match_params = _build_text_search_predicate("m.content", terms)
+
+        entries: list[tuple[int, dict[str, Any]]] = []
+        has_more = False
+
+        conn = self._connect(database=self._schema_name())
+        try:
+            with conn.cursor() as cur:
+                if decoded_cursor is None or decoded_cursor[0] == 0:
+                    cursor_sql = ""
+                    cursor_params: list[Any] = []
+                    if decoded_cursor is not None:
+                        _, cur_ts, cur_tid = decoded_cursor
+                        cursor_sql = " AND (t.updated_at < %s OR (t.updated_at = %s AND t.topic_id < %s))"
+                        cursor_params = [cur_ts, cur_ts, cur_tid]
+                    cur.execute(
+                        f"""
+                        SELECT t.topic_id, t.title, t.updated_at
+                        FROM da_agent_topic t
+                        WHERE {owner_sql}
+                          AND ({title_match_sql}){cursor_sql}
+                        ORDER BY t.updated_at DESC, t.topic_id DESC
+                        LIMIT %s
+                        """,
+                        [*owner_params, *title_match_params, *cursor_params, safe_limit + 1],
+                    )
+                    title_rows = list(cur.fetchall() or [])
+                    if len(title_rows) > safe_limit:
+                        has_more = True
+                        title_rows = title_rows[:safe_limit]
+                    entries.extend((0, row) for row in title_rows)
+
+                remaining = safe_limit - len(entries)
+                if not has_more and remaining >= 0:
+                    content_limit = remaining + 1
+                    cursor_sql = ""
+                    cursor_params = []
+                    if decoded_cursor is not None and decoded_cursor[0] == 1:
+                        _, cur_ts, cur_tid = decoded_cursor
+                        cursor_sql = " AND (t.updated_at < %s OR (t.updated_at = %s AND t.topic_id < %s))"
+                        cursor_params = [cur_ts, cur_ts, cur_tid]
+                    cur.execute(
+                        f"""
+                        SELECT t.topic_id, t.title, t.updated_at, MAX(m.seq_id) AS hit_seq_id
+                        FROM da_agent_topic t
+                        JOIN da_agent_message m ON m.topic_id = t.topic_id
+                        WHERE {owner_sql}
+                          AND NOT COALESCE(({title_like_sql}), 0)
+                          AND m.show_in_ui = 1
+                          AND m.sender_type IN ('user', 'assistant')
+                          AND ({msg_match_sql}){cursor_sql}
+                        GROUP BY t.topic_id, t.title, t.updated_at
+                        ORDER BY t.updated_at DESC, t.topic_id DESC
+                        LIMIT %s
+                        """,
+                        [*owner_params, *title_like_params, *msg_match_params, *cursor_params, content_limit],
+                    )
+                    content_rows = list(cur.fetchall() or [])
+                    if len(content_rows) > remaining:
+                        has_more = True
+                        content_rows = content_rows[:remaining]
+                    entries.extend((1, row) for row in content_rows)
+
+                content_pairs = [
+                    (str(row.get("topic_id") or ""), int(row.get("hit_seq_id") or 0))
+                    for rank, row in entries
+                    if rank == 1
+                ]
+                hit_messages: dict[str, dict[str, Any]] = {}
+                if content_pairs:
+                    pair_clauses = " OR ".join(["(topic_id = %s AND seq_id = %s)"] * len(content_pairs))
+                    pair_params: list[Any] = []
+                    for tid, seq in content_pairs:
+                        pair_params.extend([tid, seq])
+                    cur.execute(
+                        f"""
+                        SELECT message_id, topic_id, sender_type, content, seq_id
+                        FROM da_agent_message
+                        WHERE show_in_ui = 1
+                          AND sender_type IN ('user', 'assistant')
+                          AND ({pair_clauses})
+                        ORDER BY seq_id DESC, message_id DESC
+                        """,
+                        pair_params,
+                    )
+                    for mrow in cur.fetchall() or []:
+                        tid = str(mrow.get("topic_id") or "")
+                        if tid and tid not in hit_messages:
+                            hit_messages[tid] = mrow
+        finally:
+            conn.close()
+
+        items: list[dict[str, Any]] = []
+        for rank, row in entries:
+            tid = str(row.get("topic_id") or "")
+            title = str(row.get("title") or "新话题")
+            updated_at = to_rfc3339(row.get("updated_at"))
+            if rank == 0:
+                items.append({
+                    "topic_id": tid,
+                    "title": title,
+                    "title_highlights": _find_highlight_ranges(title, terms),
+                    "updated_at": updated_at,
+                    "match_kind": "title",
+                    "message_id": None,
+                    "sender_type": None,
+                    "snippet": None,
+                })
+            else:
+                mrow = hit_messages.get(tid) or {}
+                sender = str(mrow.get("sender_type") or "")
+                items.append({
+                    "topic_id": tid,
+                    "title": title,
+                    "title_highlights": [],
+                    "updated_at": updated_at,
+                    "match_kind": "content",
+                    "message_id": str(mrow.get("message_id") or "") or None,
+                    "sender_type": sender if sender in ("user", "assistant") else None,
+                    "snippet": _extract_snippet(str(mrow.get("content") or ""), terms),
+                })
+
+        next_cursor = None
+        if has_more and entries:
+            last_rank, last_row = entries[-1]
+            next_cursor = _encode_search_cursor(
+                last_rank,
+                last_row.get("updated_at"),
+                str(last_row.get("topic_id") or ""),
+            )
+        return {
+            "items": items,
+            "next_cursor": next_cursor,
+            "has_more": has_more,
+        }
 
     def admin_list_topics(
         self,

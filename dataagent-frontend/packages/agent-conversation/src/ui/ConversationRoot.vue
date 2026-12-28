@@ -484,7 +484,7 @@ defineExpose({
   sendMessage: (content, options) => send(content, { source: 'api', ...(options || {}) }),
   cancel: () => conversation.cancel(),
   focus: () => composerRef.value?.focus(),
-  focusMessage: (messageId) => messageListRef.value?.focusMessage(messageId),
+  focusMessage: (messageId, options) => messageListRef.value?.focusMessage(messageId, options),
   previewFile: openPreviewFile,
   getValue: () => conversation.draft.value,
   setValue: (value) => onDraft(String(value ?? ''))

@@ -86,16 +86,77 @@ watch(() => props.messages.map(message => [message.id, message.role === 'assista
   for (const taskId of taskPresentations.keys()) if (!tasks.has(taskId)) taskPresentations.delete(taskId)
 })
 
+const SEARCH_HIGHLIGHT_NAME = 'dac-search'
 let highlightTimer = null
+let focusedNode = null
+let activeHighlight = null
+
+const escapeRegex = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+const clearFocusHighlight = () => {
+  if (highlightTimer) {
+    clearTimeout(highlightTimer)
+    highlightTimer = null
+  }
+  if (focusedNode) {
+    focusedNode.classList.remove('is-focused')
+    focusedNode = null
+  }
+  if (activeHighlight) {
+    if (typeof CSS !== 'undefined' && CSS.highlights?.get(SEARCH_HIGHLIGHT_NAME) === activeHighlight) {
+      CSS.highlights.delete(SEARCH_HIGHLIGHT_NAME)
+    }
+    activeHighlight = null
+  }
+}
+
+const collectKeywordRanges = (rootEl, rawQuery) => {
+  const terms = []
+  const seen = new Set()
+  for (const part of String(rawQuery || '').trim().split(/\s+/)) {
+    const key = part.toLowerCase()
+    if (!part || seen.has(key)) continue
+    seen.add(key)
+    terms.push(part)
+    if (terms.length >= 5) break
+  }
+  if (!terms.length || typeof document === 'undefined' || typeof NodeFilter === 'undefined') return []
+  const pattern = new RegExp(
+    terms.slice().sort((a, b) => b.length - a.length).map(escapeRegex).join('|'),
+    'gi',
+  )
+  const ranges = []
+  const bubbles = rootEl.querySelectorAll('.dac-bubble')
+  for (const bubble of bubbles) {
+    const walker = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT)
+    let textNode = walker.nextNode()
+    while (textNode) {
+      const value = textNode.nodeValue || ''
+      if (value) {
+        pattern.lastIndex = 0
+        let match = pattern.exec(value)
+        while (match) {
+          const range = document.createRange()
+          range.setStart(textNode, match.index)
+          range.setEnd(textNode, match.index + match[0].length)
+          ranges.push(range)
+          match = pattern.exec(value)
+        }
+      }
+      textNode = walker.nextNode()
+    }
+  }
+  return ranges
+}
 
 /**
- * Bring one message into view and mark it, for a host restoring a deep link.
+ * Bring one message into view and mark it, for a host restoring a deep link
+ * or jumping from conversation search.
  *
- * Exposed as a method so the host never has to reach through the shadow root to
- * find a node: `element.shadowRoot.querySelector(...)` couples the host to
- * internal markup and silently stops working the moment that markup changes.
+ * Uses CSS Custom Highlight API when available so Vue-managed text nodes (like
+ * the user bubble) are never mutated; falls back to the message ring highlight.
  */
-const focusMessage = async (messageId) => {
+const focusMessage = async (messageId, options = {}) => {
   const wanted = String(messageId ?? '')
   if (!wanted) return false
   await nextTick()
@@ -103,10 +164,39 @@ const focusMessage = async (messageId) => {
     .find((node) => node.dataset.messageId === wanted)
   if (!target) return false
 
+  // Prevent queued or post-render scrollToBottom calls from yanking away from
+  // the focused historical message.
+  autoScroll = false
+  followScroll = false
+  forceScroll = false
+  if (scrollFrame !== null) {
+    cancelAnimationFrame(scrollFrame)
+    scrollFrame = null
+  }
+
+  clearFocusHighlight()
   target.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
   target.classList.add('is-focused')
-  if (highlightTimer) clearTimeout(highlightTimer)
-  highlightTimer = setTimeout(() => target.classList.remove('is-focused'), 2000)
+  focusedNode = target
+
+  const query = String(options?.query || '').trim()
+  if (query && typeof CSS !== 'undefined' && CSS.highlights && typeof Highlight === 'function') {
+    const ranges = collectKeywordRanges(target, query)
+    if (ranges.length) {
+      activeHighlight = new Highlight(...ranges)
+      CSS.highlights.set(SEARCH_HIGHLIGHT_NAME, activeHighlight)
+      const container = scrollRef.value
+      const targetRect = target.getBoundingClientRect?.()
+      const firstRect = ranges[0].getBoundingClientRect?.()
+      if (container && targetRect?.height > container.clientHeight && firstRect?.height > 0) {
+        const containerRect = container.getBoundingClientRect()
+        const delta = firstRect.top - containerRect.top - container.clientHeight / 2 + firstRect.height / 2
+        container.scrollTop = Math.max(0, container.scrollTop + delta)
+      }
+    }
+  }
+
+  highlightTimer = setTimeout(clearFocusHighlight, 2000)
   return true
 }
 
@@ -174,7 +264,7 @@ watch(
 
 onBeforeUnmount(() => {
   if (scrollFrame !== null) cancelAnimationFrame(scrollFrame)
-  if (highlightTimer) clearTimeout(highlightTimer)
+  clearFocusHighlight()
 })
 </script>
 
@@ -205,6 +295,10 @@ onBeforeUnmount(() => {
   border-radius: var(--dac-bubble-radius, 14px);
   outline: 2px solid var(--dac-accent, #0f766e);
   outline-offset: 4px;
+}
+::highlight(dac-search) {
+  background-color: #fde68a;
+  color: #162131;
 }
 .dac-assistant {
   width: 100%;
