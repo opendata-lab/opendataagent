@@ -2,6 +2,7 @@
   <!-- A plan is a document to approve, not a tool call: it gets its own card. -->
   <PlanCard v-if="isPlan" :block="block" :disabled="disabled" @decide="(payload) => emit('decide', { ...payload, plan: true })" />
   <div v-else class="v2-perm-card" :class="`risk-${effectiveRisk}`">
+    <div v-if="block.child_task_id && block.agent_name" class="v2-perm-origin">{{ block.agent_name }}（子会话）请求你确认 · 主会话和子会话里都能处理</div>
     <div class="v2-perm-head">
       <span class="v2-perm-badge">{{ riskLabel }}</span>
       <span class="v2-perm-title"><strong>{{ toolLabel }}</strong> 需要你确认</span>
@@ -146,6 +147,11 @@ function confirmDeny() {
 .v2-perm-card.risk-critical {
   border-color: #e88;
   background: #fff5f5;
+}
+.v2-perm-origin {
+  font-size: 12px;
+  color: #8a5a00;
+  margin-bottom: 6px;
 }
 .v2-perm-head {
   display: flex;

@@ -141,50 +141,46 @@ def test_route_platform_auth_agent_access_and_precedence(monkeypatch):
     client = TestClient(main.app)
 
     # Unauthenticated -> 401
-    assert client.get("/api/v1/nl2sql/topics/search", params={"agent_id": "agent_a", "q": "退货"}).status_code == 401
+    assert client.get("/api/v1/nl2sql/topics/search", params={"q": "退货"}).status_code == 401
 
-    # Missing/blank agent_id -> 400
-    assert client.get("/api/v1/nl2sql/topics/search", params={"q": "退货"}, headers=bearer_headers(user_a.id)).status_code == 400
-    assert client.get("/api/v1/nl2sql/topics/search", params={"agent_id": "  ", "q": "退货"}, headers=bearer_headers(user_a.id)).status_code == 400
-
-    # Denied or non-existent agent -> 404 (U3)
-    assert client.get(
+    # Platform Web search does NOT require agent_id and searches across all own agents.
+    res_no_agent = client.get(
         "/api/v1/nl2sql/topics/search",
-        params={"agent_id": "agent_restricted", "q": "退货"},
-        headers=bearer_headers(user_a.id),
-    ).status_code == 404
-    assert client.get(
-        "/api/v1/nl2sql/topics/search",
-        params={"agent_id": "agent_deleted", "q": "退货"},
-        headers=bearer_headers(user_a.id),
-    ).status_code == 404
-
-    # Normal platform search -> 200 and passes own context
-    res = client.get(
-        "/api/v1/nl2sql/topics/search",
-        params={"agent_id": "agent_a", "q": "退货率", "limit": 10},
+        params={"q": "退货率", "limit": 10},
         headers=bearer_headers(user_a.id),
     )
-    assert res.status_code == 200
-    assert res.json()["items"][0]["topic_id"] == "topic_1"
-    assert spy.calls[-1]["agent_id"] == "agent_a"
+    assert res_no_agent.status_code == 200
+    assert res_no_agent.json()["items"][0]["topic_id"] == "topic_1"
+    assert spy.calls[-1]["agent_id"] is None
     assert spy.calls[-1]["context"]["user_id"] == user_a.id
     assert spy.calls[-1]["context"]["source"] == "web"
+
+    # Platform Web ignores any legacy agent_id query param (even restricted/deleted) and keeps own cross-agent scope.
+    for legacy_aid in ("agent_a", "agent_restricted", "agent_deleted"):
+        res = client.get(
+            "/api/v1/nl2sql/topics/search",
+            params={"agent_id": legacy_aid, "q": "退货率"},
+            headers=bearer_headers(user_a.id),
+        )
+        assert res.status_code == 200
+        assert spy.calls[-1]["agent_id"] is None
+        assert spy.calls[-1]["context"]["user_id"] == user_a.id
 
     # Admin search passes admin's own user_id (still scoped to own topics in store)
     res_admin = client.get(
         "/api/v1/nl2sql/topics/search",
-        params={"agent_id": "agent_a", "q": "退货率"},
+        params={"q": "退货率"},
         headers=bearer_headers(admin_u.id),
     )
     assert res_admin.status_code == 200
+    assert spy.calls[-1]["agent_id"] is None
     assert spy.calls[-1]["context"]["user_id"] == admin_u.id
 
     # Invalid cursor -> 400
     spy.error = ValueError("invalid cursor")
     res_bad = client.get(
         "/api/v1/nl2sql/topics/search",
-        params={"agent_id": "agent_a", "q": "退货率", "cursor": "bad"},
+        params={"q": "退货率", "cursor": "bad"},
         headers=bearer_headers(user_a.id),
     )
     assert res_bad.status_code == 400
@@ -220,34 +216,31 @@ def test_route_widget_auth_and_scoping(monkeypatch):
     )
     assert res_bad_site.status_code == 403
 
-    # Valid Widget request -> 200, resolves to alice with widget context
+    # Widget missing or blank agent_id -> 400
+    w_hdr = {
+        "X-DataAgent-Client": "widget",
+        "X-DataAgent-Website-Id": "site_1",
+        "X-DataAgent-User-Id": "alice",
+        "Origin": "https://host.example",
+    }
+    assert client.get("/api/v1/nl2sql/topics/search", params={"q": "退货"}, headers=w_hdr).status_code == 400
+    assert client.get("/api/v1/nl2sql/topics/search", params={"agent_id": "  ", "q": "退货"}, headers=w_hdr).status_code == 400
+
+    # Valid Widget request -> 200, resolves to alice with widget context and agent_id
     res_ok = client.get(
         "/api/v1/nl2sql/topics/search",
         params={"agent_id": "agent_a", "q": "退货率"},
-        headers={
-            "X-DataAgent-Client": "widget",
-            "X-DataAgent-Website-Id": "site_1",
-            "X-DataAgent-User-Id": "alice",
-            "Origin": "https://host.example",
-        },
+        headers=w_hdr,
     )
     assert res_ok.status_code == 200
+    assert spy.calls[-1]["agent_id"] == "agent_a"
     assert spy.calls[-1]["context"]["source"] == "widget"
     assert spy.calls[-1]["context"]["website_id"] == "site_1"
     assert spy.calls[-1]["context"]["user_id"] == user_a.id
 
-    # Restricted agent via Widget -> 404
-    res_denied = client.get(
-        "/api/v1/nl2sql/topics/search",
-        params={"agent_id": "agent_restricted", "q": "退货率"},
-        headers={
-            "X-DataAgent-Client": "widget",
-            "X-DataAgent-Website-Id": "site_1",
-            "X-DataAgent-User-Id": "alice",
-            "Origin": "https://host.example",
-        },
-    )
-    assert res_denied.status_code == 404
+    # Restricted or non-existent agent via Widget -> 404
+    assert client.get("/api/v1/nl2sql/topics/search", params={"agent_id": "agent_restricted", "q": "退货率"}, headers=w_hdr).status_code == 404
+    assert client.get("/api/v1/nl2sql/topics/search", params={"agent_id": "agent_deleted", "q": "退货率"}, headers=w_hdr).status_code == 404
 
 
 # ── Real MySQL 8.0 scoped LIKE integration tests ─────────────────────────────
@@ -361,6 +354,26 @@ def test_mysql_topic_search_isolation_ranking_cursor_and_ai_term():
         t_ai = _mk_topic("周度汇报", "agent_x", ctx_a, updated_offset_mins=5)
         m_ai = _add_msg(t_ai, "assistant", "已生成最新的 AI 报表，请查收指标明细。")
 
+        # 8. Main + child + remote topics for cross-agent platform Web search (PR B Task 2.3 / P7).
+        ctx_a_remote = {"source": "remote", "website_id": "", "user_id": uid_a, "is_admin": False}
+        t_main_def = _mk_topic("我的助手综合提问", "agent_default", ctx_a, updated_offset_mins=40)
+        _add_msg(t_main_def, "assistant", "销售问数总结了本月退货率变化。")
+        t_remote = _mk_topic("远程退货率查询", "agent_default", ctx_a_remote, updated_offset_mins=50)
+        _add_msg(t_remote, "user", "远程查退货率")
+        c_sub = store._connect(database=store._schema_name())
+        try:
+            with c_sub.cursor() as cur:
+                t_child = store._insert_topic_cur(
+                    cur, title="销售子会话", snapshot={"agent_id": "agent_sales", "name": "销售问数"},
+                    permission_mode="default", normalized_context=store._normalize_context(ctx_a),
+                    parent_topic_id=t_main_def,
+                )
+            c_sub.commit()
+        finally:
+            c_sub.close()
+        created_topics.append(t_child)
+        m_child_hit = _add_msg(t_child, "assistant", "销售子会话明细：华东区退货率 3.2%。")
+
         # Fix timestamps after message inserts (which bump updated_at).
         c = store._connect(database=store._schema_name())
         try:
@@ -369,6 +382,10 @@ def test_mysql_topic_search_isolation_ranking_cursor_and_ai_term():
                 cur.execute("UPDATE da_agent_topic SET updated_at = %s WHERE topic_id = %s", (base - timedelta(hours=3), t_title))
                 cur.execute("UPDATE da_agent_topic SET updated_at = %s WHERE topic_id = %s", (base - timedelta(hours=1), t_content1))
                 cur.execute("UPDATE da_agent_topic SET updated_at = %s WHERE topic_id = %s", (base - timedelta(hours=2), t_content2))
+                cur.execute("UPDATE da_agent_topic SET updated_at = %s WHERE topic_id = %s", (base - timedelta(hours=4), t_remote))
+                cur.execute("UPDATE da_agent_topic SET updated_at = %s WHERE topic_id = %s", (base - timedelta(hours=5), t_other_agent))
+                cur.execute("UPDATE da_agent_topic SET updated_at = %s WHERE topic_id = %s", (base - timedelta(hours=6), t_main_def))
+                cur.execute("UPDATE da_agent_topic SET updated_at = %s WHERE topic_id = %s", (base - timedelta(hours=7), t_child))
             c.commit()
         finally:
             c.close()
@@ -386,6 +403,28 @@ def test_mysql_topic_search_isolation_ranking_cursor_and_ai_term():
         assert snip is not None and "退货率" in snip["text"]
         s, e = snip["highlights"][0]
         assert snip["text"][s:e] == "退货"
+
+        # PR B Task 2.3 (P7): Cross-agent Web search (`agent_id=None`) returns main, child, direct, widget, and remote topics
+        # of user A with title hits first, highlights preserved, and excludes hidden, preview, and user B's topics.
+        res_cross = store.search_topics(agent_id=None, q="退货", context=ctx_a, limit=20)
+        cross_ids = [item["topic_id"] for item in res_cross["items"]]
+        assert cross_ids == [t_title, t_remote, t_other_agent, t_content1, t_content2, t_main_def, t_child]
+        assert [i["match_kind"] for i in res_cross["items"][:3]] == ["title", "title", "title"]
+        child_item = next(i for i in res_cross["items"] if i["topic_id"] == t_child)
+        assert child_item["match_kind"] == "content" and child_item["message_id"] == m_child_hit
+        assert t_other_user not in cross_ids and t_hidden not in cross_ids and t_preview not in cross_ids
+        assert store.search_topics(agent_id=None, q="退货", context=ctx_admin)["items"] == []
+        # Cross-agent cursor pagination yields exact same ordered list with no duplicates.
+        paged_ids: list[str] = []
+        cur_tok: str | None = None
+        while True:
+            page = store.search_topics(agent_id=None, q="退货", context=ctx_a, limit=2, cursor=cur_tok)
+            paged_ids.extend(i["topic_id"] for i in page["items"])
+            if not page["has_more"]:
+                assert page["next_cursor"] is None
+                break
+            cur_tok = page["next_cursor"]
+        assert paged_ids == cross_ids
 
         # Cursor pagination across title -> content boundary (limit=1 and limit=2).
         p1 = store.search_topics(agent_id="agent_x", q="退货", context=ctx_a, limit=1)
@@ -405,11 +444,12 @@ def test_mysql_topic_search_isolation_ranking_cursor_and_ai_term():
         res_y = store.search_topics(agent_id="agent_y", q="退货", context=ctx_a)
         assert [i["topic_id"] for i in res_y["items"]] == [t_other_agent]
 
-        # Widget isolation: site_2 sees A's web topics (t_title, t_content1) but NOT site_1's widget topic (t_content2).
+        # Widget isolation: site_2 sees A's web topics (t_title, t_content1) but NOT site_1's widget topic (t_content2) or other agents.
         res_w2 = store.search_topics(agent_id="agent_x", q="退货", context=ctx_a_w2)
         assert [i["topic_id"] for i in res_w2["items"]] == [t_title, t_content1]
         res_w1 = store.search_topics(agent_id="agent_x", q="退货", context=ctx_a_w1)
         assert [i["topic_id"] for i in res_w1["items"]] == [t_title, t_content1, t_content2]
+        assert store.search_topics(agent_id=None, q="退货", context=ctx_a_w1)["items"] == []
 
         # Single-char, "AI" (would fail under MySQL ngram default stopwords), and operator strings.
         res_1char = store.search_topics(agent_id="agent_x", q="率", context=ctx_a)

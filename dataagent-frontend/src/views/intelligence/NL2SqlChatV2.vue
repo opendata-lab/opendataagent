@@ -1,59 +1,11 @@
 <template>
-  <section v-if="!hasWorkspace" class="v2-agent-welcome">
-    <div class="v2-agent-welcome-inner">
-      <div class="v2-agent-welcome-logo-wrap">
-        <img class="v2-agent-welcome-logo" :src="brandLogo" alt="DataAgent">
-      </div>
-      <h1>欢迎使用 DataAgent</h1>
-      <AgentSelector
-        class="v2-agent-welcome-selector"
-        mode="welcome"
-        :agents="sortedAgents"
-        :selected-id="agentSelectValue"
-        :loading="agentLoading"
-        :error="agentLoadError"
-        :busy="agentTransitioning"
-        :busy-id="transitioningAgentId"
-        @select="requestAgentChange"
-        @retry="retryLoadAgents"
-      />
-      <div v-if="!agentLoading && !agentLoadError && sortedAgents.length" class="v2-agent-welcome-hint">
-        <span aria-hidden="true">←</span>
-        选择上方助手开始对话
-      </div>
-    </div>
-  </section>
-
-  <div v-else ref="workbenchRef" class="v2-workbench" :class="{ 'artifacts-open': artifactsPanelOpen && activeTopicId }">
-    <!-- Sidebar: assistant selector + topic list -->
+  <div ref="workbenchRef" class="v2-workbench" :class="{ 'artifacts-open': artifactsPanelOpen && activeTopicId }">
+    <!-- Plain-chat sidebar: new chat + search + grouped personal Web history -->
     <aside class="v2-sidebar">
       <div class="v2-sidebar-head">
-        <el-select
-          :model-value="agentSelectValue"
-          class="v2-agent-select"
-          :disabled="!sortedAgents.length || agentTransitioning"
-          title="切换助手"
-          @change="requestAgentChange"
-        >
-          <template #prefix>
-            <svg class="v2-agent-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M12 2v2" />
-              <rect x="4" y="6" width="16" height="12" rx="3" />
-              <circle cx="9" cy="12" r="1.25" fill="currentColor" stroke="none" />
-              <circle cx="15" cy="12" r="1.25" fill="currentColor" stroke="none" />
-              <path d="M9 16h6" />
-            </svg>
-          </template>
-          <el-option
-            v-for="agent in sortedAgents"
-            :key="agent.agent_id"
-            :label="agent.name"
-            :value="agent.agent_id"
-          />
-        </el-select>
-        <button class="v2-btn-new" @click="handleNewTopic">
+        <button class="v2-btn-new" data-testid="sidebar-new-btn" @click="handleNewTopic">
           <svg class="v2-btn-new-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="14" height="14"><line x1="12" y1="5" x2="12" y2="19" /><line x1="5" y1="12" x2="19" y2="12" /></svg>
-          新建会话
+          新对话
         </button>
       </div>
 
@@ -96,34 +48,6 @@
           </template>
           <div class="v2-filter-panel">
             <div class="v2-filter-group">
-              <label class="v2-filter-label" for="conversation-source">来源</label>
-              <select id="conversation-source" class="v2-filter-source" :value="filterSource" @change="handleSourceChange($event.target.value)">
-                <option value="">全部来源</option>
-                <option value="web">平台</option>
-                <option value="widget">Widget</option>
-                <option value="remote">MCP</option>
-              </select>
-            </div>
-            <div v-if="usesAdminList" class="v2-filter-group">
-              <div class="v2-filter-label">用户</div>
-              <el-select
-                v-model="filterUser"
-                size="small"
-                clearable
-                filterable
-                remote
-                reserve-keyword
-                :teleported="false"
-                :remote-method="fetchFilterUsers"
-                :loading="filterUsersLoading"
-                placeholder="全部用户"
-                class="v2-filter-select"
-                @visible-change="handleUserSelectVisible"
-              >
-                <el-option v-for="u in filterUserOptions" :key="u.value" :label="u.label" :value="u.value" />
-              </el-select>
-            </div>
-            <div class="v2-filter-group">
               <div class="v2-filter-label">状态</div>
               <el-radio-group v-model="filterStatus" size="small" class="v2-filter-radios">
                 <el-radio label="">全部</el-radio>
@@ -150,45 +74,34 @@
         </el-popover>
       </div>
 
-      <el-scrollbar class="v2-session-scroll" @scroll="handleSessionScroll">
+      <el-scrollbar class="v2-session-scroll">
         <div class="v2-session-list">
           <button
-            v-for="topic in filteredTopics"
-            :key="topic.topic_id"
+            v-for="row in groupedTopicRows"
+            :key="row.topic.topic_id"
             class="v2-session-item"
-            :class="{ active: topic.topic_id === activeTopicId, 'is-readonly': topic.can_continue === false }"
-            @click="handleSelectTopic(topic.topic_id)"
+            :class="{ active: row.topic.topic_id === activeTopicId, 'is-child': row.isChild }"
+            :data-testid="`session-topic-${row.topic.topic_id}`"
+            @click="handleSelectTopic(row.topic.topic_id)"
           >
-            <span class="v2-session-title" :title="topic.title">{{ topic.title || '新话题' }}</span>
-            <span class="v2-session-origin">
-              <span class="v2-session-source-badge">{{ TOPIC_SOURCE_LABELS[topic.source] || '平台' }}</span>
-              <span v-if="topic.can_continue === false" class="v2-session-owner" :title="topicOwnerLabel(topic)">{{ topicOwnerLabel(topic) }}</span>
-            </span>
-            <span v-if="isTopicWorking(topic)" class="v2-session-loading" title="正在分析中...">
+            <span v-if="row.isChild" class="v2-session-indent" aria-hidden="true">↳</span>
+            <span v-if="row.agentTag" class="v2-session-agent-tag" :class="{ 'is-child': row.isChild }">{{ row.agentTag }}</span>
+            <span class="v2-session-title" :title="row.topic.title">{{ row.topic.title || '新话题' }}</span>
+            <span v-if="isTopicWorking(row.topic)" class="v2-session-loading" title="正在分析中...">
               <svg class="v2-session-spinner" viewBox="0 0 24 24" fill="none" stroke="currentColor">
                 <circle class="v2-session-spinner-track" cx="12" cy="12" r="10" stroke-width="3" />
                 <path class="v2-session-spinner-head" d="M12 2a10 10 0 0 1 10 10" stroke-width="3" stroke-linecap="round" />
               </svg>
             </span>
             <span v-else class="v2-session-meta">
-              <span v-if="topicBadgeKind(topic) === 'awaiting'" class="v2-session-await" title="等待你的选择">待输入</span>
-              <span v-else-if="topicBadgeKind(topic) === 'awaiting_permission'" class="v2-session-await is-permission" title="等待你的确认">待确认</span>
-              <span v-else-if="topicBadgeKind(topic) === 'error'" class="v2-session-dot is-error" title="执行失败" />
-              <span v-else-if="topicBadgeKind(topic) === 'suspended'" class="v2-session-dot is-suspended" title="已取消" />
-              {{ formatTime(topic.updated_at || topic.created_at) }}
+              <span v-if="topicBadgeKind(row.topic) === 'awaiting'" class="v2-session-await" title="等待你的选择">待输入</span>
+              <span v-else-if="topicBadgeKind(row.topic) === 'awaiting_permission'" class="v2-session-await is-permission" title="等待你的确认">待确认</span>
+              <span v-else-if="topicBadgeKind(row.topic) === 'error'" class="v2-session-dot is-error" title="执行失败" />
+              <span v-else-if="topicBadgeKind(row.topic) === 'suspended'" class="v2-session-dot is-suspended" title="已取消" />
+              {{ formatTime(row.topic.updated_at || row.topic.created_at) }}
             </span>
           </button>
-          <div v-if="!filteredTopics.length" class="v2-empty-sessions">暂无话题</div>
-          <button
-            v-if="adminTopicsHasMore"
-            type="button"
-            class="v2-session-more"
-            data-testid="admin-topics-more"
-            :disabled="adminTopicsLoadingMore"
-            @click="loadMoreAdminTopics"
-          >
-            {{ adminTopicsLoadingMore ? '加载中...' : `加载更多（${topics.length} / ${adminTopicsTotal}）` }}
-          </button>
+          <div v-if="!groupedTopicRows.length" class="v2-empty-sessions">暂无话题</div>
         </div>
       </el-scrollbar>
     </aside>
@@ -196,8 +109,12 @@
     <!-- Main chat area -->
     <main class="v2-main">
       <div class="v2-main-top-bar">
-        <h2 class="v2-agent-title">{{ currentAgentName }}</h2>
-        <span v-if="isReadonlyTopic" class="v2-readonly-label" :title="topicOwnerLabel(currentTopic)">{{ topicOwnerLabel(currentTopic) }} 的会话 · 只读</span>
+        <span v-if="isChildTopic" class="v2-child-badge" data-testid="child-topic-badge">{{ currentTopicAgentName }} · 子会话</span>
+        <span v-else-if="isDirectLegacyTopic" class="v2-direct-badge" data-testid="direct-topic-badge">{{ currentTopicAgentName }}</span>
+        <h2 class="v2-agent-title">{{ mainHeaderTitle }}</h2>
+        <span v-if="isChildTopic && currentTopic?.parent_topic_id" class="v2-parent-back" data-testid="parent-back-link">
+          来自「我的助手」：<button type="button" class="v2-parent-back-btn" @click="handleSelectTopic(currentTopic.parent_topic_id)">{{ parentTopicTitle }}</button>
+        </span>
         <div class="v2-main-actions">
           <el-dropdown trigger="click" placement="bottom-end" @command="handleChatAction">
             <button
@@ -205,7 +122,6 @@
               class="v2-more-actions"
               aria-label="更多操作"
               title="更多操作"
-              :disabled="agentTransitioning"
             >
               <MoreFilled aria-hidden="true" />
             </button>
@@ -253,38 +169,36 @@
            kebab spelling lands on `el['transport-factory']`, a property nothing
            reads, and the element silently runs with no transport at all. -->
       <dataagent-conversation
-        :key="isReadonlyTopic ? 'readonly' : 'chat'"
         ref="conversationRef"
         class="v2-conversation conversation-surface"
-        :class="{ 'is-readonly': isReadonlyTopic }"
         :endpoint="activeTopicId"
-        :disabled="isReadonlyTopic"
-        placeholder="输入数据问题…（输入 / 调用命令）"
+        :placeholder="composerPlaceholder"
         :transportFactory.prop="conversationTransportFactory"
-        :endpointResolver.prop="isReadonlyTopic ? null : resolveConversationEndpoint"
+        :endpointResolver.prop="isChildTopic ? null : resolveConversationEndpoint"
         :composerConfig.prop="conversationComposerConfig"
         @dataagent-run-change="handleConversationRunChange"
         @dataagent-complete="handleConversationComplete"
         @dataagent-error="handleConversationError"
         @dataagent-ready="handleConversationReady"
+        @dataagent-open-topic="handleOpenChildTopic"
+        @dataagent-reply-child="handleReplyFromChild"
+        @dataagent-clear-quote="quotedTopic = null"
+        @dataagent-restore-quote="handleRestoreQuote"
       >
         <div slot="empty" class="v2-sdk-empty">
-          <template v-if="!isReadonlyTopic">
-            <div v-if="!settings.providers.length" class="v2-config-empty">
-              <div class="v2-config-empty-title">还没有可用的模型</div>
-              <div class="v2-config-empty-text">请先完成模型配置。</div>
-            </div>
-            <div class="v2-landing-greeting">您好，我是<span class="v2-landing-agent-name">{{ currentAgentName }}</span>。</div>
-            <div class="v2-landing-suggestions-title">您可以问我以下问题</div>
-          </template>
-          <span v-else>暂无消息</span>
+          <div v-if="!settings.providers.length" class="v2-config-empty">
+            <div class="v2-config-empty-title">还没有可用的模型</div>
+            <div class="v2-config-empty-text">请先完成模型配置。</div>
+          </div>
+          <div class="v2-landing-greeting">有什么可以帮你？</div>
+          <div class="v2-landing-suggestions-title">您可以问我以下问题</div>
         </div>
       </dataagent-conversation>
     </main>
     <ChatMcpConfigDialog
       v-if="mcpConfigOpen"
       v-model="mcpConfigOpen"
-      :agent-id="agentSelectValue"
+      :agent-id="activeAgentId"
     />
     <ScheduleFormDialog
       v-if="scheduleDialogOpen"
@@ -302,8 +216,7 @@
     />
     <TopicSearchModal
       v-model="searchModalOpen"
-      :agent-id="agentSelectValue"
-      :agent-name="currentAgentName"
+      agent-id=""
       :recent-topics="searchRecentTopics"
       :search-topics="searchOwnTopics"
       @select="handleSearchSelect"
@@ -394,21 +307,19 @@ import { DIGEST_AGENT_ID, digestConversationLocation, formatSkipReason } from '@
 import { formatRelativeTime } from '@/utils/time'
 import { topicStatusKind } from './topicStatus'
 import { normalizeTopic } from './chatMessage'
-import { TOPIC_SOURCE_LABELS } from './topicHelpers.js'
+import { DEFAULT_AGENT_ID, groupTopicsForHistory, topicAgentName } from './topicHelpers.js'
 import { PERMISSION_MODE_OPTIONS } from './permissionModes'
-import { createNl2SqlAuditTransport, createNl2SqlTransport } from './nl2sqlTransport'
+import { createNl2SqlTransport } from './nl2sqlTransport'
 import { extractLinkedWorkspacePaths, filterDeliverableFiles } from './deliverableFiles'
-import AgentSelector from './AgentSelector.vue'
 import ChatMcpConfigDialog from './ChatMcpConfigDialog.vue'
 import ScheduleFormDialog from './ScheduleFormDialog.vue'
 import TopicSearchModal from './TopicSearchModal.vue'
 import TopicShareDialog from './TopicShareDialog.vue'
-import { buildCommands } from '@opendataagent/agent-conversation'
+import { ACTIVE_RUN_STATUSES, buildCommands } from '@opendataagent/agent-conversation'
 
 const route = useRoute()
 const router = useRouter()
 const authStore = useAuthStore()
-const brandLogo = `${import.meta.env.BASE_URL}dataagent-icon.svg`
 
 // SPA 调用点显式携带 dataagent 标记（auth 启用时后端据此消费会话 Cookie），
 // 401 统一跳登录。widget 走自己的入口，不经过这里。
@@ -428,21 +339,16 @@ const { topicApi, agentApi } = api
 // ── State ────────────────────────────────────────────────────────────────────
 const agents = ref([])
 const settings = reactive({ providers: [], default_provider_id: '', default_model: '', default_context_window: 0, timezone: 'Asia/Shanghai' })
-const agentSelectValue = ref('')
-const agentLoading = ref(true)
-const agentLoadError = ref('')
-const agentTransitioning = ref(false)
-const transitioningAgentId = ref('')
-const initializedAgentId = ref('')
 // Session permission mode (latest selection). Default per design: 'default'.
 const permissionMode = ref('default')
 const topics = ref([])
 const activeTopicId = ref('')
+const quotedTopic = ref(null)
 const mcpConfigOpen = ref(false)
 const scheduleDialogOpen = ref(false)
 const shareDialogOpen = ref(false)
 const searchModalOpen = ref(false)
-const adminOwnRecentTopics = ref([])
+const ownSearchRecentTopics = ref([])
 const digestingTopic = ref(false)
 const activeTaskId = ref('')
 const isStreaming = computed(() => Boolean(activeTaskId.value))
@@ -453,46 +359,63 @@ const pendingFocus = ref({ topicId: '', messageId: '', query: '' })
 const isMacPlatform = typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent || '')
 const searchShortcutLabel = isMacPlatform ? '⌘K' : 'Ctrl K'
 
-const usesAdminList = computed(() => authStore.isAdmin)
-const canDigestCurrentTopic = computed(() => Boolean(
-  authStore.isAdmin && activeTopicId.value && agentSelectValue.value !== DIGEST_AGENT_ID
-))
-const canScheduleCurrentTopic = computed(() => Boolean(activeTopicId.value && !isReadonlyTopic.value))
-const canShareCurrentTopic = computed(() => Boolean(activeTopicId.value && !isReadonlyTopic.value))
-const currentScheduleTopic = computed(() => (
-  activeTopicId.value
-    ? { topic_id: activeTopicId.value, title: currentTopic.value?.title || '', agent_name: currentAgentName.value }
-    : null
-))
-// Sources are metadata. Administrators list everyone's conversations; each row's
-// can_continue decides whether it opens as a chat or read-only, so there is no
-// separate review mode to switch into.
-const filterSource = ref('')
 const filterStatus = ref('')
-const filterUser = ref('')
 const sortOrder = ref('updated_desc')
 const filterPopoverVisible = ref(false)
-const hasActiveFilters = computed(() =>
-  filterSource.value !== '' || filterStatus.value !== '' || sortOrder.value !== 'updated_desc' || filterUser.value !== ''
-)
+const hasActiveFilters = computed(() => filterStatus.value !== '' || sortOrder.value !== 'updated_desc')
 
-const sortedAgents = computed(() => [...agents.value].sort((left, right) => {
-  const defaultOrder = Number(Boolean(right?.is_default)) - Number(Boolean(left?.is_default))
-  if (defaultOrder) return defaultOrder
-  return String(left?.name || '').localeCompare(String(right?.name || ''), 'zh-CN')
-}))
-const activeAgent = computed(() => (
-  agents.value.find((agent) => agent.agent_id === agentSelectValue.value) || null
+const agentNameMap = computed(() => {
+  const map = new Map()
+  for (const agent of agents.value) {
+    if (agent?.agent_id) map.set(agent.agent_id, agent.name || agent.agent_id)
+  }
+  return map
+})
+
+const specialistAgents = computed(() => (
+  agents.value
+    .filter((agent) => agent?.agent_id && agent.agent_id !== DEFAULT_AGENT_ID && agent.agent_id !== DIGEST_AGENT_ID)
+    .sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'zh-CN'))
 ))
-const hasValidAgent = computed(() => (
-  !agentLoading.value && !agentLoadError.value && Boolean(activeAgent.value)
+
+const currentTopic = computed(() => (topics.value || []).find((t) => t.topic_id === activeTopicId.value) || null)
+const activeAgentId = computed(() => currentTopic.value?.agent_id || DEFAULT_AGENT_ID)
+const isChildTopic = computed(() => Boolean(currentTopic.value?.parent_topic_id))
+const isDirectLegacyTopic = computed(() => Boolean(
+  currentTopic.value
+  && !currentTopic.value.parent_topic_id
+  && currentTopic.value.agent_id
+  && currentTopic.value.agent_id !== DEFAULT_AGENT_ID
 ))
-const hasWorkspace = hasValidAgent
-const currentAgentName = computed(() => activeAgent.value?.name || '智能数据助手')
+const currentTopicAgentName = computed(() => topicAgentName(currentTopic.value, agentNameMap.value) || currentTopic.value?.agent_id || '专家助手')
+const parentTopic = computed(() => (
+  currentTopic.value?.parent_topic_id
+    ? topics.value.find((t) => t.topic_id === currentTopic.value.parent_topic_id) || null
+    : null
+))
+const parentTopicTitle = computed(() => parentTopic.value?.title || '原主会话')
+const mainHeaderTitle = computed(() => {
+  if (activeTopicId.value) return currentTopic.value?.title || '新对话'
+  return '新对话'
+})
+const composerPlaceholder = computed(() => (
+  isDirectLegacyTopic.value
+    ? '输入数据问题…（输入 / 调用命令）'
+    : '直接提问，或输入 @ 指定助手（输入 / 调用命令）'
+))
+
+const canDigestCurrentTopic = computed(() => Boolean(
+  authStore.isAdmin && activeTopicId.value && activeAgentId.value !== DIGEST_AGENT_ID
+))
+const canScheduleCurrentTopic = computed(() => Boolean(activeTopicId.value && !isChildTopic.value))
+const canShareCurrentTopic = computed(() => Boolean(activeTopicId.value && !isChildTopic.value))
+const currentScheduleTopic = computed(() => (
+  activeTopicId.value
+    ? { topic_id: activeTopicId.value, title: currentTopic.value?.title || '', agent_name: currentTopicAgentName.value }
+    : null
+))
 
 // ── Computed ─────────────────────────────────────────────────────────────────
-// Status filter values map to topicStatusKind(): '' (finished/none) is the
-// terminal-success bucket, the rest mirror the badge kinds.
 const STATUS_FILTER_KIND = {
   running: 'running',
   awaiting: 'awaiting',
@@ -502,74 +425,34 @@ const STATUS_FILTER_KIND = {
   finished: '',
 }
 
-const searchRecentTopics = computed(() => {
-  const currentAgentId = String(agentSelectValue.value || '').trim()
-  const source = usesAdminList.value ? adminOwnRecentTopics.value : topics.value
-  if (!currentAgentId) return []
-  return source.filter((t) => String(t?.agent_id || '') === currentAgentId)
-})
+const searchRecentTopics = computed(() => (
+  ownSearchRecentTopics.value.length ? ownSearchRecentTopics.value : topics.value
+))
 
-const filteredTopics = computed(() => {
-  let list = topics.value.slice()
+const groupedTopicRows = computed(() => groupTopicsForHistory(topics.value, {
+  sortOrder: sortOrder.value,
+  filterStatusKind: filterStatus.value ? STATUS_FILTER_KIND[filterStatus.value] : null,
+  statusKindOf: (topic) => topicStatusKind(topic?.current_task_status),
+  defaultAgentId: DEFAULT_AGENT_ID,
+  agentNameMap: agentNameMap.value,
+}))
 
-  if (filterSource.value) list = list.filter((t) => (t.source || 'web') === filterSource.value)
-
-  if (filterStatus.value) {
-    const wanted = STATUS_FILTER_KIND[filterStatus.value]
-    list = list.filter((t) => topicStatusKind(t.current_task_status) === wanted)
+const topicLabels = computed(() => {
+  const labels = {}
+  for (const t of topics.value) {
+    if (!t?.topic_id) continue
+    const name = topicAgentName(t, agentNameMap.value)
+    labels[t.topic_id] = [name, t.title].filter(Boolean).join(' · ') || t.topic_id
   }
-
-  const order = sortOrder.value
-  return list.slice().sort((a, b) => {
-    if (order === 'title_asc') {
-      return String(a.title || '').localeCompare(String(b.title || ''), 'zh-CN')
-    }
-    const av = order === 'created_desc' ? a.created_at : (a.updated_at || a.created_at)
-    const bv = order === 'created_desc' ? b.created_at : (b.updated_at || b.created_at)
-    return new Date(bv || 0).getTime() - new Date(av || 0).getTime()
-  })
+  return labels
 })
-
-// Search platform users across all pages of the conversation list.
-const filterUserOptions = ref([])
-const filterUsersLoading = ref(false)
-
-// Administrators filter the conversation list by platform user (da_user).
-async function fetchFilterUsers(query = '') {
-  if (!usesAdminList.value) return
-  filterUsersLoading.value = true
-  try {
-    const data = await dataagentApi.listUsers({ keyword: String(query || '').trim(), page: 1, page_size: 100 })
-    const options = (Array.isArray(data?.items) ? data.items : []).map((row) => ({
-      value: String(row.id),
-      label: row.display_name && row.display_name !== row.username ? `${row.display_name}（${row.username}）` : row.username
-    }))
-    // Keep the active selection visible even if it falls outside this result set.
-    if (filterUser.value && !options.some((o) => o.value === filterUser.value)) {
-      const prev = filterUserOptions.value.find((o) => o.value === filterUser.value)
-      if (prev) options.unshift(prev)
-    }
-    filterUserOptions.value = options
-  } catch {
-    filterUserOptions.value = []
-  } finally {
-    filterUsersLoading.value = false
-  }
-}
-
-function handleUserSelectVisible(visible) {
-  if (visible && usesAdminList.value) fetchFilterUsers('')
-}
-
-const activeTopic = computed(() => topics.value.find((t) => t.topic_id === activeTopicId.value) || null)
 
 // Session-list status badge: the active topic shows the spinner while streaming
-// locally; any topic whose server status is waiting/running also shows it.
+// locally; any topic whose server status is waiting/running/waiting_child also shows it.
 const isTopicWorking = (topic) =>
   (topic?.topic_id === activeTopicId.value && isStreaming.value) ||
   topicStatusKind(topic?.current_task_status) === 'running'
 const topicBadgeKind = (topic) => topicStatusKind(topic?.current_task_status)
-
 
 // ── Time formatting ────────────────────────────────────────────────────────
 function formatTime(dateStr) {
@@ -580,17 +463,18 @@ function formatTime(dateStr) {
 const slashCommandNames = ref([])
 const slashCommands = computed(() => buildCommands(slashCommandNames.value))
 
-async function loadSlashCommands() {
-  const id = String(agentSelectValue.value || '').trim()
+async function loadSlashCommands(targetAgentId = activeAgentId.value) {
+  const id = String(targetAgentId || '').trim()
   if (!id) {
     slashCommandNames.value = []
     return
   }
   try {
     const data = await agentApi.getAgentSlashCommands(id)
+    if (id !== activeAgentId.value) return
     slashCommandNames.value = Array.isArray(data?.slash_commands) ? data.slash_commands : []
   } catch {
-    slashCommandNames.value = []
+    if (id === activeAgentId.value) slashCommandNames.value = []
   }
 }
 
@@ -607,23 +491,10 @@ function routeMessageId() {
   return normalizeQueryValue(route.query.message_id)
 }
 
-function routeAgentId() {
-  return normalizeQueryValue(route.query.agent_id)
-}
-
-function replaceRouteAgent(agentId) {
-  const query = { ...route.query }
-  const normalizedAgentId = normalizeQueryValue(agentId)
-  if (normalizedAgentId) query.agent_id = normalizedAgentId
-  else delete query.agent_id
-  delete query.topic_id
-  delete query.message_id
-  return router.replace({ path: route.path || '/chat', query })
-}
-
 function replaceRouteTopic(topicId, messageId = '') {
   const query = { ...route.query }
   delete query.view
+  delete query.agent_id
   const normalizedTopicId = normalizeQueryValue(topicId)
   const normalizedMessageId = normalizeQueryValue(messageId)
 
@@ -657,8 +528,8 @@ async function triggerCurrentTopicDigest() {
     const skipped = Array.isArray(res?.skipped) ? res.skipped : []
     if (runs.length) {
       const run = runs[0]
-      const targetLocation = digestConversationLocation(run.topic_id, res?.digest_agent_id || DIGEST_AGENT_ID)
-      const resolvedHref = router.resolve?.(targetLocation)?.href || '/chat'
+      const targetLocation = digestConversationLocation(run.topic_id)
+      const resolvedHref = router.resolve?.(targetLocation)?.href || '/settings/topics'
       ElMessage.success({
         showClose: true,
         duration: 6000,
@@ -734,18 +605,13 @@ async function tryFocusMessage(targetTopicId, messageId, query = '') {
 }
 
 async function openSearchModal() {
-  if (!hasWorkspace.value) return
   searchModalOpen.value = true
-  const agentId = currentAgentFilterId()
-  if (usesAdminList.value && agentId) {
-    try {
-      const data = await topicApi.listTopics({ agent_id: agentId })
-      if (agentId !== currentAgentFilterId()) return
-      const raw = Array.isArray(data?.list) ? data.list : (Array.isArray(data) ? data : [])
-      adminOwnRecentTopics.value = raw.map(normalizeTopic).filter((t) => t.topic_id)
-    } catch {
-      adminOwnRecentTopics.value = []
-    }
+  try {
+    const data = await topicApi.listTopics({ page: 1, page_size: 20 })
+    const raw = Array.isArray(data?.list) ? data.list : (Array.isArray(data) ? data : [])
+    ownSearchRecentTopics.value = raw.map(normalizeTopic).filter((t) => t.topic_id)
+  } catch {
+    ownSearchRecentTopics.value = []
   }
 }
 
@@ -755,12 +621,10 @@ function searchOwnTopics(params) {
 
 let suppressRouteFocusId = ''
 
-async function handleSearchSelect({ topicId, messageId, query, agentId }) {
+async function handleSearchSelect({ topicId, messageId, query }) {
   const normalizedTopicId = normalizeQueryValue(topicId)
   const normalizedMessageId = normalizeQueryValue(messageId)
-  const selectedAgentId = normalizeQueryValue(agentId)
   if (!normalizedTopicId) return
-  if (selectedAgentId && selectedAgentId !== agentSelectValue.value) return
   if (normalizedTopicId === activeTopicId.value) {
     suppressRouteFocusId = normalizedMessageId
     replaceRouteTopic(normalizedTopicId, normalizedMessageId)
@@ -774,7 +638,7 @@ async function handleSearchSelect({ topicId, messageId, query, agentId }) {
 
 function handleGlobalSearchShortcut(event) {
   const root = workbenchRef.value
-  if (!hasWorkspace.value || !root) return
+  if (!root) return
   if (!((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && String(event.key || '').toLowerCase() === 'k')) {
     return
   }
@@ -790,10 +654,6 @@ function handleGlobalSearchShortcut(event) {
 // ── Data loading ───────────────────────────────────────────────────────────
 async function loadSettings() {
   try {
-    // Use the runtime-config path: it returns only enabled providers and a
-    // default already repaired to an enabled provider/model. Deriving the
-    // default from admin settings instead would surface disabled providers
-    // and a stale default pointing at a provider the user has not enabled.
     const config = await api.runtimeApi.getConfig()
     const enabledProviders = Array.isArray(config?.providers)
       ? config.providers.filter((p) => p?.enabled !== false && Array.isArray(p?.models) && p.models.length)
@@ -809,11 +669,9 @@ async function loadSettings() {
 }
 
 async function loadAgents() {
-  agentLoading.value = true
-  agentLoadError.value = ''
   try {
     const list = await agentApi.listAgents()
-    const normalized = (Array.isArray(list) ? list : []).map((a) => ({
+    agents.value = (Array.isArray(list) ? list : []).map((a) => ({
       agent_id: String(a?.agent_id || ''),
       name: String(a?.name || '默认助手'),
       description: String(a?.description || ''),
@@ -821,60 +679,21 @@ async function loadAgents() {
       is_builtin: Boolean(a?.is_builtin),
       preset_questions: Array.isArray(a?.preset_questions) ? a.preset_questions.filter(Boolean) : [],
     })).filter((a) => a.agent_id)
-    agents.value = normalized
-    const requestedAgentId = routeAgentId()
-    if (!requestedAgentId) {
-      agentSelectValue.value = ''
-      return
-    }
-    const matched = agents.value.find((agent) => agent.agent_id === requestedAgentId)
-    if (matched) {
-      agentSelectValue.value = matched.agent_id
-      return
-    }
-    agentSelectValue.value = ''
-    initializedAgentId.value = ''
-    ElMessage.warning('当前助手已不可用，请重新选择')
-    const navigation = replaceRouteAgent('')
-    if (navigation?.catch) navigation.catch(() => {})
-  } catch (error) {
+  } catch {
     agents.value = []
-    agentSelectValue.value = ''
-    agentLoadError.value = String(error?.message || '助手列表加载失败，请稍后重试')
-  } finally {
-    agentLoading.value = false
   }
 }
-
-// The session list is always scoped to one assistant. A deep-link agent_id in
-// the route takes priority; otherwise fall back to the live selector value
-// (defaulted in loadAgents) so a fresh entry never lists every assistant's
-// sessions before the route has been seeded.
-function currentAgentFilterId() {
-  return String(agentSelectValue.value || '').trim() || normalizeQueryValue(route.query.agent_id)
-}
-
-let adminListSequence = 0
-const ADMIN_TOPIC_PAGE_SIZE = 50
-const adminTopicsPage = ref(1)
-const adminTopicsTotal = ref(0)
-const adminTopicsLoadingMore = ref(false)
-const adminTopicsHasMore = computed(() => usesAdminList.value && topics.value.length < adminTopicsTotal.value)
 
 async function loadTopics(options = {}) {
-  const { selectDefault = true, skipRouteTopic = false } = options
-  if (usesAdminList.value) {
-    await loadAdminTopics({ openLinkedTopic: !skipRouteTopic, selectDefault })
-    return
-  }
+  const { selectDefault = false, skipRouteTopic = false } = options
   try {
-    const params = { page: 1, page_size: 50 }
-    const agentId = currentAgentFilterId()
-    if (agentId) params.agent_id = agentId
-    const data = await topicApi.listTopics(params)
-    if (agentId !== currentAgentFilterId()) return
+    const data = await topicApi.listTopics({ include_children: true })
     const rawTopics = Array.isArray(data?.list) ? data.list : (Array.isArray(data) ? data : [])
-    topics.value = rawTopics.map(normalizeTopic).filter((topic) => topic.topic_id)
+    const loaded = rawTopics.map(normalizeTopic).filter((topic) => topic.topic_id)
+    const openTopic = currentTopic.value && !loaded.some((t) => t.topic_id === currentTopic.value.topic_id)
+      ? currentTopic.value
+      : null
+    topics.value = openTopic ? [openTopic, ...loaded] : loaded
     const requestedTopicId = skipRouteTopic ? '' : routeTopicId()
     if (requestedTopicId) {
       const validTopicId = await validateRequestedTopic(requestedTopicId)
@@ -893,26 +712,18 @@ async function validateRequestedTopic(topicId) {
   let topic = topics.value.find((item) => item.topic_id === normalizedTopicId) || null
   if (!topic) {
     try {
-      topic = normalizeTopic(await (usesAdminList.value
-        ? dataagentApi.getAdminTopic(normalizedTopicId)
-        : topicApi.getTopic(normalizedTopicId)))
+      topic = normalizeTopic(await topicApi.getTopic(normalizedTopicId))
     } catch (error) {
-      if (error?.response?.status === 404) {
-        ElMessage.warning('该会话不存在或你没有续聊权限')
+      if (error?.response?.status === 404 || error?.status === 404) {
+        ElMessage.warning('该会话不存在或你没有访问权限')
         replaceRouteTopic('')
         return ''
       }
       return normalizedTopicId
     }
   }
-  const topicAgentId = normalizeQueryValue(topic?.agent_id)
-  if (topicAgentId && topicAgentId !== agentSelectValue.value) {
-    ElMessage.warning('该会话不属于当前助手，已取消会话定位')
-    replaceRouteTopic('')
-    return ''
-  }
   if (topic?.topic_id && !topics.value.some((item) => item.topic_id === topic.topic_id)) {
-    topics.value.unshift(topic)
+    topics.value = [topic, ...topics.value]
   }
   return normalizedTopicId
 }
@@ -920,98 +731,20 @@ async function validateRequestedTopic(topicId) {
 function resetActiveConversationView() {
   activeTopicId.value = ''
   activeTaskId.value = ''
+  quotedTopic.value = null
   clearPendingFocus()
   closeArtifactPreview()
 }
 
-// Administrators read every user's conversations for this assistant through the
-// admin listing; the per-row can_continue flag says which ones they may continue.
-async function loadAdminTopics({ openLinkedTopic = false, selectDefault = true, closeMissing = false } = {}) {
-  const seq = ++adminListSequence
-  try {
-    adminTopicsLoadingMore.value = false
-    const data = await dataagentApi.listAdminTopics(adminTopicParams(1))
-    if (seq !== adminListSequence) return
-    adminTopicsPage.value = 1
-    adminTopicsTotal.value = Number(data?.total) || 0
-    const loaded = (Array.isArray(data?.items) ? data.items : []).map(normalizeTopic).filter((topic) => topic.topic_id)
-    // Close before the list changes: for a moment without its row, another
-    // user's conversation would reload through the owner-only API (404).
-    if (closeMissing && activeTopicId.value && !loaded.some((topic) => topic.topic_id === activeTopicId.value)) {
-      closeConversationForFilter()
-    }
-    topics.value = loaded
-    const linkedId = openLinkedTopic ? routeTopicId() : ''
-    if (linkedId) {
-      const validTopicId = await validateRequestedTopic(linkedId)
-      if (seq !== adminListSequence) return
-      if (validTopicId) await selectTopic(validTopicId, { messageId: routeMessageId() })
-      return
-    }
-    if (activeTopicId.value && !topics.value.some((topic) => topic.topic_id === activeTopicId.value)) {
-      await ensureTopicListed(activeTopicId.value)
-    } else if (selectDefault && topics.value.length && !activeTopicId.value) {
-      await selectTopic(topics.value[0].topic_id)
-    }
-  } catch {
-    // non-fatal
-  }
-}
-
-function adminTopicParams(page) {
-  const params = { page, page_size: ADMIN_TOPIC_PAGE_SIZE, source: filterSource.value }
-  const agentId = currentAgentFilterId()
-  if (agentId) params.agent_id = agentId
-  if (filterUser.value) params.user_id = Number(filterUser.value)
-  return params
-}
-
-// The admin listing spans every user's conversations, so it is paged: the next
-// page loads when the list is scrolled to the bottom or "加载更多" is clicked.
-async function loadMoreAdminTopics() {
-  if (!adminTopicsHasMore.value || adminTopicsLoadingMore.value) return
-  const seq = adminListSequence
-  const nextPage = adminTopicsPage.value + 1
-  adminTopicsLoadingMore.value = true
-  try {
-    const data = await dataagentApi.listAdminTopics(adminTopicParams(nextPage))
-    if (seq !== adminListSequence) return
-    adminTopicsPage.value = nextPage
-    adminTopicsTotal.value = Number(data?.total) || 0
-    const known = new Set(topics.value.map((topic) => topic.topic_id))
-    const more = (Array.isArray(data?.items) ? data.items : []).map(normalizeTopic)
-      .filter((topic) => topic.topic_id && !known.has(topic.topic_id))
-    topics.value = [...topics.value, ...more]
-  } catch {
-    // non-fatal: the button stays for another try
-  } finally {
-    if (seq === adminListSequence) adminTopicsLoadingMore.value = false
-  }
-}
-
-function handleSessionScroll({ scrollTop } = {}) {
-  if (!adminTopicsHasMore.value) return
-  const wrap = document.querySelector('.v2-session-scroll .el-scrollbar__wrap')
-  if (!wrap) return
-  if (scrollTop + wrap.clientHeight >= wrap.scrollHeight - 80) loadMoreAdminTopics()
-}
-
-function topicOwnerLabel(topic) {
-  return topic?.user_display_name || topic?.username || topic?.auth_display_name
-    || (topic?.user_id != null ? `#${topic.user_id}` : '')
-    || topic?.auth_user_id || topic?.external_user_id
-    || (topic?.visitor_id ? `访客 ${String(topic.visitor_id).slice(0, 8)}` : '未知用户')
-}
-
 async function ensureTopicListed(topicId) {
   const normalizedTopicId = normalizeQueryValue(topicId)
-  if (!normalizedTopicId || topics.value.some((topic) => String(topic?.topic_id || '') === normalizedTopicId)) return
+  if (!normalizedTopicId) return
+  if (topics.value.some((topic) => String(topic?.topic_id || '') === normalizedTopicId)) return
   try {
-    const topic = await (usesAdminList.value
-      ? dataagentApi.getAdminTopic(normalizedTopicId)
-      : topicApi.getTopic(normalizedTopicId))
+    const topic = await topicApi.getTopic(normalizedTopicId)
     if (topic?.topic_id) {
-      topics.value.unshift(normalizeTopic(topic))
+      const normalized = normalizeTopic(topic)
+      topics.value = [normalized, ...topics.value.filter((t) => t.topic_id !== normalized.topic_id)]
     }
   } catch {
     // The message list can still load even when the topic summary lookup fails.
@@ -1021,34 +754,16 @@ async function ensureTopicListed(topicId) {
 async function selectTopic(topicId, options = {}) {
   const normalizedTopicId = normalizeQueryValue(topicId)
   if (!normalizedTopicId) return
+  if (!options.keepQuote) quotedTopic.value = null
   const messageId = normalizeQueryValue(options.messageId)
   pendingFocus.value = messageId
     ? { topicId: normalizedTopicId, messageId, query: String(options.query || '').trim() }
     : { topicId: '', messageId: '', query: '' }
   activeTaskId.value = ''
-  activeTopicId.value = normalizedTopicId
   await ensureTopicListed(normalizedTopicId)
+  activeTopicId.value = normalizedTopicId
 }
 
-
-// ── Chart spec helpers ────────────────────────────────────────────────────
-// Inline chart_spec written into the model's prose is stripped from display;
-// charts must come from a real tool call (rendered below that tool block).
-// The "thinking" dots show while a run is live but has not rendered any content
-// yet. Keying off rendered blocks (not turn count) keeps the indicator visible
-// after switching away and back: a resumed run rehydrates its assistant message
-// from the still-empty persisted placeholder, whose _v2state already carries one
-// empty turn, so `turns.length` is no longer 0 even though nothing has streamed.
-// A block conveys its own live progress: streaming text/thinking shows the
-// blinking cursor (or the "深度思考" badge dot) and a running tool_use shows its
-// own pending state. While one of those is the tail block, trailing dots would
-// duplicate that cue.
-// Keep a loading cue at the bottom of the reply for the whole run, not just
-// before the first block: show trailing dots whenever the active run has already
-// rendered content but its tail block is not itself streaming (between turns,
-// before a new turn's first block, after a tool/text block settled). The
-// pre-content case is covered by showTypingIndicator; a pending permission /
-// question card means the run is parked on the user, so suppress.
 // ── Suggestions ───────────────────────────────────────────────────────────
 const DEFAULT_SUGGESTIONS = [
   '最近 30 天工作流发布次数趋势',
@@ -1058,40 +773,13 @@ const DEFAULT_SUGGESTIONS = [
 ]
 
 const suggestions = computed(() => {
-  const agent = agents.value.find((a) => a.agent_id === agentSelectValue.value)
-  const questions = Array.isArray(agent?.preset_questions) ? agent.preset_questions.filter(Boolean) : []
+  const defaultAgent = agents.value.find((a) => a.agent_id === DEFAULT_AGENT_ID || a.is_default)
+  const questions = Array.isArray(defaultAgent?.preset_questions) ? defaultAgent.preset_questions.filter(Boolean) : []
   return questions.length ? questions : DEFAULT_SUGGESTIONS
 })
 
-// ── Source / filter ──────────────────────────────────────────────────────
-// A filter change keeps the open conversation when the new list still has it;
-// otherwise it closes and the empty new conversation shows.
-function closeConversationForFilter() {
-  activeTopicId.value = ''
-  activeTaskId.value = ''
-  clearPendingFocus()
-  closeArtifactPreview()
-  replaceRouteTopic('')
-}
-
-function handleSourceChange(source) {
-  if (source === filterSource.value) return
-  filterSource.value = source
-  if (usesAdminList.value) {
-    loadAdminTopics({ selectDefault: false, closeMissing: true })
-  } else if (activeTopicId.value && !filteredTopics.value.some((topic) => topic.topic_id === activeTopicId.value)) {
-    closeConversationForFilter()
-  }
-}
-
-watch(filterUser, () => {
-  if (usesAdminList.value) loadAdminTopics({ selectDefault: false, closeMissing: true })
-})
-
 function resetFilters() {
-  handleSourceChange('')
   filterStatus.value = ''
-  filterUser.value = ''
   sortOrder.value = 'updated_desc'
 }
 
@@ -1101,100 +789,76 @@ async function handleNewTopic() {
   replaceRouteTopic('')
 }
 
-async function handleSelectTopic(topicId) {
-  if (topicId === activeTopicId.value) {
+async function handleSelectTopic(topicId, options = {}) {
+  const normalizedTopicId = normalizeQueryValue(topicId)
+  if (!normalizedTopicId) return
+  if (normalizedTopicId === activeTopicId.value) {
+    if (!options.keepQuote) quotedTopic.value = null
     clearPendingFocus()
-    replaceRouteTopic(topicId)
+    replaceRouteTopic(normalizedTopicId)
     return
   }
-  await selectTopic(topicId)
-  replaceRouteTopic(topicId)
+  await selectTopic(normalizedTopicId, options)
+  replaceRouteTopic(normalizedTopicId)
 }
 
-async function requestAgentChange(agentId) {
-  const value = normalizeQueryValue(agentId)
-  if (!value || value === agentSelectValue.value || agentTransitioning.value) return
-  if (!agents.value.some((agent) => agent.agent_id === value)) return
+async function handleOpenChildTopic(event) {
+  const targetId = normalizeQueryValue(event?.detail?.topicId)
+  if (targetId) await handleSelectTopic(targetId)
+}
 
-  agentTransitioning.value = true
-  transitioningAgentId.value = value
-  try {
-    resetActiveConversationView()
-    topics.value = []
-    adminOwnRecentTopics.value = []
-    agentSelectValue.value = value
-    initializedAgentId.value = ''
-    const navigation = replaceRouteAgent(value)
-    if (navigation?.then) await navigation
-    await initializeWorkspace(value, { skipRouteTopic: true })
-  } catch (error) {
-    ElMessage.error(String(error?.message || '切换助手失败，请稍后重试'))
-  } finally {
-    agentTransitioning.value = false
-    transitioningAgentId.value = ''
+async function handleReplyFromChild() {
+  const child = currentTopic.value
+  if (!child?.parent_topic_id) return
+  quotedTopic.value = {
+    topic_id: child.topic_id,
+    title: child.title || '子会话',
+    agent_name: currentTopicAgentName.value,
   }
+  await handleSelectTopic(child.parent_topic_id, { keepQuote: true })
+  await nextTick()
+  conversationRef.value?.focus?.()
 }
 
-async function initializeWorkspace(agentId, options = {}) {
-  const value = normalizeQueryValue(agentId)
-  if (!value || initializedAgentId.value === value) return
-  initializedAgentId.value = value
-  await Promise.all([
-    loadSettings(),
-    loadTopics({ selectDefault: false, skipRouteTopic: Boolean(options.skipRouteTopic) }),
-  ])
-  void loadSlashCommands()
+function handleRestoreQuote(event) {
+  const restored = event?.detail?.quotedTopic
+  if (restored?.topic_id) quotedTopic.value = restored
 }
 
-async function retryLoadAgents() {
-  await loadAgents()
-  if (agentSelectValue.value) await initializeWorkspace(agentSelectValue.value)
-}
-
-// ── Send message ───────────────────────────────────────────────────────────
-// The send -> deliver -> stream -> reconcile lifecycle lives in the shared
-// engine. Routing (onTopicEnsured), scroll (messages watcher), topic-list
-// refresh (reloadTopicsAfterRun), and error toasts (notifyError) are wired
-// through the engine options at setup.
-// Enter 发送，Shift + Enter 换行;输入法组合输入期间的回车用于确认候选词,不发送。
-// Explicit stop: cancel the backend task (engine marks the topic suspended).
-// Generic Chat V2 permission confirmation: post the user's allow/deny for a
-// paused run. The streamed permission_decision record reconciles the card state.
-// The built-in AskUserQuestion tool_use streams as its own block, but it is
-// rendered as the QuestionSelectionCard (driven by the question_request record),
-// so the raw tool block is suppressed to avoid a duplicate.
-// AskUserQuestion: post the user's selection for a run paused in waiting_input.
-// The streamed question_answer record reconciles the card into its answered state.
-// Permission mode pill: reflects the active topic's latest selection and pushes
-// switches immediately (the next task picks up the new mode; deliver-message also
-// carries it as a fallback). New (topic-less) sessions use the pill value at create.
-const currentTopic = computed(() => (topics.value || []).find((t) => t.topic_id === activeTopicId.value) || null)
-// Only the admin listing sets can_continue=false: another user's conversation,
-// opened read-only through the admin message and file endpoints.
-const isTopicReadonly = (topicId) => (topics.value || []).some((t) => t.topic_id === topicId && t.can_continue === false)
-const isReadonlyTopic = computed(() => Boolean(activeTopicId.value) && isTopicReadonly(activeTopicId.value))
 watch(currentTopic, (topic) => {
   if (topic && topic.permission_mode) permissionMode.value = topic.permission_mode
 }, { immediate: true })
-// Retry from a failed reply's error card: the engine re-asks the question that
-// produced it as a new turn, so the conversation can continue.
+
+watch(activeAgentId, (id) => {
+  void loadSlashCommands(id)
+})
+
 // ── Conversation files: composer upload + right-side artifact panel ──────────
-const conversationComposerConfig = computed(() => ({
-  providers: settings.providers,
-  default_provider_id: settings.default_provider_id,
-  default_model: settings.default_model,
-  defaultContextWindow: settings.default_context_window,
-  permissionModes: PERMISSION_MODE_OPTIONS,
-  permissionMode: currentTopic.value?.permission_mode || permissionMode.value,
-  slashCommands: slashCommands.value,
-  suggestions: suggestions.value,
-  uploadBeforeConversation: true,
-}))
+const conversationComposerConfig = computed(() => {
+  const mainChat = !isChildTopic.value && !isDirectLegacyTopic.value
+  return {
+    providers: settings.providers,
+    default_provider_id: settings.default_provider_id,
+    default_model: settings.default_model,
+    defaultContextWindow: settings.default_context_window,
+    permissionModes: PERMISSION_MODE_OPTIONS,
+    permissionMode: currentTopic.value?.permission_mode || permissionMode.value,
+    slashCommands: slashCommands.value,
+    suggestions: suggestions.value,
+    mentionAgents: mainChat ? specialistAgents.value : [],
+    quotedTopic: mainChat ? quotedTopic.value : null,
+    replyTarget: isChildTopic.value
+      ? { parent_topic_id: currentTopic.value.parent_topic_id, agent_name: currentTopicAgentName.value }
+      : null,
+    topicLabels: topicLabels.value,
+    uploadBeforeConversation: true,
+  }
+})
 
 function conversationTransportFactory(topicId) {
-  const transport = isTopicReadonly(topicId)
-    ? createNl2SqlAuditTransport(dataagentApi, topicId)
-    : createNl2SqlTransport(api, topicId, { getAgentId: () => agentSelectValue.value })
+  const transport = createNl2SqlTransport(api, topicId, {
+    getAgentId: () => topics.value.find((t) => t.topic_id === topicId)?.agent_id || DEFAULT_AGENT_ID,
+  })
   return {
     ...transport,
     async loadConversation() {
@@ -1208,11 +872,11 @@ function conversationTransportFactory(topicId) {
 }
 
 async function resolveConversationEndpoint(context = {}) {
-  if (isReadonlyTopic.value) return ''
+  if (isChildTopic.value) return ''
   if (activeTopicId.value) return activeTopicId.value
   const content = String(context.content || '').trim()
   const created = normalizeTopic(await topicApi.createTopic(content ? content.slice(0, 60) : '新话题', {
-    agent_id: agentSelectValue.value || undefined,
+    agent_id: DEFAULT_AGENT_ID,
     permission_mode: context.settings?.permission_mode || permissionMode.value || undefined,
   }))
   if (!created.topic_id) throw new Error('创建话题未返回 topic_id')
@@ -1228,6 +892,7 @@ const SDK_TO_TOPIC_STATUS = {
   running: 'running',
   waiting_input: 'waiting_input',
   waiting_permission: 'waiting_permission',
+  waiting_child: 'waiting_child',
   finished: 'finished',
   failed: 'error',
   cancelled: 'suspended',
@@ -1243,7 +908,7 @@ function updateActiveTopicRun(detail = {}) {
 
 function handleConversationRunChange(event) {
   const detail = event?.detail || {}
-  const active = ['queued', 'running', 'waiting_input', 'waiting_permission'].includes(detail.status)
+  const active = ACTIVE_RUN_STATUSES.has(detail.status)
   activeTaskId.value = active ? String(detail.taskId || '') : ''
   updateActiveTopicRun(detail)
 }
@@ -1344,12 +1009,11 @@ function toggleArtifactsPanel() {
 async function refreshArtifacts() {
   const seq = ++artifactListSequence
   const topicId = activeTopicId.value
-  const audit = isTopicReadonly(topicId)
   artifactsError.value = ''
   if (!topicId) { artifacts.value = []; artifactsLoading.value = false; return }
   artifactsLoading.value = true
   try {
-    const res = await (audit ? dataagentApi.listAdminTopicFiles(topicId) : topicApi.listFiles(topicId))
+    const res = await topicApi.listFiles(topicId)
     if (seq !== artifactListSequence) return
     artifacts.value = Array.isArray(res?.files) ? res.files : []
   } catch {
@@ -1360,9 +1024,7 @@ async function refreshArtifacts() {
 }
 
 function readArtifactBlob(topicId, relPath) {
-  return isTopicReadonly(topicId)
-    ? dataagentApi.fetchAdminTopicFile(topicId, relPath)
-    : topicApi.fetchFileBlob(topicId, relPath)
+  return topicApi.fetchFileBlob(topicId, relPath)
 }
 
 // 登录态下浏览器裸链接导航带不上 dataagent 标记头，SPA 的文件下载统一走
@@ -1421,7 +1083,7 @@ watch(isStreaming, (now, prev) => {
 // files it links from the latest stored messages once the run ends.
 async function addLinksFromLatestAnswers() {
   const topicId = activeTopicId.value
-  if (!topicId || isTopicReadonly(topicId)) return
+  if (!topicId) return
   try {
     const page = await topicApi.getTopicMessages(topicId, { page: 1, page_size: 4, order: 'desc' })
     if (topicId !== activeTopicId.value) return
@@ -1438,60 +1100,24 @@ watch(activeTopicId, () => {
   if (artifactsPanelOpen.value) refreshArtifacts()
 })
 
-// Following the stream and resizing the composer now belong to the element:
-// it owns the scroll container and the textarea, so the shell has nothing to
-// pin or measure. The watchers that did it here referenced the old engine's
-// refs and were left behind when it was removed.
-
 // ── Lifecycle ─────────────────────────────────────────────────────────────
 onMounted(async () => {
   window.addEventListener('keydown', handleGlobalSearchShortcut)
-  await loadAgents()
-  if (agentSelectValue.value) await initializeWorkspace(agentSelectValue.value)
+  await Promise.all([
+    loadSettings(),
+    loadTopics({ selectDefault: false }),
+    loadAgents(),
+  ])
+  void loadSlashCommands(activeAgentId.value)
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', handleGlobalSearchShortcut)
 })
 
-watch(agentSelectValue, () => {
-  mcpConfigOpen.value = false
-  searchModalOpen.value = false
-  adminOwnRecentTopics.value = []
-})
-
-watch(() => route.query.agent_id, async (rawAgentId) => {
-  if (agentLoading.value) return
-  const nextAgentId = normalizeQueryValue(rawAgentId)
-  if (!nextAgentId) {
-    agentSelectValue.value = ''
-    initializedAgentId.value = ''
-    resetActiveConversationView()
-    return
-  }
-  const matched = agents.value.find((agent) => agent.agent_id === nextAgentId)
-  if (!matched) {
-    agentSelectValue.value = ''
-    initializedAgentId.value = ''
-    resetActiveConversationView()
-    ElMessage.warning('当前助手已不可用，请重新选择')
-    const navigation = replaceRouteAgent('')
-    if (navigation?.catch) navigation.catch(() => {})
-    return
-  }
-  if (agentSelectValue.value !== nextAgentId) {
-    resetActiveConversationView()
-    agentSelectValue.value = nextAgentId
-    initializedAgentId.value = ''
-  }
-  // Re-query both sources: widget mode also honors the assistant filter.
-  await initializeWorkspace(nextAgentId)
-})
-
 watch(
   () => [route.query.topic_id, route.query.message_id],
   async ([topicId, messageId]) => {
-    if (!hasValidAgent.value) return
     const normalizedTopicId = normalizeQueryValue(topicId)
     const normalizedMessageId = normalizeQueryValue(messageId)
     if (!normalizedTopicId) return
@@ -1501,9 +1127,6 @@ watch(
       await selectTopic(validTopicId, { messageId: normalizedMessageId })
       return
     }
-    // Nothing to clear when there is no target: the element highlights the
-    // message briefly and lets the highlight expire on its own, so the shell
-    // no longer tracks which message it pointed at.
     if (normalizedMessageId) {
       if (suppressRouteFocusId === normalizedMessageId) {
         suppressRouteFocusId = ''
@@ -1931,18 +1554,53 @@ watch(
 
 .v2-session-item:hover { background: #f0f3f8; }
 .v2-session-item.active { background: #e8eef8; }
-.v2-session-item.is-readonly {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 4px 8px;
+.v2-session-item.is-child {
+  padding: 6px 10px 6px 18px;
 }
-.v2-session-item.is-readonly .v2-session-origin {
-  grid-area: 2 / 1 / 3 / -1;
-  max-width: none;
+.v2-session-indent {
+  flex: none;
+  font-size: 12px;
+  color: #9aa5b4;
 }
-.v2-session-item.is-readonly :is(.v2-session-meta, .v2-session-loading) {
-  grid-area: 1 / 2;
+.v2-session-agent-tag {
+  flex: none;
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 6px;
+  border-radius: 8px;
+  font-size: 11px;
+  line-height: 17px;
+  background: #e3eafa;
+  color: #2f5fc4;
 }
+.v2-session-item.is-child .v2-session-title {
+  font-size: 12.5px;
+}
+.v2-child-badge,
+.v2-direct-badge {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 10px;
+  font-size: 12px;
+  background: #e3eafa;
+  color: #2f5fc4;
+}
+.v2-parent-back {
+  flex: none;
+  font-size: 12px;
+  color: #5b6675;
+}
+.v2-parent-back-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: #2f5fc4;
+  font: inherit;
+  cursor: pointer;
+}
+.v2-parent-back-btn:hover { text-decoration: underline; }
 
 .v2-session-title {
   flex: 1;

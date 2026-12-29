@@ -168,11 +168,11 @@ describe('Knowledge management page', () => {
     const links = wrapper.findAll('.entry-sources .el-link')
     expect(links).toHaveLength(3)
     await links[0].trigger('click')
-    expect(push).toHaveBeenLastCalledWith({ path: '/chat', query: { agent_id: 'digest-agent', topic_id: 'digest' } })
+    expect(push).toHaveBeenLastCalledWith({ path: '/settings/topics', query: { topic_id: 'digest' } })
     await links[1].trigger('click')
-    expect(push).toHaveBeenLastCalledWith({ path: '/chat', query: { agent_id: 'a', topic_id: 'source-topic' } })
+    expect(push).toHaveBeenLastCalledWith({ path: '/settings/topics', query: { topic_id: 'source-topic' } })
     await links[2].trigger('click')
-    expect(push).toHaveBeenLastCalledWith({ path: '/chat', query: { agent_id: 'a', topic_id: 'widget-source' } })
+    expect(push).toHaveBeenLastCalledWith({ path: '/settings/topics', query: { topic_id: 'widget-source' } })
     expect(wrapper.find('.entry-sources').text()).toContain('来源摘要')
 
     // Save edits while staying pending (including domain & canonical_subject)
@@ -427,11 +427,11 @@ describe('Knowledge management page', () => {
     expect(wrapper.text()).toContain('共 3 个任务')
     expect(wrapper.text()).toContain('没有符合条件的已完成任务')
 
-    // Link navigates to the digest conversation via conversationLocation.
+    // Link navigates to the digest conversation via adminTopicLocation without requiring agent_id.
     wrapper.vm.openDigestRun({ agent_id: 'a', topic_id: 'digest-topic-9' })
     expect(push).toHaveBeenLastCalledWith({
-      path: '/chat',
-      query: { agent_id: 'digest-agent', topic_id: 'digest-topic-9' }
+      path: '/settings/topics',
+      query: { topic_id: 'digest-topic-9' }
     })
 
     // Explicit all-assistants omits agent_id.

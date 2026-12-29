@@ -20,6 +20,15 @@ from core.agent_runtime import (_build_system_prompt, _build_mcp_servers, _build
 from core.context_governance import build_governance_settings
 from core import live_events
 from core.interaction_policy import plan_deadline, question_deadline
+from core.main_assistant import (
+    NO_AVAILABLE_AGENT_MESSAGE,
+    DelegationBudgetExhaustedError,
+    DelegationDeniedError,
+    DelegationError,
+    build_delegation_resume_prompt,
+    build_delegation_system_prompt,
+    validate_delegation_tool_args,
+)
 from core.pi_event_writer import PiEventWriter
 from core.pi_runtime import PiRunContext, accumulate_usage, execute_pi_run
 from core.sandbox_config import build_sandbox_config
@@ -71,6 +80,10 @@ class TaskExecutionInput:
     workspace_before: dict[str, tuple[int, str]] | None = None
     # False when nobody can answer questions or approve operations (MCP).
     interactive: bool = True
+    # Trusted control-plane delegation state; never populated from user input.
+    delegation_config: dict[str, Any] | None = None
+    routing: dict[str, Any] | None = None
+    parent_budget: dict[str, int] | None = None
 
 
 @dataclass
@@ -81,6 +94,7 @@ class TaskExecutionResult:
     error: dict[str, Any] | None = None
     provider_id: str = ""
     model: str = ""
+    delegated_child_task_id: str | None = None
 
 
 async def _execute_task_stream(params: TaskExecutionInput, *,
@@ -99,7 +113,10 @@ async def _execute_task_stream(params: TaskExecutionInput, *,
     saved = store.get_session_checkpoint(params.topic_id)
     state = dict(saved["state"]) if saved and saved["task_id"] == params.task_id else {}
     previous_usage = dict(state.get("usage") or {})
+    child_usage = dict((params.routing or {}).get("child_usage") or {})
     interaction = state.get("interaction") or {}
+    pending_result = (params.routing or {}).get("pending_result")
+    consume_delegation_no: int | None = None
     prompt = params.question
     operation = None
     if interaction:
@@ -109,12 +126,31 @@ async def _execute_task_stream(params: TaskExecutionInput, *,
             "user_response":interaction["result"]},ensure_ascii=False)
         if interaction["kind"] == "permission" and interaction["result"].get("decision") == "allow":
             operation = store.claim_confirmed_operation(topic_id=params.topic_id,task_id=params.task_id,request_id=interaction["request_id"])
+    elif isinstance(pending_result, dict) and pending_result:
+        include_original = (
+            str((params.routing or {}).get("mode") or "") in {"directed", "quote"}
+            and not (saved and saved["task_id"] == params.task_id)
+        )
+        prompt = build_delegation_resume_prompt(
+            pending_result=pending_result,
+            original_question=params.question,
+            include_original_question=include_original,
+        )
+        consume_delegation_no = int(pending_result.get("delegation_no") or 0) or None
     limits = params.runtime_limits or resolve_run_limits(cfg,
         agent_max_turns=int((snapshot or {}).get("max_turns") or 0),total_timeout_seconds=params.timeout_seconds)
     limits = dict(limits)
-    limits["total_timeout_seconds"] -= math.ceil(previous_usage.get("elapsed_seconds",0))
-    limits["max_turns"] -= int(previous_usage.get("turns",0))
-    limits["max_tool_calls"] -= int(previous_usage.get("tool_calls",0))
+    if params.parent_budget:
+        if params.parent_budget.get("max_turns") is not None:
+            limits["max_turns"] = min(limits["max_turns"], int(params.parent_budget["max_turns"]))
+        if params.parent_budget.get("max_tool_calls") is not None:
+            limits["max_tool_calls"] = min(limits["max_tool_calls"], int(params.parent_budget["max_tool_calls"]))
+    total_elapsed = float(previous_usage.get("elapsed_seconds", 0)) + float(child_usage.get("elapsed_seconds", 0))
+    total_turns = int(previous_usage.get("turns", 0)) + int(child_usage.get("turns", 0))
+    total_tool_calls = int(previous_usage.get("tool_calls", 0)) + int(child_usage.get("tool_calls", 0))
+    limits["total_timeout_seconds"] -= math.ceil(total_elapsed)
+    limits["max_turns"] -= total_turns
+    limits["max_tool_calls"] -= total_tool_calls
     if min(limits["total_timeout_seconds"],limits["max_turns"]) <= 0 or limits["max_tool_calls"] < 0:
         raise ValueError("PI_LIMIT_EXCEEDED: cumulative task budget exhausted")
     limits["bash_timeout_seconds"] = min(limits["bash_timeout_seconds"],limits["total_timeout_seconds"])
@@ -162,6 +198,11 @@ async def _execute_task_stream(params: TaskExecutionInput, *,
             system_prompt += "\n" + (Path(__file__).parents[1]/"prompts/plan_mode.md").read_text()
         if not params.interactive:
             system_prompt += "\n" + (Path(__file__).parents[1]/"prompts/non_interactive_mode.md").read_text()
+        if params.delegation_config and params.delegation_config.get("enabled"):
+            system_prompt += "\n\n" + build_delegation_system_prompt(
+                params.delegation_config.get("candidates") or [],
+                remaining=int(params.delegation_config.get("remaining") or 0),
+            )
         await asyncio.to_thread(store.record_task_system_prompt,params.task_id,system_prompt)
         approved_tools = (
             await asyncio.to_thread(store.get_topic_approved_tools, params.topic_id)
@@ -178,6 +219,7 @@ async def _execute_task_stream(params: TaskExecutionInput, *,
             approved_tools=approved_tools,
             sandbox_tools=(snapshot or {}).get("sandbox_tools", []),
             mcp_tool_selection=(snapshot or {}).get("mcp_tool_selection", {}),
+            delegation=params.delegation_config if (params.delegation_config and params.delegation_config.get("enabled")) else None,
             turn_offset=int(previous_usage.get("turns",0)),
             allow_questions=cfg.dataagent_ask_user_question_enabled,
             interactive=params.interactive,
@@ -186,6 +228,7 @@ async def _execute_task_stream(params: TaskExecutionInput, *,
             max_output_tokens=target.get("max_output_tokens"),context_window=target.get("context_window"),
             governance_settings=build_governance_settings(cfg,provider_env),**limits)
         writer = PiEventWriter(store,params.task_id,params.topic_id,initial_turn_index=int(previous_usage.get("turns",0)))
+        delegation_outcome: dict[str, Any] = {}
 
         async def commit(checkpoint,request,elapsed,token_usage,*,allow_cancel_requested=False):
             next_state = {"plan_approved":plan_approved,"usage":{
@@ -194,6 +237,26 @@ async def _execute_task_stream(params: TaskExecutionInput, *,
                 "tool_calls":previous_usage.get("tool_calls",0)+int(checkpoint.get("tool_calls") or 0),
                 "tokens":accumulate_usage(previous_usage.get("tokens"),token_usage)},
                 "workspace_before":params.workspace_before}
+            if request and request.get("kind") == "delegate":
+                try:
+                    target_name, sub_task = validate_delegation_tool_args(request.get("payload"))
+                    handoff = await asyncio.to_thread(
+                        store.accept_delegation,
+                        parent_task_id=params.task_id,
+                        target_agent_name=target_name,
+                        sub_prompt=sub_task,
+                        tool_call_id=str((request.get("payload") or {}).get("tool_call_id") or ""),
+                        request_id=str(request.get("request_id") or ""),
+                        checkpoint=checkpoint,
+                        expected_version=int((saved or {}).get("version", 0)),
+                        state=next_state,
+                        turn_index=writer.turn_index,
+                        consume_delegation_no=consume_delegation_no,
+                    )
+                    delegation_outcome["child_task_id"] = str(handoff.get("child_task_id") or "")
+                except DelegationError as exc:
+                    delegation_outcome["error"] = exc
+                return
             card = None
             if request:
                 kind = request["kind"]; data=request["payload"]; request_id=request["request_id"]
@@ -219,9 +282,18 @@ async def _execute_task_stream(params: TaskExecutionInput, *,
                     if data.get("tool_title"): card["data"]["tool_title"]=data["tool_title"]
                     if kind == "plan": next_state["plan_approved"]=False
                 next_state["interaction"]["deadline_at"] = deadline
-            await asyncio.to_thread(store.commit_session_segment,task_id=params.task_id,checkpoint=checkpoint,
-                expected_version=int((saved or {}).get("version",0)),state=next_state,card=card,turn_index=writer.turn_index,
-                allow_cancel_requested=allow_cancel_requested)
+            commit_kwargs: dict[str, Any] = {
+                "task_id": params.task_id,
+                "checkpoint": checkpoint,
+                "expected_version": int((saved or {}).get("version", 0)),
+                "state": next_state,
+                "card": card,
+                "turn_index": writer.turn_index,
+                "allow_cancel_requested": allow_cancel_requested,
+            }
+            if consume_delegation_no is not None:
+                commit_kwargs["consume_delegation_no"] = consume_delegation_no
+            await asyncio.to_thread(store.commit_session_segment, **commit_kwargs)
 
         async def operation_result(payload):
             await asyncio.to_thread(store.save_confirmed_operation_result,topic_id=params.topic_id,task_id=params.task_id,
@@ -237,10 +309,40 @@ async def _execute_task_stream(params: TaskExecutionInput, *,
             outcome = await execute_pi_run(ctx,writer=writer,cancel_reason=cancelled,segment_handler=commit,operation_handler=operation_result)
         finally:
             live_events.close_channel(params.task_id)
+        if delegation_outcome.get("error") is not None:
+            exc = delegation_outcome["error"]
+            total_usage = accumulate_usage(previous_usage.get("tokens"), outcome.usage) or None
+            if isinstance(exc, DelegationDeniedError):
+                return TaskExecutionResult(
+                    task_status="error",
+                    content=NO_AVAILABLE_AGENT_MESSAGE,
+                    usage=total_usage,
+                    error={"code": "agent_access_denied", "message": NO_AVAILABLE_AGENT_MESSAGE},
+                    provider_id=provider_id,
+                    model=model,
+                )
+            if isinstance(exc, DelegationBudgetExhaustedError):
+                return TaskExecutionResult(
+                    task_status="error",
+                    content="单轮执行超时",
+                    usage=total_usage,
+                    error={"code": "PI_RUN_TIMEOUT", "message": "单轮执行超时"},
+                    provider_id=provider_id,
+                    model=model,
+                )
+            return TaskExecutionResult(
+                task_status="error",
+                content=str(exc),
+                usage=total_usage,
+                error={"code": "delegation_invalid", "message": str(exc)},
+                provider_id=provider_id,
+                model=model,
+            )
         return TaskExecutionResult(task_status="parked" if outcome.terminal_status=="parked" else from_engine_outcome(outcome.terminal_status),
             content=outcome.answer or outcome.error_message,usage=accumulate_usage(previous_usage.get("tokens"),outcome.usage) or None,
             error={"code":outcome.error_code,"message":outcome.error_message} if outcome.error_code else None,
-            provider_id=provider_id,model=model)
+            provider_id=provider_id,model=model,
+            delegated_child_task_id=delegation_outcome.get("child_task_id") or None)
     finally:
         shutil.rmtree(injection_dir, ignore_errors=True)
 

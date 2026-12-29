@@ -1620,4 +1620,74 @@ describe('WidgetChat unified conversation', () => {
     }))
     expect(rendered).toEqual(PERMISSION_MODE_OPTIONS.map(({ value, label, desc }) => ({ value, label, desc })))
   })
+
+  it('groups default-assistant sub-conversations, opens child with SQL and back-link, and quotes back to Widget parent', async () => {
+    apiMocks.topicApi.listTopics.mockResolvedValue([
+      topic('w-parent', '华东退货率分析', {
+        agent_id: 'agent_default',
+        updated_at: '2026-12-28T08:00:00',
+      }),
+      topic('w-child', '华东退货率', {
+        agent_id: 'agent_sales',
+        parent_topic_id: 'w-parent',
+        agent: { agent_id: 'agent_sales', name: '销售问数' },
+        updated_at: '2026-12-28T08:05:00',
+      }),
+    ])
+    apiMocks.topicApi.getTopicMessages.mockImplementation(async (id) => ({
+      items: id === 'w-child'
+        ? [{ message_id: 'cm1', sender_type: 'assistant', content: '华东退货率 4.8%', blocks: [{ type: 'tool_use', tool_id: 'sql-1', tool_name: 'run_sql', input: { sql: 'SELECT 4.8' }, output: '4.8' }, { type: 'main_text', text: '华东退货率 4.8%' }] }]
+        : [{ message_id: 'pm1', sender_type: 'assistant', content: '销售问数结果：4.8%' }],
+      total: 1,
+    }))
+
+    const { wrapper, state } = mountChat({
+      config: { displayMode: 'inline', agentId: 'agent_default' },
+    })
+    await settle(false)
+
+    expect(apiMocks.topicApi.listTopics).toHaveBeenCalledWith(expect.objectContaining({
+      agent_id: 'agent_default',
+      include_children: true,
+    }))
+    const childBtn = wrapper.get('[data-testid="history-topic-w-child"]')
+    expect(childBtn.classes()).toContain('is-child')
+    expect(childBtn.text()).toContain('销售问数 · 子会话')
+
+    await childBtn.trigger('click')
+    await settle(false)
+    expect(state.topicId).toBe('w-child')
+    expect(wrapper.get('[data-testid="widget-child-bar"]').text()).toContain('销售问数 · 子会话')
+    expect(wrapper.get('[data-testid="widget-parent-back"]').text()).toContain('来自「我的助手」：华东退货率分析')
+
+    // Click 「回复」 in child -> returns to Widget parent with removable quote chip
+    convShadow(wrapper).querySelector('[part~="child-reply-button"]').click()
+    await settle(false)
+    expect(state.topicId).toBe('w-parent')
+    expect(convShadow(wrapper).querySelector('.dac-quote-bar')?.textContent).toContain('销售问数 · 华东退货率')
+
+    await typeAndSend(wrapper, '按品类拆')
+    expect(apiMocks.taskApi.deliverMessage).toHaveBeenCalledWith(expect.objectContaining({
+      topic_id: 'w-parent',
+      content: '按品类拆',
+      quoted_topic_id: 'w-child',
+    }))
+  })
+
+  it('treats waiting_child as active working state in Widget', async () => {
+    const { wrapper, state } = mountChat({
+      config: { displayMode: 'inline', agentId: 'agent_default' },
+    })
+    await settle(false)
+    await wrapper.get('[data-testid="history-topic-topic-1"]').trigger('click')
+    await settle(false)
+
+    const el = wrapper.element.querySelector('dataagent-widget-conversation')
+    el.dispatchEvent(new CustomEvent('dataagent-run-change', {
+      detail: { taskId: 'task-parent-1', status: 'waiting_child', detail: '' },
+    }))
+    await nextTick()
+    expect(state.isBusy).toBe(true)
+    expect(wrapper.get('[data-testid="history-topic-topic-1"]').find('.query-session-spinner').exists()).toBe(true)
+  })
 })

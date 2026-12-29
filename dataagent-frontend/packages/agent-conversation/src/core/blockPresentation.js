@@ -10,7 +10,7 @@ export const blocksOf = (message) => {
 }
 
 const identityOf = (block) => {
-  const id = [block.id, block.tool_use_id, block.tool_id, block.requestId, block.request_id]
+  const id = [block.id, block.tool_use_id, block.tool_id, block.requestId, block.request_id, block.child_task_id]
     .find(value => value !== undefined && value !== null && value !== '')
   if (id !== undefined && id !== null && id !== '') return `${block.type}:id:${id}`
   if (!block[SYNTHETIC_BLOCK_POSITION] && block.blockIndex != null) {

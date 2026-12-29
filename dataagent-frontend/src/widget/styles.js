@@ -595,6 +595,64 @@ export const WIDGET_STYLES = `
   background: color-mix(in srgb, var(--accent) 10%, #fff);
 }
 
+.query-session-item.is-child {
+  padding: 6px 10px 6px 18px;
+}
+
+.query-session-indent {
+  flex: none;
+  font-size: 11px;
+  color: #9aa5b4;
+}
+
+.query-session-agent-tag {
+  flex: none;
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 5px;
+  border-radius: 7px;
+  font-size: 10px;
+  line-height: 16px;
+  background: #e3eafa;
+  color: #2f5fc4;
+}
+
+.query-child-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line-soft);
+  background: #f8fafd;
+  font-size: 12px;
+}
+
+.query-child-badge {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 8px;
+  background: #e3eafa;
+  color: #2f5fc4;
+}
+
+.query-child-back-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: #2f5fc4;
+  font: inherit;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.query-child-back-btn:hover { text-decoration: underline; }
+
 .query-session-item:disabled {
   opacity: 0.55;
   cursor: not-allowed;

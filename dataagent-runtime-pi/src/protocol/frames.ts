@@ -181,6 +181,12 @@ export interface CellInitPayload {
   permission_mode?: string;
   /** Session-approved non-destructive MCP tools, formatted as `${server_identity}:${tool_name}`. */
   approved_tools?: string[];
+  /** Main assistant delegation configuration, supplied only by the trusted control plane. */
+  delegation?: {
+    enabled: boolean;
+    remaining?: number;
+    candidates?: Array<{ name: string; description: string }>;
+  };
 }
 
 export function makeFrame<T extends Record<string, unknown>>(
