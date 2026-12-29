@@ -1,43 +1,40 @@
 # Tasks
 
-实施前评审[提案](proposal.md)、[话题沙箱场景](specs/conversation/topic-sandbox/spec.md)和[面板场景](specs/conversation/file-deliverables/spec.md)，再执行 `openspec instructions apply --change sandbox-providers`。按[设计](design.md)把 PR1 分成 1a 和 1b 顺序评审，两部分一起满足 PR1，随后评审 PR2。按合计估算核对增量，超过约两倍时停下报告。
+先评审[提案](proposal.md)、[话题沙箱场景](specs/conversation/topic-sandbox/spec.md)与[面板场景](specs/conversation/file-deliverables/spec.md)，再执行 `openspec instructions apply --change sandbox-providers`。按[设计](design.md)顺序评审 PR1a、PR1b。PR1 合并后才启动低优先级 PR2。按 T8 由 Neon 实施、Claude 评审。实际新增量超过估算约两倍时停止并报告。
 
-以下均为未来实施时的命令，新增测试随相应任务编写。从仓库根运行，先设 `PY=dataagent-backend/.venv-py313/bin/python`、`T=dataagent-backend/tests`、`export SKILLS_ROOT_DIR="$PWD/.claude/skills"`。涉及 Pi 或前端的终端先运行 `. "$HOME/.nvm/nvm.sh" && nvm use`。使用隔离的本地 MySQL 测试库（`SESSION_MYSQL_DATABASE` 与 `DATAAGENT_SMOKE_SCHEMA` 相同）、临时 Redis、预置镜像和离线 wheel。仅用脚本化模型 `runtime_smoke_provider.py`、本地 MCP 夹具、静态报表及模拟的外部服务。清除真实模型配置，禁止调用任何真实模型或执行 `real_model_smoke.py`。默认 E2B 用模拟 SDK，唯一可选的 E2B 实连接目标见 2.4。T1.3 以本地隔离的模拟 pip 索引提供预制测试 wheel，禁止访问公网或真实内网镜像。
+以下命令仅供实施阶段使用，新增测试和夹具随对应任务交付。从仓库根运行，先准备 Python 3.13 环境与离线依赖，设 `PY=dataagent-backend/.venv-py313/bin/python`、`T=dataagent-backend/tests`、`P=dataagent-runtime-pi`、`F=dataagent-frontend` 和 `export SKILLS_ROOT_DIR="$PWD/.claude/skills"`。涉及 Pi 或前端先执行 `. "$HOME/.nvm/nvm.sh" && nvm use`。使用隔离的本地 MySQL 测试库（`SESSION_MYSQL_DATABASE` 与 `DATAAGENT_SMOKE_SCHEMA` 一致）、临时 Redis、预置镜像、离线 wheel 和本地模拟包源。清除真实模型配置，仅用 `runtime_smoke_provider.py`、本地 MCP 夹具和静态报表，禁止真实模型调用和 `real_model_smoke.py`。E2B 默认模拟，仅 2.6 可选接入本机已运行的 Embed。
 
-## 1. PR1a 共用协议、Docker、租约、同步与释放（E1、E3、E4、E5）
+## 1. PR1a 保留 Pi 工具和 Docker 挂载（E1、E3、E4、E5、T1）
 
-- [ ] 1.1 （E1.2、E1.3、E3.5、E5.1）实现共用助手和客户端，覆盖版本及摘要握手、拆包、二进制往返、坏帧、受限流、七工具语义和组取消。用两个 `sleep 600`、先退出的 shell、重复取消、断流和本地截止时间验证无残留。运行 `"$PY" -m pytest -q "$T/test_sandbox_helper.py"`。
-- [ ] 1.2 （E4.1–E4.3、E5.2、E5.3）新增租约迁移与短事务占用、续期、代次校验、待核实和删除状态。用两个独立数据库连接争抢首次创建、模拟接管和迟到回传，核查每能力一个 ID、两能力串行写、删除后仍有清理依据。运行 `(cd dataagent-backend && .venv-py313/bin/alembic upgrade head)` 和 `DATAAGENT_TEST_MYSQL=1 "$PY" -m pytest -q "$T/test_sandbox_lease.py"`。
-- [ ] 1.3 （E1.2、E1.3、T1.1–T1.3、E4.1–E4.3）在 `Dockerfile.sandbox` 内置助手，实现 Python Docker 适配、私有目录与受保护输入，移除按段 sleep。验证默认隔离、资源与显式网络配置、无宿主挂载、助手零上传、断网原始导入错误、显式安装使用本地模拟索引、离线包复用、外部移除重建和空闲回收。更新 Docker 操作说明。运行 `docker build --network=none -f dataagent-backend/Dockerfile.sandbox -t oda-sandbox:test .`（使用本机预缓存构建层或离线依赖）和 `DATAAGENT_SANDBOX_TEST_IMAGE=oda-sandbox:test "$PY" -m pytest -q "$T/test_sandbox_config.py" "$T/test_sandbox_docker.py"`。
-- [ ] 1.4 （E3.1–E3.5、E4.2）实现基于宿主的批量推送、上传通知、技能按摘要复用与注入更新、每次调用后增量拉取。覆盖改名、删除、保留时间的同大小修改、并发上传、断点后对账、只读输入、链接替换、越界、超限、私有包排除和失败命令产物。运行 `"$PY" -m pytest -q "$T/test_sandbox_sync.py" "$T/test_topic_files.py" "$T/test_experience_injection.py"`。
-- [ ] 1.5 （E1.2、E1.3、E3.1–E3.4、E5.1）接入后端服务和 Pi 协议第 3 版，替换 Docker 管理器、挂载翻译、预热、内嵌文件工具和段末销毁。接通普通、审批恢复、折叠及终端大结果保留通知。验证无工具零创建、白名单、计划模式、分流预览、心跳、取消不中断读帧及协议不匹配。更新 `docs/handbook/architecture.md`。运行 `npm --prefix dataagent-runtime-pi run build && node --test dataagent-runtime-pi/dist/test/sandbox_client.test.js dataagent-runtime-pi/dist/test/interaction.test.js` 和 `"$PY" -m pytest -q "$T/test_pi_runtime_contract.py" "$T/test_pi_runtime_dispatch.py" "$T/test_task_executor.py"`。
-- [ ] 1.6 （E4.3、E5.1–E5.3）接通停止、各层超时、Pi 丢失、卡片断开、Docker 空闲扫描、显式及预览删除与清理重试。验证 5 秒内无 sleep、停止与失败终态、原 ID 再用、活动不被扫、删时迟到创建被清理。替换旧冒烟中“段后容器全部消失”的断言，按本次话题核验。运行 `"$PY" -m pytest -q "$T/test_sandbox_lifecycle.py" "$T/test_agent_drafts.py"`。在仅连接本地测试库的后端运行时执行 `DATAAGENT_NODE_BIN="$(command -v node)" "$PY" "$T/runtime_cancel_smoke.py"`，完成后释放后端端口供 1.8 使用。
-- [ ] 1.7 （E3.6）在主站工具完成事件后刷新已打开的文件面板。保持流未结束，验证 CSV 可下载、临时脚本隐藏、切换话题不串入旧结果。运行 `npm --prefix dataagent-frontend test -- --cache=false NL2SqlChatV2.spec.js nl2sqlTransport.spec.js deliverableFiles.spec.js`。
-- [ ] 1.8 （E1.2、E3.1–E3.4、E3.6、E4.1、E4.2、E5.1）扩展 `runtime_http_smoke.py` 及本地模型夹具。走登录、建话题、`tasks/deliver-message`、接单、`sdk-events/stream`、状态与最终消息持久化，覆盖 1+1、月度销售图表、`MCP_READ` 千行与元数据、同段新结果、上传、段内 CSV、跨段脚本、一分钟后导入离线包、外部移除重建与取消后复用。清理仅限本次话题。运行 `DATAAGENT_NODE_BIN="$(command -v node)" "$PY" "$T/runtime_http_smoke.py"`，用本地主站打开文件面板实查 E3.6。
+- [ ] 1.1 （E4.1–E4.3、E5.2、E5.3）增加租约表及占用、续租、释放、删除标记。用两个数据库连接竞争首次使用、模拟过期接管与迟到创建，验证每话题每能力一个 ID、旧拥有者不能提交、删除后仍可清理。运行 `(cd dataagent-backend && .venv-py313/bin/alembic upgrade head)` 及 `DATAAGENT_TEST_MYSQL=1 "$PY" -m pytest -q "$T/test_sandbox_lease.py"`。
+- [ ] 1.2 （E1.2、E1.3、E3.1、E4.1、E5.2）为现有 Pi 管理器提取共用接口，接入 `cell.init`、申请及 ID 确认。沿用七项工具、`FILE_TOOL`、心跳和预览。覆盖协议不匹配、无工具不创建、白名单、计划审批、两个过时初始化快照竞争。运行 `npm --prefix "$P" run build && node --test "$P/dist/test/cell_run.test.js" "$P/dist/test/interaction.test.js"` 和 `"$PY" -m pytest -q "$T/test_pi_runtime_contract.py" "$T/test_pi_runtime_dispatch.py" "$T/test_task_executor.py"`。
+- [ ] 1.3 （E1.2、E1.3、T1.2、T1.3、E3.1–E3.4、E4.1–E4.3）改造 Docker 管理器按话题重连，段末断开，保留工作区读写和结果、技能只读挂载。按段更新环境和经验，覆盖技能切换、默认隔离、挂载可见性、原始导入错误、本地模拟索引安装、离线包复用和外部移除重建。使用已有测试镜像运行 `npm --prefix "$P" run build && DATAAGENT_SANDBOX_TEST_IMAGE=oda-sandbox:test node --test "$P/dist/test/docker_sandbox.test.js"` 及 `"$PY" -m pytest -q "$T/test_sandbox_config.py" "$T/test_experience_injection.py" "$T/test_topic_files.py"`。
+- [ ] 1.4 （E4.3、E5.1–E5.3）加入 `setsid`、独立的进程组停止命令和供后端清理使用的 Pi 段外入口，覆盖停止、超时、组长先退、启动中取消、重复停止和 Pi 异常退出。替换段末强删，接入 Docker 空闲扫描、话题及预览删除、清理重试。核验两条 sleep 在 5 秒内消失、原 ID 可复用、活动实例不被扫。运行 `npm --prefix "$P" run build && node --test "$P/dist/test/sandbox_cancel.test.js"` 和 `"$PY" -m pytest -q "$T/test_sandbox_lifecycle.py" "$T/test_agent_drafts.py"`。更新 `runtime_cancel_smoke.py`，在隔离后端运行期间执行 `DATAAGENT_NODE_BIN="$(command -v node)" "$PY" "$T/runtime_cancel_smoke.py"`，结束后释放该端口。
+- [ ] 1.5 （E3.6、E3.7）在主站当前话题工具完成时刷新已打开面板，复用过滤、预览和下载。持续保持 SSE，核验 CSV 段内可见、临时文件隐藏、切换话题不串数据，模拟超时与文件消失。运行 `npm --prefix "$F" test -- --cache=false NL2SqlChatV2.spec.js nl2sqlTransport.spec.js deliverableFiles.spec.js`。
+- [ ] 1.6 （E1.2、E3.1–E3.4、E3.6、E4.1–E4.3、E5.1）更新 Docker 部署与架构说明和 `runtime_http_smoke.py`。登录、建话题、`tasks/deliver-message`、接单、`sdk-events/stream`、终态与消息持久化逐项核对。覆盖 1+1、图表技能、`MCP_READ` 千行及元数据、上传、段内 CSV、跨段脚本、一分钟后导入离线包、等卡、外部移除和取消后复用。替换全局零容器断言，只检查和清理本次话题。运行 `DATAAGENT_NODE_BIN="$(command -v node)" "$PY" "$T/runtime_http_smoke.py"`，在本地主站核对面板。
 
-## 2. PR1b 自建 E2B、部署设置与手册（E1、E3、E4、E5、T1）
+## 2. PR1b 内网 E2B 与文件交付（E1、E3、E4、E5、T1）
 
-- [ ] 2.1 （E1.1、E1.3）贯通管理员设置、归一化存储与前端表单。验证默认 Docker、E2B 地址及模板校验、非管理员拒绝、密钥省略保留、端点变更保护、无明文回显或环境泄漏。更新 `docs/handbook/api.md`。运行 `"$PY" -m pytest -q "$T/test_admin_routes.py" "$T/test_sandbox_config.py"` 与 `npm --prefix dataagent-frontend test -- --cache=false DataAgentConfig.spec.js`。
-- [ ] 2.2 （E1.2、E1.3、T1.1–T1.3）固定异步 SDK，使用已有模板，按实例和摘要上传并复用助手。接通两端通用的网络策略、包源和运行时提示。用脚本化模型验证无预检、无自动安装，缺包时先保留原始错误，再按明确的工具调用从本地模拟源安装，复用时可导入。模拟异步标准流、断流、用户或解释器不可用，验证不建模板、不访问公有云。运行 `"$PY" -m pytest -q "$T/test_sandbox_e2b.py" -k 'template or helper or pip or isolation'`。
-- [ ] 2.3 （E3.1–E3.6、E4.1–E4.3、E5.1–E5.3）以模拟 E2B 重跑共用场景。模拟 SDK 重试、已创建但丢响应、列表延迟与分页、暂停恢复、404、指定 409、其他错误、并发续租和删除。断言只发一次创建，无应用侧 E2B 空闲销毁。运行 `DATAAGENT_TEST_MYSQL=1 "$PY" -m pytest -q "$T/test_sandbox_e2b.py" "$T/test_sandbox_lease.py" "$T/test_sandbox_lifecycle.py" "$T/test_sandbox_sync.py"`。用新增本地模拟适配夹具运行 `DATAAGENT_SMOKE_SANDBOX=e2b_mock DATAAGENT_NODE_BIN="$(command -v node)" "$PY" "$T/runtime_http_smoke.py"`，复核 1.8 同一组场景和面板。
-- [ ] 2.4 （T1.1、T1.2、E1.2、E3.1–E3.3、E4.1–E4.3、E5.1）新增默认跳过的本地 Embed 集成测试。运行 `"$PY" -m pytest -q "$T/test_sandbox_embed.py"` 确认未启用时没有请求。选择实测时只连接已运行的 Lima `oda-e2b`，API 与代理限定 `127.0.0.1:3000/3002`，密钥只从实验目录中被 Git 忽略的 `spike/e2b/.secrets/sdk.env` 注入，不打印、不提交。指定已存在、未由 `oda-sandbox` 制作的模板 ID，运行 `ODA_TEST_EMBED=1 ODA_TEST_TEMPLATE_ID="${EXISTING_TEMPLATE_ID:?}" "$PY" -m pytest -q "$T/test_sandbox_embed.py"`。优先使用已有 `base`，核对来源、逐实例上传、无预检、1+1 和缺包时的原始错误。缺包不应阻止其他命令，用离线 wheel 验证安装复用。若图表技能所需包不可用且无离线依赖，单列该项未跑原因，禁止临时构建、换用自制模板或运行原实验脚本。不要启停 VM 或服务。
-- [ ] 2.5 （E1.1、E1.3、T1.1–T1.3、E4.3）更新入口脚本、Compose、`deploy/README.md`、双语 README、运行手册及 AGENTS.md 中过时的按段规则。列出已有模板最小条件（python3、pip、具名非特权用户、可写 HOME 和工作区、包源可达性）、可选自制模板、路由、版本、限额、密钥、包寿命、升级与回退。让 `runtime_container_smoke.py` 使用隔离的密钥和本地登录，替换挂载发现断言，加入无 socket 启动和模拟 E2B。用预置本地测试镜像运行 `"$PY" "$T/runtime_container_smoke.py"` 及 `docker compose -f deploy/docker-compose.yml config --quiet`，核查文档链接和配置字段。
+- [ ] 2.1 （E1.1、E1.3）实现管理员配置和前端表单，覆盖旧配置默认值、模板、API 和域名或代理校验、非管理员拒绝、密钥省略保留、地址变更及日志脱敏。更新 `docs/handbook/api.md`。运行 `"$PY" -m pytest -q "$T/test_admin_routes.py" "$T/test_skill_admin_service.py" "$T/test_skill_admin_store.py"` 和 `npm --prefix "$F" test -- --cache=false DataAgentConfig.spec.js`。
+- [ ] 2.2 （E1.1–E1.3、T1.1–T1.3、E4.1–E4.3、E5.1、E5.2）在 Pi 固定官方 npm `e2b` 并加入 E2B 管理器。模拟 SDK 和本地请求端核对 `X-API-KEY`、代理、现有模板、无助手和预检、七项工具的 stdin、分流、非零退出与组停止。验证 pip 原始错误及显式安装，模拟暂停、续期、实例 404、指定 409、其他错误和创建响应丢失后分页核查。断言只创建一次且无 E2B 空闲删除。运行 `npm --prefix "$P" run build && node --test "$P/dist/test/e2b_sandbox.test.js" "$P/dist/test/sandbox_cancel.test.js"`。
+- [ ] 2.3 （E3.1–E3.4、E4.1、E4.2、E5.1、E5.3）扩展 Pi 段外入口以支持 E2B，接通已有文件首次带入、技能摘要、上传、MCP 结果及审批恢复和大输出保存。验证无终端暂存、创建中上传、同段直接读、重连不覆盖、失败不返回成功路径、Pi 丢失时按运行标识停止和删除暂停实例。运行 `npm --prefix "$P" run build && node --test "$P/dist/test/sandbox_files.test.js" "$P/dist/test/mcp_tools.test.js"` 和 `"$PY" -m pytest -q "$T/test_sandbox_lifecycle.py" "$T/test_pi_runtime_dispatch.py"`。
+- [ ] 2.4 （E3.4–E3.8、E4.2、E5.3）接入面板、下载、管理与显式分享的文件读取，段末仅保存 `output/` 新增和变化文件。验证宿主缺文件仍可预览、实例消失与访问失败区分、同大小修改、未变文件零下载、等卡和停止时交付、附件汇总时序、链接与越界、交付上限、中断保留旧文件及删除时迟到写入。运行 `"$PY" -m pytest -q "$T/test_sandbox_files.py" "$T/test_topic_files.py" "$T/test_topic_share.py" "$T/test_admin_routes.py"`。
+- [ ] 2.5 （E1.1–E1.3、T1.1–T1.3、E3.1–E3.8、E4.1–E4.3、E5.1–E5.3）更新 `docker-entrypoint.sh`、启动预热、Compose 和 `runtime_container_smoke.py`。保留 Docker 挂载检查，加入无 socket 的模拟 E2B 启动和本地登录。用预置镜像运行 `"$PY" "$T/runtime_container_smoke.py"`、`docker compose -f deploy/docker-compose.yml config --quiet`。扩展 1.6 的夹具，运行 `DATAAGENT_SMOKE_SANDBOX=e2b_mock DATAAGENT_NODE_BIN="$(command -v node)" "$PY" "$T/runtime_http_smoke.py"`。在段结束前从主站预览、下载 CSV 并确认宿主尚无文件，段末移除模拟实例再核验下载、分享和管理查看。
+- [ ] 2.6 （T1.1、T1.2、E1.2、E3.1–E3.6、E4.1–E4.3、E5.1）编写默认跳过的 JS 集成测试。运行 `npm --prefix "$P" run build && node --test "$P/dist/test/sandbox_embed.test.js"`，确认未启用时零请求。可选实测只连已运行的 Lima `oda-e2b`，API 和代理限定 `127.0.0.1:3000/3002`，密钥仅从实验目录被 Git 忽略的 `spike/e2b/.secrets/sdk.env` 注入，不输出或提交。核实已有模板来源（优先 `base`，不得基于 `oda-sandbox`），执行 `ODA_TEST_EMBED=1 ODA_TEST_TEMPLATE_ID="${EXISTING_TEMPLATE_ID:?}" node --test "$P/dist/test/sandbox_embed.test.js"`。实查模板命令和目录、输入输出、原始缺包错误、离线 wheel、重连及文件交付。用独立命令验证实际 PGID、两条 sleep、组长先退、启动竞态、超时与断流，记录 5 秒目标及同 ID 再用。缺条件逐项报告，不切自制模板、不启停 VM 或服务。
+- [ ] 2.7 （E1、T1、E3–E5）更新 `deploy/README.md`、双语 README、`docs/handbook/architecture.md`、操作手册和 AGENTS.md 中的段末规则。列出已有模板最低条件、pip 与网络、代理、密钥、过期、文件保留范围、可选自制模板、升级与回退。核对配置与链接，运行 `git diff --check` 和 `openspec validate sandbox-providers --strict`。
 
-## 3. PR2 独立浏览器（E2）
+## 3. PR2 独立浏览器（E2，低优先级）
 
-- [ ] 3.1 （E2.1–E2.3）接入浏览器配置、模板或镜像选择、五个工具、白名单和计划限制。验证未配置、未授权时不启动，浏览器首调终端创建数为零。更新管理与 API 手册。运行 `"$PY" -m pytest -q "$T/test_agent_profile_service.py" "$T/test_sandbox_browser.py"`、`npm --prefix dataagent-runtime-pi run build && node --test dataagent-runtime-pi/dist/test/browser_tools.test.js` 和 `npm --prefix dataagent-frontend test -- --cache=false AgentDetailView.spec.js DataAgentConfig.spec.js`。
-- [ ] 3.2 （E2.1–E2.3、E5.3）加入浏览器镜像与已有模板接入、回环 CDP、受限代理和截图回传。用本地静态报表及模拟 E2B 核验渲染标题、输入点击、正文、截图、两类 ID 独立复用与删除。验证跳转及子资源受限、外部 CDP 不可达、越界路径拒绝。更新部署手册。运行 `"$PY" -m pytest -q "$T/test_sandbox_browser.py" "$T/test_sandbox_lifecycle.py"`。
-- [ ] 3.3 （E2.1、E2.2）在本地 HTTP 夹具加入截图提示原文与交互，检查只建浏览器、面板能打开有效截图、随后终端可读及删除双实例。用预置的离线浏览器镜像，分别运行 `DATAAGENT_SMOKE_SANDBOX=docker "$PY" "$T/runtime_http_smoke.py"` 和 `DATAAGENT_SMOKE_SANDBOX=e2b_mock "$PY" "$T/runtime_http_smoke.py"`，在本地主站确认截图内容。
+- [ ] 3.1 （E2.1–E2.3）在 PR1 合并后接入浏览器模板或镜像、五个工具、白名单和计划限制。核对 E2B 桌面控制的交互、正文读取与截图能力。未配置、未授权时不启动，浏览器首调不创建终端。更新管理与 API 手册。运行 `"$PY" -m pytest -q "$T/test_agent_profile_service.py" "$T/test_sandbox_browser.py"`、`npm --prefix "$P" run build && node --test "$P/dist/test/browser_tools.test.js"` 和 `npm --prefix "$F" test -- --cache=false AgentDetailView.spec.js DataAgentConfig.spec.js`。
+- [ ] 3.2 （E2.1–E2.3、E5.3）实现本地浏览器和已有 E2B 桌面接入、受限访问与截图交付。用静态报表和模拟桌面验证输入点击、渲染正文、截图、已有及尚无终端两种路径、双实例复用与删除。拒绝未授权跳转、子资源和越界保存。更新部署手册。运行 `npm --prefix "$P" run build && node --test "$P/dist/test/browser_tools.test.js"` 和 `"$PY" -m pytest -q "$T/test_sandbox_browser.py" "$T/test_sandbox_lifecycle.py"`。
+- [ ] 3.3 （E2.1、E2.2）在 HTTP 夹具投递截图提示并确认浏览器单独创建、主站能看到正确报表、随后终端能读截图。使用预置离线浏览器镜像，分别运行 `DATAAGENT_SMOKE_SANDBOX=docker "$PY" "$T/runtime_http_smoke.py"` 和 `DATAAGENT_SMOKE_SANDBOX=e2b_mock "$PY" "$T/runtime_http_smoke.py"`。
 
-## 4. 联合验证
+## 4. 验证与交付
 
-- [ ] 4.1 （E1–E5、T1）在上述隔离环境运行一次相关全量套件与构建，Pi 的测试已含构建。对照两份场景逐项记录结果、命令、运行环境、两端实例 ID 和未跑原因，区分模拟 E2B 与可选 Embed 实测。运行以下命令。
-  - `npm --prefix dataagent-runtime-pi test`
+每个 PR 列出所覆盖场景、对应测试、通过或未运行情况、失败详情、实际增量与验证环境。区分模拟和 Embed 实测，截图留在仓库外。分 PR 交付前按上述边界拆出尚未实施的场景和任务，不能提前把 PR2 写入现行规范。各 PR 标记可评审前对当前变更依次执行 `openspec validate <id> --strict`、`openspec archive <id> --yes` 和 `openspec validate --all --strict`。
+
+- [ ] 4.1 （E1–E5、T1）每个交付范围收尾时，在上述隔离环境各运行一次相关全量套件和构建，核对场景表及未跑原因。Pi 测试自带构建。
+  - `npm --prefix "$P" test`
   - `DATAAGENT_TEST_MYSQL=1 DATAAGENT_SANDBOX_TEST_IMAGE=oda-sandbox:test "$PY" -m pytest -q`
-  - `npm --prefix dataagent-frontend test -- --cache=false && npm --prefix dataagent-frontend run test:sdk-types && npm --prefix dataagent-frontend run build && npm --prefix dataagent-frontend run build:sdk && npm --prefix dataagent-frontend run build:widget`
-  - `openspec validate sandbox-providers --strict`
-
-## Workflow follow-up
-
-- 每个 PR 说明列出各场景的测试和通过、失败或未运行状态，附实际生产及测试增量。截图留在仓库外。模拟通过不代表已有模板、内网或真实模型实测通过。
-- 共同交付完整变更的 PR 在标记可评审前执行 `openspec validate sandbox-providers --strict`、`openspec archive sandbox-providers --yes`，再执行 `openspec validate --all --strict`。
+  - `npm --prefix "$F" test -- --cache=false && npm --prefix "$F" run test:sdk-types && npm --prefix "$F" run build && npm --prefix "$F" run build:sdk && npm --prefix "$F" run build:widget`
+  - `openspec validate <id> --strict`（拆分前 ID 为 `sandbox-providers`）
