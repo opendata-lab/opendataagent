@@ -46,7 +46,7 @@ describe('SettingsLayout', () => {
     expect(text).toContain('接入')
     expect(text).toContain('账号与权限')
     expect(text).toContain('个人')
-    for (const label of ['Skills', 'MCP 服务', '模型管理', '会话记录', 'Widget 接入', '用户管理', '角色管理', '个人资料', '访问令牌']) {
+    for (const label of ['Skills', 'MCP 服务', '模型管理', 'Widget 接入', '用户管理', '角色管理', '个人资料', '访问令牌']) {
       expect(text).toContain(label)
     }
   })
@@ -60,7 +60,7 @@ describe('SettingsLayout', () => {
     expect(text).toContain('MCP 服务')
     expect(text).toContain('个人资料')
     expect(text).toContain('访问令牌')
-    for (const hidden of ['模型管理', '会话记录', 'Widget 接入', '接入', '用户管理', '角色管理', '账号与权限']) {
+    for (const hidden of ['模型管理', 'Widget 接入', '接入', '用户管理', '角色管理', '账号与权限']) {
       expect(text).not.toContain(hidden)
     }
   })

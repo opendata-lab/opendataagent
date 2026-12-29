@@ -9,7 +9,6 @@
       :can-preview-files="canPreviewFiles"
       :show-attachments="showAttachments"
       :activity-label="activityLabel"
-      :topic-label="resolveTopicLabel"
       @decide="onDecide"
       @answer="onAnswer"
       @retry="(message) => conversation.retry(message, { settings, clearDraft: false, source: 'retry' }, send)"
@@ -18,7 +17,6 @@
       @download="downloadFile"
       @copied="(detail) => emit({ name: 'message-copied', detail })"
       @copy-error="() => emit({ name: 'error', detail: { code: 'COPY_FAILED', message: '复制失败，请手动复制' } })"
-      @open-topic="(detail) => emit({ name: 'open-topic', detail })"
     >
       <template #empty><slot name="empty">暂无消息</slot></template>
     </MessageList>
@@ -62,8 +60,6 @@
       @settings-change="(value) => { settings = value }"
       @resize="detail => emit({ name: 'composer-resize', detail })"
       @permission-error="(error) => emit({ name: 'error', detail: { code: 'PERMISSION_MODE_FAILED', message: error?.message || '切换权限模式失败' } })"
-      @clear-quote="emit({ name: 'clear-quote', detail: {} })"
-      @reply-child="emit({ name: 'reply-child', detail: {} })"
     >
       <template #composer-overlay><slot name="composer-overlay" /></template>
       <template #queue>
@@ -153,10 +149,7 @@ const endpointApi = useEndpoint({
     // Files staged for a message belong to the conversation they were staged
     // in. Keep them on lazy creation ('resolve'), because the upload itself
     // may have triggered the creation.
-    if (reason !== 'resolve') {
-      composerRef.value?.clearAttachments?.()
-      composerRef.value?.setTargetAgent?.(null)
-    }
+    if (reason !== 'resolve') composerRef.value?.clearAttachments?.()
     if (reason === 'switch') composerRef.value?.syncPermissionMode?.()
     // Queued messages belong to the conversation they were written in.
     clearQueue()
@@ -189,20 +182,16 @@ const onDecide = async ({ taskId, requestId, decision, note, remember, plan }) =
   if (note) payload.note = note
   if (remember) payload.remember = remember
   const generation = endpointApi.generation.value
-  const resolvedTaskId = taskId || conversation.run.value?.taskId
-  const isChildInteraction = Boolean(taskId && conversation.run.value?.taskId && taskId !== conversation.run.value.taskId)
   const accepted = await conversation.submitInteraction({
-    taskId: resolvedTaskId,
+    taskId: taskId || conversation.run.value?.taskId,
     kind: 'permission',
     requestId,
     payload,
   })
-  if (accepted && !isChildInteraction && generation === endpointApi.generation.value && plan && decision === 'allow') {
+  if (accepted && generation === endpointApi.generation.value && plan && decision === 'allow') {
     composerRef.value?.adoptPermissionMode(POST_PLAN_MODE)
   }
 }
-
-const resolveTopicLabel = (id) => props.composerConfig?.topicLabels?.[id] || ''
 
 const onAnswer = ({ taskId, requestId, answers }) =>
   conversation.submitInteraction({
@@ -262,10 +251,6 @@ async function send(content, options = {}) {
   const messageContent = String(content ?? conversation.draft.value)
   const attachments = options.attachments ?? composerRef.value?.getAttachments?.() ?? []
   const activeSettings = options.settings ?? settings
-  const fromComposer = options.source === 'composer' && options.targetAgentId === undefined && options.quotedTopicId === undefined
-  const turnOptions = fromComposer ? (composerRef.value?.getTurnOptions?.() || {}) : {}
-  const targetAgentId = options.targetAgentId ?? turnOptions.targetAgent?.agent_id ?? undefined
-  const quotedTopicId = options.quotedTopicId ?? turnOptions.quotedTopic?.topic_id ?? undefined
   if (!messageContent.trim() && !attachments.length) return false
   const source = String(options.source || 'api')
   const emitStart = options._emitStart !== false
@@ -280,8 +265,6 @@ async function send(content, options = {}) {
     attachments: [...attachments],
     source,
     endpoint: endpointApi.resolved.value,
-    ...(targetAgentId ? { targetAgentId } : {}),
-    ...(quotedTopicId ? { quotedTopicId } : {}),
   })
   try {
     if (typeof props.beforeSend === 'function') {
@@ -297,31 +280,20 @@ async function send(content, options = {}) {
       emit({ name: 'send-start', detail: sendDetail() })
     }
     if (!endpointApi.ready.value) {
-      const address = await endpointApi.ensure({
-        reason: 'send',
-        content: messageContent,
-        settings: activeSettings,
-        ...(targetAgentId ? { targetAgentId } : {}),
-        ...(quotedTopicId ? { quotedTopicId } : {}),
-      })
+      const address = await endpointApi.ensure({ reason: 'send', content: messageContent, settings: activeSettings })
       if (!address || disposed) return false
     }
     const sent = await conversation.send(messageContent, {
       ...options,
       settings: activeSettings,
       attachments,
-      ...(targetAgentId ? { targetAgentId } : {}),
-      ...(quotedTopicId ? { quotedTopicId } : {}),
       onAccepted: (started) => {
         acceptedTaskId = String(started?.taskId || '')
         emit({ name: 'send-accepted', detail: { ...sendDetail(), taskId: acceptedTaskId } })
       },
     })
     outcome = sent
-    if (sent === true) {
-      if (options.attachments === undefined) composerRef.value?.clearAttachments?.()
-      if (fromComposer) composerRef.value?.clearTurnOptions?.()
-    }
+    if (sent === true && options.attachments === undefined) composerRef.value?.clearAttachments?.()
     return sent
   } catch (error) {
     if (!disposed) emit({ name: 'error', detail: { code: 'SEND_PREPARATION_FAILED', message: error?.message || '无法提交消息' } })
@@ -368,20 +340,10 @@ function onComposerSend() {
   const content = String(conversation.draft.value)
   const attachments = [...(composerRef.value?.getAttachments?.() ?? [])]
   if (!content.trim() && !attachments.length) return false
-  const { targetAgent = null, quotedTopic = null } = composerRef.value?.getTurnOptions?.() || {}
-  queue.value = [...queue.value, {
-    id: `queued-${++queueSeq}`,
-    content,
-    attachments,
-    settings: { ...settings },
-    targetAgent,
-    quotedTopic,
-    source: 'composer',
-  }]
+  queue.value = [...queue.value, { id: `queued-${++queueSeq}`, content, attachments, settings: { ...settings }, source: 'composer' }]
   emitQueueChange()
   onDraft('')
   composerRef.value?.clearAttachments?.()
-  composerRef.value?.clearTurnOptions?.()
   return true
 }
 
@@ -404,10 +366,6 @@ function editQueued(id) {
   removeQueued(id)
   onDraft(item.content)
   if (item.attachments?.length) composerRef.value?.setAttachments?.(item.attachments)
-  composerRef.value?.setTargetAgent?.(item.targetAgent || null)
-  if (item.quotedTopic?.topic_id) {
-    emit({ name: 'restore-quote', detail: { quotedTopic: item.quotedTopic } })
-  }
   composerRef.value?.focus?.()
 }
 
@@ -456,8 +414,6 @@ async function flushQueue() {
       const result = await send(item.content, {
         attachments: item.attachments,
         settings: item.settings,
-        targetAgentId: item.targetAgent?.agent_id,
-        quotedTopicId: item.quotedTopic?.topic_id,
         clearDraft: false,
         quietBusy: !last,
         source: item.source || 'composer',

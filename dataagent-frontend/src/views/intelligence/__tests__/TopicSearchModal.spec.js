@@ -221,35 +221,4 @@ describe('TopicSearchModal', () => {
     await wrapper.get('[data-testid="topic-search-modal"]').trigger('keydown', { key: 'Escape' })
     expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual([false])
   })
-
-  it('supports unscoped cross-agent personal search when agentId is empty', async () => {
-    vi.useFakeTimers()
-    const searchTopics = vi.fn().mockResolvedValue({ items: [], next_cursor: null, has_more: false })
-    const wrapper = mount(TopicSearchModal, {
-      props: {
-        modelValue: true,
-        agentId: '',
-        recentTopics: [
-          { topic_id: 't-main', agent_id: 'agent_default', title: '主会话', updated_at: '2026-12-28T08:00:00Z' },
-          { topic_id: 't-child', agent_id: 'agent_sales', title: '销售子会话', updated_at: '2026-12-28T07:00:00Z' },
-        ],
-        searchTopics,
-      },
-    })
-
-    // Shows recent topics across all agents on empty input
-    expect(wrapper.findAll('.tsm-item').map((el) => el.attributes('data-testid'))).toEqual([
-      'topic-search-item-t-main',
-      'topic-search-item-t-child',
-    ])
-    expect(wrapper.get('[data-testid="topic-search-footer"]').text()).toContain('搜索我的会话')
-
-    await wrapper.get('[data-testid="topic-search-input"]').setValue('不存在XYZ')
-    vi.advanceTimersByTime(250)
-    await vi.runAllTimersAsync()
-    await nextTick()
-
-    expect(searchTopics).toHaveBeenCalledWith({ q: '不存在XYZ', limit: 20 })
-    expect(wrapper.get('[data-testid="topic-search-empty"]').text()).toBe('没有包含「不存在XYZ」的会话')
-  })
 })

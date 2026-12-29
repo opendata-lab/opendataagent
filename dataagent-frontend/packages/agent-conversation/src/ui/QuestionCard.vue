@@ -1,6 +1,5 @@
 <template>
   <div class="dac-q-card" :class="{ 'is-answered': answered }" part="question-card">
-    <div v-if="!answered && block.child_task_id && block.agent_name" class="dac-q-origin">{{ block.agent_name }}（子会话）向你提问 · 主会话和子会话里都能处理</div>
     <template v-if="!answered">
       <div class="dac-q-head">
         <span class="dac-q-question">{{ current.question }}</span>
@@ -230,11 +229,6 @@ const summary = computed(() => {
   padding: 14px 16px 12px;
   margin: 8px 0;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
-}
-.dac-q-origin {
-  font-size: 12px;
-  color: #2f5fc4;
-  margin-bottom: 6px;
 }
 .dac-q-head { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 10px; }
 .dac-q-question { flex: 1; font-size: 14px; font-weight: 600; color: #1f2329; line-height: 1.5; }

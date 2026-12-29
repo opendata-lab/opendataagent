@@ -55,7 +55,6 @@ def _to_canonical(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     "title": block.get("title"),
                     "summary": block.get("summary"),
                     "decision": block.get("decision"),
-                    **{k: block[k] for k in ("child_task_id", "child_topic_id", "agent_id", "agent_name") if block.get(k)},
                 }
             )
         elif btype == "question_request":
@@ -66,21 +65,6 @@ def _to_canonical(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     "questions": block.get("questions") or [],
                     "answered": bool(block.get("answered")),
                     "answers": block.get("answers") or [],
-                    **{k: block[k] for k in ("child_task_id", "child_topic_id", "agent_id", "agent_name") if block.get(k)},
-                }
-            )
-        elif btype == "delegation":
-            canonical.append(
-                {
-                    "kind": "delegation",
-                    "delegation_no": int(block.get("delegation_no") or 0),
-                    "agent_id": block.get("agent_id") or "",
-                    "agent_name": block.get("agent_name") or "",
-                    "child_topic_id": block.get("child_topic_id") or "",
-                    "child_task_id": block.get("child_task_id") or "",
-                    "status": block.get("status") or "running",
-                    **({"task": block["task"]} if block.get("task") else {}),
-                    **({"truncated": bool(block["truncated"])} if "truncated" in block else {}),
                 }
             )
         else:

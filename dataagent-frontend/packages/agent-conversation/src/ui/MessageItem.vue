@@ -8,13 +8,6 @@
     <!-- A user turn is plain text. Rendering it as markdown would let a
          pasted snippet change how the page looks. -->
     <div v-if="message.role === 'user'" class="dac-user" part="user-turn">
-      <button
-        v-if="message.quotedTopicId"
-        type="button"
-        class="dac-user-quote"
-        part="user-quote"
-        @click="$emit('open-topic', { topicId: message.quotedTopicId })"
-      >↪ 引用子会话：{{ quotedLabel }}</button>
       <div class="dac-bubble" part="bubble user-bubble">{{ message.content }}</div>
       <MessageAttachments
         v-if="showAttachments && message.attachments?.length"
@@ -83,47 +76,19 @@
             :tool="toolFor(block)"
             :file-url-resolver="fileUrl"
           />
-          <div
-            v-else-if="block.type === 'delegation'"
-            class="dac-delegation"
-            :class="`is-${delegationStatus(block).kind}`"
-            part="delegation-card"
-            :data-child-topic-id="block.child_topic_id || undefined"
-            :data-child-task-id="block.child_task_id || undefined"
-          >
-            <span class="dac-delegation-avatar" aria-hidden="true">{{ (block.agent_name || '专').slice(0, 1) }}</span>
-            <div class="dac-delegation-body">
-              <div class="dac-delegation-title">
-                <span class="dac-delegation-verb">已交给</span>
-                <strong>{{ block.agent_name || block.agent_id || '专家助手' }}</strong>
-                <span v-if="block.task">：{{ block.task }}</span>
-              </div>
-              <div class="dac-delegation-status">{{ delegationStatus(block).text }}</div>
-            </div>
-            <button
-              v-if="block.child_topic_id"
-              type="button"
-              class="dac-delegation-open"
-              part="delegation-open"
-              @click="$emit('open-topic', { topicId: block.child_topic_id, agentId: block.agent_id, agentName: block.agent_name })"
-            >打开子会话 ↗</button>
-          </div>
           <PermissionCard
             v-else-if="block.type === 'permission_request'"
             :block="block"
             :disabled="disabled || message._v2state?.status !== 'streaming'"
-            @decide="(payload) => $emit('decide', { ...payload, taskId: block.child_task_id || message.taskId })"
+            @decide="(payload) => $emit('decide', { ...payload, taskId: message.taskId })"
           />
           <QuestionCard
             v-else-if="block.type === 'question_request'"
             :block="block"
             :disabled="disabled || message._v2state?.status !== 'streaming'"
-            @answer="(payload) => $emit('answer', { ...payload, taskId: block.child_task_id || message.taskId })"
+            @answer="(payload) => $emit('answer', { ...payload, taskId: message.taskId })"
           />
         </template>
-        <div v-if="delegationSources.length" class="dac-sources" part="delegation-sources">
-          来源：{{ delegationSources.join('、') }}
-        </div>
 
         <!-- Charts drawn by tool calls stay visible with the conclusion while
              the process is folded, unless the conclusion already draws one. -->
@@ -218,11 +183,9 @@ const props = defineProps({
   showAttachments: { type: Boolean, default: true },
   /** Shown while an open turn has produced nothing yet. */
   activityLabel: { type: String, default: DEFAULT_ACTIVITY_LABEL },
-  /** Optional host map/resolver turning a quoted topic_id into a readable label. */
-  topicLabel: { type: Function, default: null },
 })
 
-defineEmits(['decide', 'answer', 'retry', 'feedback', 'preview', 'download', 'copied', 'copy-error', 'rendered', 'open-topic'])
+defineEmits(['decide', 'answer', 'retry', 'feedback', 'preview', 'download', 'copied', 'copy-error', 'rendered'])
 
 // renderVersion invalidates raw historical blocks without deep traversal.
 const blockEntries = computed(() => {
@@ -231,38 +194,10 @@ const blockEntries = computed(() => {
 })
 const processOpen = ref(false)
 const splitAt = computed(() => (isCompletedAnswer(props.message) ? conclusionStart(blockEntries.value) : -1))
-const collapsible = computed(() => (
-  splitAt.value > 0
-  && blockEntries.value.slice(0, splitAt.value).some(({ block }) => block.type !== 'delegation' && !isCardToolBlock(block))
-))
+const collapsible = computed(() => splitAt.value > 0)
 const shownEntries = computed(() => (
-  collapsible.value && !processOpen.value
-    ? blockEntries.value.filter(({ block }, idx) => idx >= splitAt.value || block.type === 'delegation')
-    : blockEntries.value
+  collapsible.value && !processOpen.value ? blockEntries.value.slice(splitAt.value) : blockEntries.value
 ))
-const delegationSources = computed(() => {
-  const names = []
-  for (const { block } of blockEntries.value) {
-    if (block.type !== 'delegation') continue
-    const name = String(block.agent_name || block.agent_id || '').trim()
-    if (name && !names.includes(name)) names.push(name)
-  }
-  return names
-})
-const quotedLabel = computed(() => {
-  const id = props.message?.quotedTopicId
-  if (!id) return ''
-  return props.topicLabel?.(id) || id
-})
-const delegationStatus = (block) => {
-  const status = String(block?.status || 'running').toLowerCase()
-  if (status === 'finished' || status === 'success' || status === 'done') {
-    return { kind: 'done', text: block?.truncated ? '✓ 已完成（摘要已截断，点右侧查看完整过程）' : '✓ 已完成' }
-  }
-  if (status === 'error' || status === 'failed') return { kind: 'error', text: '✕ 执行失败' }
-  if (status === 'suspended' || status === 'cancelled') return { kind: 'cancelled', text: '已取消' }
-  return { kind: 'running', text: '进行中…' }
-}
 const foldedCharts = computed(() => {
   if (!collapsible.value || processOpen.value) return []
   if (shownEntries.value.some(({ block }) => extractChartSpecsFromText(block.content).length)) return []
@@ -304,7 +239,6 @@ const isBlockActivelyProgressing = (block) => {
   if (!block) return false
   if (block.type === 'text' || block.type === 'thinking') return block.status === 'streaming'
   if (block.type === 'tool_use') return !block.awaiting_approval && !block.approval_status && block.output == null
-  if (block.type === 'delegation') return String(block.status || 'running') === 'running'
   return false
 }
 
@@ -352,58 +286,4 @@ const showTrailingActivity = (message) => {
   transition: transform 160ms ease;
 }
 .dac-process-chevron.is-expanded { transform: rotate(90deg); }
-.dac-user-quote {
-  border: none;
-  border-left: 2px solid #cbd5e1;
-  background: transparent;
-  padding: 2px 8px;
-  font: inherit;
-  font-size: 12px;
-  color: #475569;
-  cursor: pointer;
-  text-align: left;
-}
-.dac-user-quote:hover { color: #2563eb; border-left-color: #2563eb; }
-.dac-delegation {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  max-width: 640px;
-  padding: 10px 12px;
-  border: 1px solid #e5eaf1;
-  border-radius: 10px;
-  background: #ffffff;
-}
-.dac-delegation-avatar {
-  flex: none;
-  width: 28px;
-  height: 28px;
-  border-radius: 7px;
-  background: #e3eafa;
-  color: #2f5fc4;
-  font-size: 12px;
-  font-weight: 600;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-.dac-delegation-body { flex: 1; min-width: 0; }
-.dac-delegation-title { font-size: 13px; color: #1f2a37; word-break: break-word; }
-.dac-delegation-verb { color: #5b6675; margin-right: 4px; }
-.dac-delegation-status { font-size: 12px; margin-top: 2px; color: #2f5fc4; }
-.dac-delegation.is-done .dac-delegation-status { color: #2f6b3f; }
-.dac-delegation.is-error .dac-delegation-status { color: #b91c1c; }
-.dac-delegation.is-cancelled .dac-delegation-status { color: #64748b; }
-.dac-delegation-open {
-  flex: none;
-  border: none;
-  background: transparent;
-  padding: 4px 6px;
-  color: #2f5fc4;
-  font: inherit;
-  font-size: 12.5px;
-  cursor: pointer;
-}
-.dac-delegation-open:hover { text-decoration: underline; }
-.dac-sources { font-size: 12px; color: #64748b; }
 </style>

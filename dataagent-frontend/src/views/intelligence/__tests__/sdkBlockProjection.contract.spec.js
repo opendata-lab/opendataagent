@@ -36,10 +36,6 @@ function toCanonical(blocks) {
         title: block.title ?? null,
         summary: block.summary ?? null,
         decision: block.decision ?? null,
-        ...(block.child_task_id ? { child_task_id: block.child_task_id } : {}),
-        ...(block.child_topic_id ? { child_topic_id: block.child_topic_id } : {}),
-        ...(block.agent_id ? { agent_id: block.agent_id } : {}),
-        ...(block.agent_name ? { agent_name: block.agent_name } : {}),
       })
     } else if (block.type === 'question_request') {
       canonical.push({
@@ -48,22 +44,6 @@ function toCanonical(blocks) {
         questions: block.questions ?? [],
         answered: Boolean(block.answered),
         answers: block.answers ?? [],
-        ...(block.child_task_id ? { child_task_id: block.child_task_id } : {}),
-        ...(block.child_topic_id ? { child_topic_id: block.child_topic_id } : {}),
-        ...(block.agent_id ? { agent_id: block.agent_id } : {}),
-        ...(block.agent_name ? { agent_name: block.agent_name } : {}),
-      })
-    } else if (block.type === 'delegation') {
-      canonical.push({
-        kind: 'delegation',
-        delegation_no: Number(block.delegation_no || 0),
-        agent_id: block.agent_id || '',
-        agent_name: block.agent_name || '',
-        child_topic_id: block.child_topic_id || '',
-        child_task_id: block.child_task_id || '',
-        status: block.status || 'running',
-        ...(block.task ? { task: block.task } : {}),
-        ...('truncated' in block ? { truncated: Boolean(block.truncated) } : {}),
       })
     } else {
       const text = String(block.content ?? '')

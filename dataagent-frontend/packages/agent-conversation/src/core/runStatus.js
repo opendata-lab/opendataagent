@@ -10,8 +10,7 @@ export const ACTIVE_RUN_STATUSES = new Set([
   'queued',
   'running',
   'waiting_input',
-  'waiting_permission',
-  'waiting_child'
+  'waiting_permission'
 ])
 
 /** A run in one of these will produce nothing further. */
@@ -23,7 +22,6 @@ const FROM_TASK_STATUS = {
   running: 'running',
   waiting_input: 'waiting_input',
   waiting_permission: 'waiting_permission',
-  waiting_child: 'waiting_child',
   finished: 'finished',
   success: 'finished',
   completed: 'finished',

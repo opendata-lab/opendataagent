@@ -12,7 +12,7 @@
 
 import { computed, ref } from 'vue'
 import { topicStatusKind, isActiveStatusKind } from './topicStatus'
-import { compareTopicsByRecency, DEFAULT_AGENT_ID, groupTopicsForHistory, normalizeTopic } from './topicHelpers.js'
+import { compareTopicsByRecency, normalizeTopic } from './topicHelpers.js'
 
 export function useTopicList({ api, topicId, activeTaskId, listTopicsParams }) {
   const topics = ref([])
@@ -25,10 +25,6 @@ export function useTopicList({ api, topicId, activeTaskId, listTopicsParams }) {
     if (!keyword) return topics.value
     return topics.value.filter((t) => String(t.title || '').toLowerCase().includes(keyword))
   })
-
-  const groupedTopicRows = computed(() => groupTopicsForHistory(filteredTopics.value, {
-    defaultAgentId: DEFAULT_AGENT_ID,
-  }))
 
   // ── Session-list status badges ───────────────────────────────────────────
   const isTopicWorking = (topic) =>
@@ -82,7 +78,7 @@ export function useTopicList({ api, topicId, activeTaskId, listTopicsParams }) {
 
 
   return {
-    topics, searchKeyword, filteredTopics, groupedTopicRows, activeTopic,
+    topics, searchKeyword, filteredTopics, activeTopic,
     isTopicWorking, topicBadgeKind, isTopicTaskActive, setTopicTaskStatus,
     sortTopics, moveTopicToTop, upsertTopicAtTop,
     refreshTopics,

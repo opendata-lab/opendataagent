@@ -114,14 +114,11 @@ vi.mock('element-plus', () => ({
 import NL2SqlChatV2 from '../NL2SqlChatV2.vue'
 import { PERMISSION_MODE_OPTIONS } from '../permissionModes'
 
-const makeTopic = (topicId, title, overrides = {}) => ({
+const makeTopic = (topicId, title) => ({
   topic_id: topicId,
-  agent_id: 'agent_default',
-  parent_topic_id: null,
   title,
   created_at: '2026-05-30T02:00:00Z',
-  updated_at: '2026-05-30T02:00:00Z',
-  ...overrides
+  updated_at: '2026-05-30T02:00:00Z'
 })
 
 const topicMessages = {
@@ -180,7 +177,10 @@ const topicMessages = {
 const scrollbarSetScrollTop = vi.fn()
 const mountedWrappers = []
 
-const mountChat = ({ admin = false } = {}) => {
+const mountChat = ({ withAgent = true, admin = false } = {}) => {
+  if (withAgent && !Object.prototype.hasOwnProperty.call(routeState.query, 'agent_id')) {
+    routeState.query = { ...routeState.query, agent_id: 'agent_default' }
+  }
   const pinia = createPinia()
   if (admin) {
     // Login on, signed in as an administrator.
@@ -348,33 +348,51 @@ describe('NL2SqlChatV2 URL location', () => {
     apiMocks.taskApi.cancelTask.mockResolvedValue({ status: 'ok' })
   })
 
-  it('opens directly into the plain-chat workbench without AgentSelector or sidebar assistant switcher', async () => {
-    apiMocks.agentApi.listAgents.mockResolvedValue([
-      { agent_id: 'agent_default', name: '我的助手', is_default: true },
-      { agent_id: 'agent_sales', name: '销售专家', is_default: false },
-      { agent_id: 'agent_experience_digest', name: '知识总结', is_default: false }
-    ])
-    const wrapper = mountChat()
+  it('shows an assistant-only welcome page when agent_id is missing', async () => {
+    const wrapper = mountChat({ withAgent: false })
 
     await flushPromises()
     await nextTick()
 
-    expect(wrapper.find('.v2-agent-welcome').exists()).toBe(false)
-    expect(wrapper.find('.v2-agent-select').exists()).toBe(false)
+    expect(wrapper.find('.v2-agent-welcome').exists()).toBe(true)
+    const logo = wrapper.find('.v2-agent-welcome-logo')
+    expect(logo.exists()).toBe(true)
+    expect(logo.attributes('src')).toBe('/dataagent-icon.svg')
+    expect(logo.attributes('alt')).toBe('DataAgent')
+    expect(wrapper.text()).toContain('欢迎使用 DataAgent')
+    expect(wrapper.text()).toContain('Default agent')
+    expect(wrapper.find('textarea').exists()).toBe(false)
+    expect(wrapper.find('.v2-sidebar').exists()).toBe(false)
+    expect(apiMocks.agentApi.listAgents).toHaveBeenCalledTimes(1)
+    expect(apiMocks.runtimeApi.getConfig).not.toHaveBeenCalled()
+    expect(apiMocks.topicApi.listTopics).not.toHaveBeenCalled()
+  })
+
+  it('enters the workbench only after the user selects an assistant', async () => {
+    apiMocks.agentApi.listAgents.mockResolvedValue([
+      { agent_id: 'agent_default', name: 'Default agent', description: 'General help', is_default: true },
+      { agent_id: 'agent_sales', name: 'Sales agent', description: 'Sales analysis', is_default: false }
+    ])
+    const wrapper = mountChat({ withAgent: false })
+
+    await flushPromises()
+    await nextTick()
+    const salesButton = wrapper.findAll('.agent-selector-pill').find((button) => button.text().includes('Sales agent'))
+    expect(salesButton).toBeTruthy()
+    await salesButton.trigger('click')
+    await flushPromises()
+    await nextTick()
+
+    expect(routerReplace).toHaveBeenCalledWith({ path: '/chat', query: { agent_id: 'agent_sales' } })
     expect(wrapper.find('.v2-workbench').exists()).toBe(true)
-    expect(wrapper.find('.v2-sidebar').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="sidebar-new-btn"]').text()).toContain('新对话')
-    expect(wrapper.find('[data-testid="sidebar-search-btn"]').exists()).toBe(true)
-    expect(wrapper.find('.v2-agent-title').text()).toBe('新对话')
-    expect(wrapper.find('.v2-landing-greeting').text()).toBe('有什么可以帮你？')
-    expect(wrapper.find('.v2-sidebar').text()).not.toContain('我的助手')
-    expect(apiMocks.topicApi.listTopics).toHaveBeenCalledWith({ include_children: true })
-    expect(dataagentApiMock.listAdminTopics).not.toHaveBeenCalled()
-    expect(conversation(wrapper).composerConfig.mentionAgents.map((a) => a.agent_id)).toEqual(['agent_sales'])
+    expect(conversation(wrapper)).toBeInstanceOf(HTMLElement)
+    expect(typeof conversation(wrapper).transportFactory).toBe('function')
+    expect(wrapper.find('.v2-agent-title').text()).toBe('Sales agent')
+    expect(wrapper.find('.v2-agent-select').exists()).toBe(true)
   })
 
   it('replaces copy-link with share-topic and opens TopicShareDialog', async () => {
-    routeState.query = { topic_id: 'topic-2', message_id: 'a2' }
+    routeState.query = { agent_id: 'agent_default', topic_id: 'topic-2', message_id: 'a2' }
     apiMocks.shareApi.getTopicShare.mockResolvedValue({ share: null })
     const wrapper = mountChat()
     await flushPromises()
@@ -392,55 +410,28 @@ describe('NL2SqlChatV2 URL location', () => {
     expect(apiMocks.shareApi.getTopicShare).toHaveBeenCalledWith('topic-2')
   })
 
-  it('shows personal grouped history for both regular and admin users without calling listAdminTopics', async () => {
-    apiMocks.agentApi.listAgents.mockResolvedValue([
-      { agent_id: 'agent_default', name: '默认助手', is_default: true },
-      { agent_id: 'agent_sales', name: '销售专家', is_default: false },
-      { agent_id: 'agent_finance', name: '财务专家', is_default: false }
-    ])
-    apiMocks.topicApi.listTopics.mockResolvedValue({
-      list: [
-        makeTopic('parent-old', '旧默认会话', { updated_at: '2026-05-30T01:00:00Z' }),
-        makeTopic('parent-1', 'Q1 汇总', { updated_at: '2026-05-30T02:00:00Z' }),
-        makeTopic('child-1', '查华东收入', {
-          agent_id: 'agent_sales',
-          parent_topic_id: 'parent-1',
-          updated_at: '2026-05-30T05:00:00Z'
-        }),
-        makeTopic('legacy-1', '旧财务直聊', {
-          agent_id: 'agent_finance',
-          parent_topic_id: null,
-          updated_at: '2026-05-30T03:00:00Z'
-        })
-      ]
-    })
+  it('returns an invalid assistant URL to the welcome page', async () => {
+    routeState.query = { agent_id: 'agent_removed', topic_id: 'topic-1', message_id: 'a1' }
+    const wrapper = mountChat()
 
-    const wrapper = mountChat({ admin: true })
     await flushPromises()
     await nextTick()
 
-    expect(dataagentApiMock.listAdminTopics).not.toHaveBeenCalled()
-    expect(apiMocks.topicApi.listTopics).toHaveBeenCalledWith({ include_children: true })
+    expect(wrapper.find('.v2-agent-welcome').exists()).toBe(true)
+    expect(wrapper.find('textarea').exists()).toBe(false)
+    expect(routerReplace).toHaveBeenCalledWith({ path: '/chat', query: {} })
+  })
 
-    const rows = wrapper.findAll('.v2-session-item')
-    // parent-1 rises above legacy-1 because child-1 updated_at is 05:00 (P5 recency ordering)
-    expect(rows.map((r) => r.attributes('data-testid'))).toEqual([
-      'session-topic-parent-1',
-      'session-topic-child-1',
-      'session-topic-legacy-1',
-      'session-topic-parent-old'
-    ])
-    expect(rows[0].classes()).not.toContain('is-child')
-    expect(rows[0].find('.v2-session-agent-tag').exists()).toBe(false)
+  it('shows only the static assistant name in the header and keeps switching in the sidebar', async () => {
+    const wrapper = mountChat()
 
-    expect(rows[1].classes()).toContain('is-child')
-    expect(rows[1].find('.v2-session-agent-tag').text()).toBe('销售专家 · 子会话')
+    await flushPromises()
+    await nextTick()
 
-    expect(rows[2].classes()).not.toContain('is-child')
-    expect(rows[2].find('.v2-session-agent-tag').text()).toBe('财务专家')
-
-    expect(rows[3].classes()).not.toContain('is-child')
-    expect(rows[3].find('.v2-session-agent-tag').exists()).toBe(false)
+    expect(wrapper.find('.v2-agent-title').text()).toBe('Default agent')
+    expect(wrapper.find('.v2-agent-header').exists()).toBe(false)
+    expect(wrapper.find('.v2-topic-title').exists()).toBe(false)
+    expect(wrapper.find('.v2-agent-select').exists()).toBe(true)
   })
 
   it('opens the topic from the URL and scrolls to the target message', async () => {
@@ -462,7 +453,6 @@ describe('NL2SqlChatV2 URL location', () => {
 
     const wrapper = mountChat()
     await vi.waitFor(() => expect(conversation(wrapper)?._instance?.exposed).toBeTruthy())
-    await vi.waitFor(() => expect(typeof resolveTopicMessages).toBe('function'))
     const focusMessage = vi.spyOn(conversation(wrapper)._instance.exposed, 'focusMessage')
     resolveTopicMessages()
 
@@ -477,16 +467,16 @@ describe('NL2SqlChatV2 URL location', () => {
     await vi.waitFor(() => expect(focusMessage).toHaveBeenCalledWith('a2'))
   })
 
-  it('opens a legacy deep link with ?agent_id=&topic_id= using the topic actual agent binding', async () => {
+  // The admin 用户反馈 menu links to conversations of any assistant. The link
+  // names the assistant too: without it the page cancels the jump whenever a
+  // different assistant is selected.
+  it('opens another assistant\'s topic that is not in the list when the URL names its assistant', async () => {
     apiMocks.agentApi.listAgents.mockResolvedValue([
-      { agent_id: 'agent_default', name: 'Default agent', is_default: true },
-      { agent_id: 'agent_sales', name: '销售专家', is_default: false }
+      { agent_id: 'agent_default', name: 'Default agent', description: 'General help', is_default: true },
+      { agent_id: 'agent_sales', name: 'Sales agent', description: 'Sales analysis', is_default: false }
     ])
     apiMocks.topicApi.listTopics.mockResolvedValue({ list: [] })
-    apiMocks.topicApi.getTopic.mockResolvedValue(
-      makeTopic('topic-other', '历史销售直聊', { agent_id: 'agent_sales' })
-    )
-    apiMocks.taskApi.deliverMessage.mockResolvedValue({ task_id: 'task-sales-1' })
+    apiMocks.topicApi.getTopic.mockResolvedValue({ ...makeTopic('topic-other', 'Rated topic'), agent_id: 'agent_sales' })
     routeState.query = { agent_id: 'agent_sales', topic_id: 'topic-other', message_id: 'a9' }
 
     const wrapper = mountChat()
@@ -495,19 +485,7 @@ describe('NL2SqlChatV2 URL location', () => {
 
     expect(apiMocks.topicApi.getTopic).toHaveBeenCalledWith('topic-other')
     await vi.waitFor(() => expect(apiMocks.topicApi.getTopicMessages).toHaveBeenCalledWith('topic-other', { page: 1, page_size: 500 }))
-    expect(wrapper.find('.v2-session-item.active .v2-session-title').text()).toBe('历史销售直聊')
-    expect(wrapper.find('[data-testid="direct-topic-badge"]').text()).toBe('销售专家')
-    // Legacy direct conversations do not offer @ mentions
-    expect(conversation(wrapper).composerConfig.mentionAgents).toEqual([])
-
-    // Sending delivers against the topic's actual agent_id (agent_sales)
-    const transport = conversation(wrapper).transportFactory('topic-other')
-    await transport.sendMessage({ content: '继续分析' })
-    expect(apiMocks.taskApi.deliverMessage).toHaveBeenCalledWith(expect.objectContaining({
-      topic_id: 'topic-other',
-      agent_id: 'agent_sales',
-      content: '继续分析'
-    }))
+    expect(wrapper.find('.v2-session-item.active .v2-session-title').text()).toBe('Rated topic')
   })
 
   // Message-action hover/focus visibility lives in SDK `messageActions.spec.js`.
@@ -515,9 +493,9 @@ describe('NL2SqlChatV2 URL location', () => {
   it('shows status dots in the session list driven by current_task_status', async () => {
     apiMocks.topicApi.listTopics.mockResolvedValue({
       list: [
-        { ...makeTopic('topic-err', 'Failed topic', { updated_at: '2026-05-30T03:00:00Z' }), current_task_status: 'error' },
-        { ...makeTopic('topic-sus', 'Cancelled topic', { updated_at: '2026-05-30T02:00:00Z' }), current_task_status: 'suspended' },
-        { ...makeTopic('topic-ok', 'Done topic', { updated_at: '2026-05-30T01:00:00Z' }), current_task_status: 'finished' }
+        { ...makeTopic('topic-err', 'Failed topic'), current_task_status: 'error' },
+        { ...makeTopic('topic-sus', 'Cancelled topic'), current_task_status: 'suspended' },
+        { ...makeTopic('topic-ok', 'Done topic'), current_task_status: 'finished' }
       ]
     })
 
@@ -545,7 +523,7 @@ describe('NL2SqlChatV2 URL location', () => {
 
     await flushPromises()
     await nextTick()
-    await wrapper.find('[data-testid="session-topic-topic-2"]').trigger('click')
+    await wrapper.findAll('.v2-session-item')[1].trigger('click')
     await flushPromises()
 
     expect(apiMocks.topicApi.getTopicMessages).toHaveBeenLastCalledWith('topic-2', {
@@ -555,122 +533,53 @@ describe('NL2SqlChatV2 URL location', () => {
     expect(routerReplace).toHaveBeenLastCalledWith({
       path: '/chat',
       query: {
+        agent_id: 'agent_default',
         topic_id: 'topic-2'
       }
     })
   })
 
-  it('opens child topic with badge/back link and supports quote-reply back to parent', async () => {
-    apiMocks.agentApi.listAgents.mockResolvedValue([
-      { agent_id: 'agent_default', name: '我的助手', is_default: true },
-      { agent_id: 'agent_sales', name: '销售专家', is_default: false }
-    ])
-    apiMocks.topicApi.listTopics.mockResolvedValue({
-      list: [
-        makeTopic('parent-1', 'Q1 销售汇总', { updated_at: '2026-05-30T02:00:00Z' }),
-        makeTopic('child-1', '查华东收入', {
-          agent_id: 'agent_sales',
-          parent_topic_id: 'parent-1',
-          updated_at: '2026-05-30T03:00:00Z'
-        })
-      ]
-    })
-    apiMocks.taskApi.deliverMessage.mockResolvedValue({ task_id: 'task-quote-1' })
-
-    routeState.query = { topic_id: 'parent-1' }
-    const wrapper = mountChat()
-    await flushPromises()
-    await nextTick()
-
-    const el = conversation(wrapper)
-    // Clicking "打开子会话 ↗" on a delegation card emits dataagent-open-topic
-    el.dispatchEvent(new CustomEvent('dataagent-open-topic', { detail: { topicId: 'child-1' } }))
-    await flushPromises()
-    await nextTick()
-
-    expect(el.endpoint).toBe('child-1')
-    expect(wrapper.find('[data-testid="child-topic-badge"]').text()).toBe('销售专家 · 子会话')
-    expect(wrapper.find('[data-testid="parent-back-link"]').text()).toContain('来自「我的助手」')
-    expect(wrapper.find('[data-testid="parent-back-link"]').text()).toContain('Q1 销售汇总')
-    expect(wrapper.find('[data-testid="chat-schedule-btn"]').exists()).toBe(false)
-    expect(el.composerConfig.replyTarget).toEqual({
-      parent_topic_id: 'parent-1',
-      agent_name: '销售专家'
-    })
-    expect(el.composerConfig.mentionAgents).toEqual([])
-
-    // Clicking 「回复」 inside the child conversation returns to parent with removable quote chip
-    el.dispatchEvent(new CustomEvent('dataagent-reply-child'))
-    await flushPromises()
-    await nextTick()
-
-    expect(el.endpoint).toBe('parent-1')
-    expect(el.composerConfig.quotedTopic).toEqual({
-      topic_id: 'child-1',
-      title: '查华东收入',
-      agent_name: '销售专家'
-    })
-
-    // Delivering with quotedTopicId forwards quoted_topic_id to backend
-    const transport = el.transportFactory('parent-1')
-    await transport.sendMessage({ content: '按品类拆', quotedTopicId: 'child-1' })
-    expect(apiMocks.taskApi.deliverMessage).toHaveBeenCalledWith(expect.objectContaining({
-      topic_id: 'parent-1',
+  it('clears the active conversation and removes stale topic query when switching assistants', async () => {
+    routeState.query = {
       agent_id: 'agent_default',
-      content: '按品类拆',
-      quoted_topic_id: 'child-1'
-    }))
-
-    // Clearing the quote chip clears quotedTopic
-    el.dispatchEvent(new CustomEvent('dataagent-clear-quote'))
-    await nextTick()
-    expect(el.composerConfig.quotedTopic).toBeNull()
-
-    // Restoring quote from edited queue item sets quotedTopic back
-    el.dispatchEvent(new CustomEvent('dataagent-restore-quote', {
-      detail: { quotedTopic: { topic_id: 'child-1', title: '查华东收入', agent_name: '销售专家' } }
-    }))
-    await nextTick()
-    expect(el.composerConfig.quotedTopic).toEqual({
-      topic_id: 'child-1',
-      title: '查华东收入',
-      agent_name: '销售专家'
-    })
-  })
-
-  it('forwards @ target_agent_id once and surfaces unauthorized mention errors via toast', async () => {
-    const { ElMessage } = await import('element-plus')
-    ElMessage.error.mockClear()
-    apiMocks.agentApi.listAgents.mockResolvedValue([
-      { agent_id: 'agent_default', name: '我的助手', is_default: true },
-      { agent_id: 'agent_finance', name: '财务专家', is_default: false }
-    ])
-    apiMocks.taskApi.deliverMessage.mockResolvedValue({ task_id: 'task-at-1' })
-
-    routeState.query = { topic_id: 'topic-1' }
-    const wrapper = mountChat()
-    await flushPromises()
-    await nextTick()
-
-    const el = conversation(wrapper)
-    const transport = el.transportFactory('topic-1')
-    await transport.sendMessage({ content: '看利润率', targetAgentId: 'agent_finance' })
-    expect(apiMocks.taskApi.deliverMessage).toHaveBeenCalledWith(expect.objectContaining({
       topic_id: 'topic-1',
-      agent_id: 'agent_default',
-      content: '看利润率',
-      target_agent_id: 'agent_finance'
-    }))
+      message_id: 'a1'
+    }
+    apiMocks.agentApi.listAgents.mockResolvedValue([
+      {
+        agent_id: 'agent_default',
+        name: 'Default agent',
+        is_default: true
+      },
+      {
+        agent_id: 'agent_sales',
+        name: 'Sales agent',
+        is_default: false
+      }
+    ])
 
-    // Subsequent auto turn omits target_agent_id
-    await transport.sendMessage({ content: '顺便看销售' })
-    const secondPayload = apiMocks.taskApi.deliverMessage.mock.calls[1][0]
-    expect(secondPayload.target_agent_id).toBeUndefined()
+    const wrapper = mountChat()
 
-    // Unauthorized @ rejection surfaces error toast
-    el.dispatchEvent(new CustomEvent('dataagent-error', { detail: { message: '你没有权限调用该专家助手' } }))
+    await flushPromises()
     await nextTick()
-    expect(ElMessage.error).toHaveBeenCalledWith('请求失败: 你没有权限调用该专家助手')
+    expect(apiMocks.topicApi.getTopicMessages).toHaveBeenCalledWith('topic-1', {
+      page: 1,
+      page_size: 500
+    })
+    expect(conversation(wrapper).endpoint).toBe('topic-1')
+
+    await wrapper.find('.v2-agent-select select').setValue('agent_sales')
+    await flushPromises()
+    await nextTick()
+
+    expect(conversation(wrapper).endpoint).toBe('')
+    expect(wrapper.find('.v2-session-item.active').exists()).toBe(false)
+    expect(routerReplace).toHaveBeenLastCalledWith({
+      path: '/chat',
+      query: {
+        agent_id: 'agent_sales'
+      }
+    })
   })
 
   it('passes topic creation, transport, and composer settings to the conversation element', async () => {
@@ -766,37 +675,225 @@ describe('NL2SqlChatV2 URL location', () => {
   // Pi content completion lives in `agentEventReducer.spec.js`; reasoning/cursor
   // rendering lives in SDK `thinkingBlock.spec.js` and `textRendering.spec.js`.
 
-  it('treats waiting_child as an active working status in the sidebar and refreshes history on completion', async () => {
+  it('shows both sources in one editable list and keeps the selected conversation editable', async () => {
     apiMocks.topicApi.listTopics.mockResolvedValue({
       list: [
-        { ...makeTopic('topic-wait', 'Delegated topic'), current_task_id: 'task-wait', current_task_status: 'waiting_child' }
+        { ...makeTopic('topic-1', 'Platform topic'), source: 'web' },
+        { ...makeTopic('topic-2', 'Widget topic'), source: 'widget' }
       ]
     })
     const wrapper = mountChat()
     await flushPromises()
-    await nextTick()
 
-    expect(wrapper.find('[data-testid="session-topic-topic-wait"] .v2-session-loading').exists()).toBe(true)
+    expect(wrapper.findAll('.v2-session-item').map((row) => row.find('.v2-session-source-badge').text()))
+      .toEqual(['平台', 'Widget'])
+    await wrapper.get('#conversation-source').setValue('widget')
+    expect(wrapper.findAll('.v2-session-item')).toHaveLength(1)
+    await wrapper.get('.v2-session-item').trigger('click')
+    await flushPromises()
+    expect(conversation(wrapper).disabled).toBe(false)
+    expect(apiMocks.topicApi.getTopicMessages).toHaveBeenCalledWith('topic-2', expect.any(Object))
+    expect(dataagentApiMock.listAdminTopics).not.toHaveBeenCalled()
   })
 
-  it('shows admin-only "总结这段会话" menu action, posts current topic_id, and toasts link to /settings/topics', async () => {
+  it('closes a user\'s open conversation when the chosen source hides it', async () => {
+    apiMocks.topicApi.listTopics.mockResolvedValue({
+      list: [{ ...makeTopic('topic-web', 'Web'), source: 'web' }, { ...makeTopic('topic-mcp', 'MCP'), source: 'remote' }]
+    })
+    const wrapper = mountChat()
+    await flushPromises()
+    await wrapper.findAll('.v2-session-item')[0].trigger('click')
+    await flushPromises()
+
+    await wrapper.get('#conversation-source').setValue('web')
+    await flushPromises()
+    expect(wrapper.get('.v2-session-item.active').text()).toContain('Web')
+
+    await wrapper.get('#conversation-source').setValue('remote')
+    await flushPromises()
+    expect(wrapper.find('.v2-session-item.active').exists()).toBe(false)
+  })
+
+  it('keeps the open conversation when the administrator\'s new source list still has it', async () => {
+    const mine = { ...makeTopic('topic-mine', 'Mine'), source: 'web', can_continue: true }
+    const theirs = { ...makeTopic('topic-other', 'Theirs'), source: 'widget', auth_display_name: 'Alice', can_continue: false }
+    dataagentApiMock.listAdminTopics
+      .mockResolvedValueOnce({ items: [mine, theirs], total: 2, page: 1, page_size: 50 })
+      .mockResolvedValueOnce({ items: [theirs], total: 1, page: 1, page_size: 50 })
+    const wrapper = mountChat({ admin: true })
+    await flushPromises()
+    await wrapper.findAll('.v2-session-item')[1].trigger('click')
+    await flushPromises()
+    apiMocks.topicApi.getTopicMessages.mockClear()
+
+    await wrapper.get('#conversation-source').setValue('widget')
+    await flushPromises()
+
+    expect(wrapper.get('.v2-session-item.active').text()).toContain('Theirs')
+    expect(conversation(wrapper).disabled).toBe(true)
+    expect(apiMocks.topicApi.getTopicMessages).not.toHaveBeenCalled()
+  })
+
+  it('closes the open conversation and shows an empty one when an administrator switches the source', async () => {
+    dataagentApiMock.listAdminTopics
+      .mockResolvedValueOnce({
+        items: [
+          { ...makeTopic('topic-mine', 'Mine'), source: 'web', can_continue: true },
+          { ...makeTopic('topic-other', 'Theirs'), source: 'widget', auth_display_name: 'Alice', can_continue: false }
+        ],
+        total: 2, page: 1, page_size: 50
+      })
+      .mockResolvedValueOnce({
+        items: [{ ...makeTopic('topic-mine', 'Mine'), source: 'web', can_continue: true }],
+        total: 1, page: 1, page_size: 50
+      })
+    const wrapper = mountChat({ admin: true })
+    await flushPromises()
+    await wrapper.findAll('.v2-session-item')[1].trigger('click')
+    await flushPromises()
+    expect(conversation(wrapper).disabled).toBe(true)
+    apiMocks.topicApi.getTopicMessages.mockClear()
+    apiMocks.topicApi.getTopic.mockClear()
+
+    await wrapper.get('#conversation-source').setValue('web')
+    await flushPromises()
+
+    expect(dataagentApiMock.listAdminTopics).toHaveBeenLastCalledWith(expect.objectContaining({ source: 'web' }))
+    // No conversation is open, so nothing is reloaded through the owner-only API.
+    expect(wrapper.find('.v2-session-item.active').exists()).toBe(false)
+    expect(wrapper.find('.v2-readonly-label').exists()).toBe(false)
+    expect(conversation(wrapper).disabled).toBe(false)
+    expect(apiMocks.topicApi.getTopicMessages).not.toHaveBeenCalled()
+    expect(apiMocks.topicApi.getTopic).not.toHaveBeenCalled()
+    expect(wrapper.findAll('.v2-session-title').map((node) => node.text())).toEqual(['Mine'])
+  })
+
+  it('pages the administrator list so older conversations can be loaded', async () => {
+    dataagentApiMock.listAdminTopics
+      .mockResolvedValueOnce({ items: [makeTopic('topic-new', 'Newer')], total: 2, page: 1, page_size: 50 })
+      .mockResolvedValueOnce({ items: [makeTopic('topic-old', 'Older')], total: 2, page: 2, page_size: 50 })
+    const wrapper = mountChat({ admin: true })
+    await flushPromises()
+
+    expect(dataagentApiMock.listAdminTopics).toHaveBeenLastCalledWith(expect.objectContaining({ page: 1, page_size: 50 }))
+    const more = wrapper.find('[data-testid="admin-topics-more"]')
+    expect(more.text()).toContain('1 / 2')
+    await more.trigger('click')
+    await flushPromises()
+
+    expect(dataagentApiMock.listAdminTopics).toHaveBeenLastCalledWith(
+      expect.objectContaining({ page: 2, page_size: 50, agent_id: 'agent_default', source: '' })
+    )
+    expect(wrapper.findAll('.v2-session-title').map((node) => node.text())).toEqual(['Newer', 'Older'])
+    expect(wrapper.find('[data-testid="admin-topics-more"]').exists()).toBe(false)
+  })
+
+  it('lets an administrator chat in their own conversation and read others without switching modes', async () => {
+    localStorage.removeItem('nl2sql.artifactsPanelOpen')
+    dataagentApiMock.listAdminTopics.mockResolvedValue({
+      items: [
+        { ...makeTopic('topic-1', 'My topic'), source: 'web', auth_user_id: 'local:admin', can_continue: true },
+        { ...makeTopic('topic-other', 'Their topic'), source: 'widget', auth_user_id: 'sso:alice', auth_display_name: 'Alice', can_continue: false }
+      ],
+      total: 2, page: 1, page_size: 50
+    })
+    dataagentApiMock.listAdminTopicFiles.mockResolvedValue({
+      files: [{ name: 'chart.png', rel_path: 'output/chart.png', size: 12, kind: 'output' }]
+    })
+    const wrapper = mountChat({ admin: true })
+    await flushPromises()
+
+    expect(wrapper.text()).not.toContain('管理查看')
+    expect(dataagentApiMock.listAdminTopics).toHaveBeenLastCalledWith(expect.objectContaining({ agent_id: 'agent_default', source: '' }))
+    expect(apiMocks.topicApi.listTopics).not.toHaveBeenCalled()
+    const rows = wrapper.findAll('.v2-session-item')
+    // The first row is the admin's own: an ordinary, editable conversation.
+    await rows[0].trigger('click')
+    await flushPromises()
+    expect(conversation(wrapper).disabled).toBe(false)
+    expect(apiMocks.topicApi.getTopicMessages).toHaveBeenCalledWith('topic-1', expect.any(Object))
+    expect(wrapper.find('.v2-readonly-label').exists()).toBe(false)
+
+    expect(rows[1].find('.v2-session-owner').text()).toBe('Alice')
+    expect(rows[0].find('.v2-session-owner').exists()).toBe(false)
+    await rows[1].trigger('click')
+    await flushPromises()
+    expect(conversation(wrapper).disabled).toBe(true)
+    expect(wrapper.get('.v2-readonly-label').text()).toBe('Alice 的会话 · 只读')
+    expect(dataagentApiMock.getAdminTopicMessages).toHaveBeenCalledWith('topic-other', expect.any(Object))
+    await wrapper.get('.v2-artifacts-toggle').trigger('click')
+    await flushPromises()
+    expect(dataagentApiMock.listAdminTopicFiles).toHaveBeenCalledWith('topic-other')
+    expect(wrapper.get('.v2-artifact-name').text()).toBe('chart.png')
+
+    // Starting a new conversation is always available.
+    await wrapper.get('.v2-btn-new').trigger('click')
+    await flushPromises()
+    expect(conversation(wrapper).disabled).toBe(false)
+    localStorage.removeItem('nl2sql.artifactsPanelOpen')
+  })
+
+  it('opens a linked conversation beyond the first page by its own access, ignoring the old view=audit flag', async () => {
+    routeState.query = { view: 'audit', topic_id: 'topic-widget' }
+    dataagentApiMock.getAdminTopic.mockResolvedValue({
+      ...makeTopic('topic-widget', 'Widget review'), source: 'widget', auth_user_id: 'sso:bob', can_continue: false
+    })
+    const wrapper = mountChat({ admin: true })
+    await flushPromises()
+    expect(dataagentApiMock.getAdminTopic).toHaveBeenCalledWith('topic-widget')
+    expect(conversation(wrapper).disabled).toBe(true)
+    expect(dataagentApiMock.getAdminTopicMessages).toHaveBeenCalledWith('topic-widget', expect.any(Object))
+  })
+
+  it('labels conversations started from the MCP endpoint', async () => {
+    apiMocks.topicApi.listTopics.mockResolvedValue({
+      list: [{ ...makeTopic('topic-mcp', 'MCP topic'), source: 'remote' }]
+    })
+    const wrapper = mountChat()
+    await flushPromises()
+    expect(wrapper.get('.v2-session-source-badge').text()).toBe('MCP')
+    await wrapper.get('#conversation-source').setValue('remote')
+    expect(wrapper.findAll('.v2-session-item')).toHaveLength(1)
+  })
+
+  it('filters the administrator list by source on the server', async () => {
+    mountChat({ admin: true })
+    await flushPromises()
+    const wrapper = document.body
+    expect(dataagentApiMock.listAdminTopics).toHaveBeenLastCalledWith(expect.objectContaining({ source: '' }))
+    const select = wrapper.querySelector('#conversation-source')
+    select.value = 'widget'
+    select.dispatchEvent(new Event('change'))
+    await flushPromises()
+    expect(dataagentApiMock.listAdminTopics).toHaveBeenLastCalledWith(
+      expect.objectContaining({ agent_id: 'agent_default', source: 'widget' })
+    )
+  })
+
+  it('shows admin-only "总结这段会话" menu action, posts current topic_id, and toasts result with link', async () => {
     const { ElMessage } = await import('element-plus')
     ElMessage.success.mockClear()
     ElMessage.warning.mockClear()
 
     // Non-admin user does not see the menu item.
-    routeState.query = { topic_id: 'topic-1' }
+    routeState.query = { agent_id: 'agent_default', topic_id: 'topic-1' }
     const userWrapper = mountChat({ admin: false })
     await flushPromises()
     expect(userWrapper.find('[data-command="digest-topic"]').exists()).toBe(false)
 
     // Admin user with active topic sees the menu item and can trigger digest.
+    dataagentApiMock.listAdminTopics.mockResolvedValue({
+      items: [{ ...makeTopic('topic-1', 'Topic 1'), can_continue: true }],
+      total: 1,
+      page: 1,
+      page_size: 50
+    })
     dataagentApiMock.createExperienceDigestRuns.mockResolvedValueOnce({
       runs: [{ agent_id: 'agent_default', topic_id: 'digest-t-1', task_id: 'dtask-1', source_task_count: 2 }],
       skipped: [],
       digest_agent_id: 'agent_experience_digest'
     })
-    routerResolve.mockReturnValue({ href: '/settings/topics?topic_id=digest-t-1' })
+    routerResolve.mockReturnValue({ href: '/chat?agent_id=agent_experience_digest&topic_id=digest-t-1' })
 
     const adminWrapper = mountChat({ admin: true })
     await flushPromises()
@@ -814,8 +911,8 @@ describe('NL2SqlChatV2 URL location', () => {
     const linkVNode = toastArg.message.children[1]
     linkVNode.props.onClick({ preventDefault: vi.fn() })
     expect(routerPush).toHaveBeenCalledWith({
-      path: '/settings/topics',
-      query: { topic_id: 'digest-t-1' }
+      path: '/chat',
+      query: { agent_id: 'agent_experience_digest', topic_id: 'digest-t-1' }
     })
 
     // Skipped result shows Chinese warning toast.
@@ -1023,6 +1120,7 @@ describe('NL2SqlChatV2 URL location', () => {
     await nextTick()
 
     expect(apiMocks.topicApi.searchTopics).toHaveBeenCalledWith({
+      agent_id: 'agent_default',
       q: '退货率',
       limit: 20,
     })

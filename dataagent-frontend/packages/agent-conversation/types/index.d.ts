@@ -32,7 +32,6 @@ export type RunStatus =
   | 'running'
   | 'waiting_input'
   | 'waiting_permission'
-  | 'waiting_child'
   | 'finished'
   | 'cancelled'
   | 'failed'
@@ -70,13 +69,6 @@ export interface ConversationBlock {
   approval_status?: 'denied' | 'not_executed' | ''
   destructive?: boolean
   request_id?: string
-  delegation_no?: number
-  agent_id?: string
-  agent_name?: string
-  child_topic_id?: string
-  child_task_id?: string
-  task?: string
-  truncated?: boolean
   [key: string]: unknown
 }
 
@@ -123,14 +115,6 @@ export interface ComposerConfig {
   slashCommands?: SlashCommand[]
   /** Offered while the conversation is empty; clicking one sends it. */
   suggestions?: string[]
-  /** Authorized specialists offered in the composer `@` menu (web main assistant only). */
-  mentionAgents?: { agent_id: string; name: string; description?: string }[]
-  /** Active child topic quoted for the next turn in a main conversation. */
-  quotedTopic?: { topic_id: string; title?: string; agent_name?: string } | null
-  /** When viewing a child topic, replaces direct input with a reply-to-parent bar. */
-  replyTarget?: { parent_topic_id: string; agent_name?: string } | null
-  /** Optional map of topic_id -> display label for user quote chips. */
-  topicLabels?: Record<string, string>
   /** Allow the first upload to lazily create a conversation through `endpointResolver`. */
   uploadBeforeConversation?: boolean
   /**
@@ -187,8 +171,6 @@ export interface ConversationMessage {
   createdAt?: string
   /** ISO 8601 finish time used for assistant message display. */
   finishedAt?: string
-  /** Child topic referenced when this user message continued a delegated turn. */
-  quotedTopicId?: string
   status?: string
   error?: unknown
   feedback?: string
@@ -219,14 +201,10 @@ export interface SendOptions {
   clearDraft?: boolean
   /** Host-supplied origin label echoed on `dataagent-send-*` events. Defaults to `'api'`. */
   source?: SendSource
-  /** One-turn target specialist ID from `@` selection. */
-  targetAgentId?: string
-  /** One-turn quoted child topic ID when continuing a sub-conversation. */
-  quotedTopicId?: string
 }
 
 export type EndpointResolveContext =
-  | { reason: 'send'; content: string; settings?: ComposerSettings; targetAgentId?: string; quotedTopicId?: string }
+  | { reason: 'send'; content: string; settings?: ComposerSettings }
   | { reason: 'upload'; files: File[]; settings?: ComposerSettings }
 
 export interface ConversationTransport {
@@ -238,10 +216,6 @@ export interface ConversationTransport {
     attachments?: ConversationAttachment[]
     /** The composer's current selection, when the host configured pickers. */
     settings?: ComposerSettings
-    /** One-turn target specialist ID from `@` selection. */
-    targetAgentId?: string
-    /** One-turn quoted child topic ID when continuing a sub-conversation. */
-    quotedTopicId?: string
   }): Promise<RunRef>
   streamEvents(input: {
     taskId: string
@@ -423,10 +397,6 @@ export interface AgentConversationEventMap {
    * the markdown without its first heading, which `title` carries.
    */
   'dataagent-plan-open': CustomEvent<{ markdown: string; title: string; body: string; requestId: string }>
-  'dataagent-open-topic': CustomEvent<{ topicId: string; agentId?: string; agentName?: string }>
-  'dataagent-clear-quote': CustomEvent<Record<string, never>>
-  'dataagent-restore-quote': CustomEvent<{ quotedTopic: { topic_id: string; title?: string; agent_name?: string } }>
-  'dataagent-reply-child': CustomEvent<Record<string, never>>
 }
 
 export type ErrorCode =

@@ -1,39 +1,9 @@
 <template>
   <div ref="composerElement" class="dac-composer" part="composer">
     <div class="dac-composer-inner" part="composer-inner">
-    <div v-if="replyTarget" class="dac-child-reply" part="child-reply">
-      <span class="dac-child-reply-hint">要补充或追问？回复会回到主会话并引用这个子会话，由「{{ replyTarget.agent_name || '专家助手' }}」在这里继续。</span>
-      <button
-        type="button"
-        class="dac-child-reply-btn"
-        part="child-reply-button"
-        :disabled="disabled"
-        @click="$emit('reply-child')"
-      >回复</button>
-    </div>
-    <template v-else>
     <!-- Above the input: overlays that must sit against it, such as a slash
          command menu. Empty for hosts that have none. -->
     <slot name="composer-overlay" />
-
-    <div v-if="mentionVisible" class="dac-mention" part="mention-menu" role="listbox" aria-label="指定助手">
-      <div class="dac-mention-head">指定这一轮交给（只列你有权使用的）</div>
-      <div v-if="!filteredMentionAgents.length" class="dac-mention-empty">没有匹配的助手</div>
-      <button
-        v-for="(agent, index) in filteredMentionAgents"
-        :key="agent.agent_id"
-        type="button"
-        class="dac-mention-item"
-        :class="{ 'is-active': index === mentionActiveIndex }"
-        role="option"
-        :aria-selected="index === mentionActiveIndex"
-        @mouseenter="mentionActiveIndex = index"
-        @mousedown.prevent="selectMentionAgent(agent)"
-      >
-        <span class="dac-mention-name">{{ agent.name }}</span>
-        <span v-if="agent.description" class="dac-mention-desc">{{ agent.description }}</span>
-      </button>
-    </div>
 
     <ul v-if="slash.visible.value" class="dac-slash" part="slash-menu" role="listbox">
       <li
@@ -65,18 +35,6 @@
       <li v-if="uploading" class="dac-chip is-pending">上传中…</li>
     </ul>
     <p v-if="uploadError" class="dac-upload-error" role="alert">{{ uploadError }}</p>
-
-    <div v-if="quotedTopic?.topic_id" class="dac-quote-bar" part="quote-bar">
-      <span class="dac-quote-text">↪ 引用子会话：{{ quotedTopicLabel }}（会交给原来的「{{ quotedTopic.agent_name || '专家' }}」在这个子会话里继续）</span>
-      <button type="button" class="dac-quote-clear" aria-label="取消引用" @click="$emit('clear-quote')">×</button>
-    </div>
-
-    <div v-if="selectedTarget" class="dac-target-bar" part="target-bar">
-      <span class="dac-target-chip">
-        @{{ selectedTarget.name }}
-        <button type="button" class="dac-chip-remove" aria-label="取消指定助手" @click="selectedTarget = null">×</button>
-      </span>
-    </div>
 
     <!-- Docked on the input card's top edge: messages waiting to be sent. -->
     <slot name="queue" />
@@ -144,18 +102,6 @@
           </template>
         </OptionPicker>
 
-        <button
-          v-if="mentionAgents.length"
-          type="button"
-          class="dac-action-btn dac-mention-btn"
-          part="mention-button"
-          data-action="mention"
-          title="指定助手"
-          aria-label="指定助手"
-          :disabled="disabled"
-          @click="toggleMentionMenu"
-        >@</button>
-
         <slot name="composer-actions" />
       </div>
       <div class="dac-composer-side" part="side">
@@ -217,7 +163,6 @@
          the SDK has no opinion about, so it supplies the space rather than the
          controls. -->
     <slot name="composer-toolbar" />
-    </template>
     </div>
   </div>
 </template>
@@ -243,7 +188,7 @@ const props = defineProps({
   /** The latest model call's context size, for the context ring. */
   contextTokens: { type: Number, default: null },
 })
-const emit = defineEmits(['update:modelValue', 'send', 'cancel', 'settings-change', 'permission-error', 'resize', 'clear-quote', 'reply-child'])
+const emit = defineEmits(['update:modelValue', 'send', 'cancel', 'settings-change', 'permission-error', 'resize'])
 
 const inputRef = ref(null)
 const composerElement = ref(null)
@@ -289,70 +234,6 @@ const providers = computed(() =>
 const hasConfiguredModel = computed(() => !Array.isArray(props.config?.providers) || providers.value.length > 0)
 const permissionModes = computed(() => props.config?.permissionModes || [])
 const slashCommands = computed(() => props.config?.slashCommands || [])
-const mentionAgents = computed(() => Array.isArray(props.config?.mentionAgents) ? props.config.mentionAgents.filter((a) => a?.agent_id && a?.name) : [])
-const quotedTopic = computed(() => (props.config?.quotedTopic?.topic_id ? props.config.quotedTopic : null))
-const replyTarget = computed(() => (props.config?.replyTarget?.parent_topic_id ? props.config.replyTarget : null))
-const quotedTopicLabel = computed(() => {
-  const q = quotedTopic.value
-  if (!q) return ''
-  return [q.agent_name, q.title].filter(Boolean).join(' · ') || q.topic_id
-})
-
-const selectedTarget = ref(null)
-const mentionOpen = ref(false)
-const mentionQuery = ref('')
-const mentionActiveIndex = ref(0)
-const mentionVisible = computed(() => mentionOpen.value && mentionAgents.value.length > 0 && !replyTarget.value)
-const filteredMentionAgents = computed(() => {
-  const q = mentionQuery.value.trim().toLowerCase()
-  if (!q) return mentionAgents.value
-  return mentionAgents.value.filter((a) => (
-    String(a.name || '').toLowerCase().includes(q)
-    || String(a.description || '').toLowerCase().includes(q)
-  ))
-})
-
-watch(quotedTopic, (next) => {
-  if (next?.topic_id) {
-    selectedTarget.value = null
-    mentionOpen.value = false
-  }
-})
-
-function syncMentionFromInput(value) {
-  if (!mentionAgents.value.length) {
-    mentionOpen.value = false
-    return
-  }
-  const match = String(value || '').match(/(?:^|\s)@([^\s]*)$/)
-  if (match) {
-    mentionQuery.value = match[1] || ''
-    mentionOpen.value = true
-    mentionActiveIndex.value = 0
-  } else {
-    mentionOpen.value = false
-    mentionQuery.value = ''
-  }
-}
-
-function toggleMentionMenu() {
-  if (!mentionAgents.value.length) return
-  mentionQuery.value = ''
-  mentionActiveIndex.value = 0
-  mentionOpen.value = !mentionOpen.value
-  if (mentionOpen.value) nextTick(() => inputRef.value?.focus?.())
-}
-
-function selectMentionAgent(agent) {
-  if (!agent?.agent_id) return
-  const nextText = String(localDraft.value || '').replace(/(^|\s)@[^\s]*$/, '$1')
-  if (nextText !== localDraft.value) inputText.value = nextText
-  selectedTarget.value = { agent_id: String(agent.agent_id), name: String(agent.name) }
-  mentionOpen.value = false
-  mentionQuery.value = ''
-  if (quotedTopic.value?.topic_id) emit('clear-quote')
-  nextTick(() => { inputRef.value?.focus?.(); autoResize() })
-}
 
 const providerId = ref('')
 const model = ref('')
@@ -568,7 +449,6 @@ const slash = useSlashCommands({
 const onInput = (value) => {
   inputText.value = value
   slash.syncFromInput()
-  syncMentionFromInput(value)
   autoResize()
 }
 
@@ -589,20 +469,6 @@ defineExpose({
   getSettings: () => settings.value,
   getAttachments: () => attachments.value,
   setAttachments: (list) => { attachments.value = Array.isArray(list) ? [...list] : [] },
-  getTurnOptions: () => ({
-    targetAgent: selectedTarget.value ? { ...selectedTarget.value } : null,
-    quotedTopic: quotedTopic.value ? { ...quotedTopic.value } : null,
-  }),
-  setTargetAgent: (agent) => {
-    selectedTarget.value = agent?.agent_id ? { agent_id: String(agent.agent_id), name: String(agent.name || agent.agent_id) } : null
-    mentionOpen.value = false
-  },
-  clearTurnOptions: () => {
-    selectedTarget.value = null
-    mentionOpen.value = false
-    mentionQuery.value = ''
-    if (quotedTopic.value?.topic_id) emit('clear-quote')
-  },
   clearAttachments: () => {
     uploadSeq += 1
     attachments.value = []
@@ -615,29 +481,6 @@ const hasContent = computed(() => Boolean(props.modelValue.trim() || attachments
 const canSend = computed(() => !props.disabled && hasConfiguredModel.value && !uploading.value && hasContent.value)
 
 const onKeydown = (event) => {
-  if (mentionVisible.value) {
-    const items = filteredMentionAgents.value
-    if (event.key === 'Escape') {
-      event.preventDefault()
-      mentionOpen.value = false
-      return
-    }
-    if (event.key === 'ArrowDown' && items.length) {
-      event.preventDefault()
-      mentionActiveIndex.value = (mentionActiveIndex.value + 1) % items.length
-      return
-    }
-    if (event.key === 'ArrowUp' && items.length) {
-      event.preventDefault()
-      mentionActiveIndex.value = (mentionActiveIndex.value - 1 + items.length) % items.length
-      return
-    }
-    if ((event.key === 'Enter' || event.key === 'Tab') && !event.isComposing && items.length) {
-      event.preventDefault()
-      selectMentionAgent(items[mentionActiveIndex.value] || items[0])
-      return
-    }
-  }
   // The menu gets first refusal: while it is open, Enter and Tab pick a
   // command rather than sending, and the arrows move through it.
   if (slash.handleKeydown(event)) return
@@ -855,93 +698,4 @@ const onKeydown = (event) => {
   background: linear-gradient(135deg, #7f1d1d 0%, #b91c1c 100%);
   color: #fff;
 }
-.dac-mention {
-  margin: 0 0 8px;
-  padding: 6px;
-  max-height: 240px;
-  overflow-y: auto;
-  border: 1px solid #dbe3ef;
-  border-radius: 10px;
-  background: #ffffff;
-  box-shadow: 0 10px 26px rgb(15 23 42 / 12%);
-}
-.dac-mention-head { font-size: 12px; color: #5b6675; padding: 4px 8px; }
-.dac-mention-empty { font-size: 12px; color: #94a3b8; padding: 8px; text-align: center; }
-.dac-mention-item {
-  width: 100%;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 7px 10px;
-  border: none;
-  border-radius: 6px;
-  background: transparent;
-  text-align: left;
-  cursor: pointer;
-  font: inherit;
-}
-.dac-mention-item.is-active,
-.dac-mention-item:hover { background: #f1f5f9; }
-.dac-mention-name { font-size: 13px; font-weight: 600; color: #0f172a; }
-.dac-mention-desc { font-size: 12px; color: #64748b; }
-.dac-mention-btn { font-weight: 600; font-size: 13px; }
-.dac-quote-bar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 6px;
-  padding: 6px 12px;
-  border-radius: 8px;
-  background: #eef3fc;
-  font-size: 12px;
-  color: #2f5fc4;
-}
-.dac-quote-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dac-quote-clear {
-  flex: none;
-  border: none;
-  background: transparent;
-  color: inherit;
-  font-size: 15px;
-  line-height: 1;
-  cursor: pointer;
-}
-.dac-target-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
-.dac-target-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 2px 9px;
-  border-radius: 999px;
-  background: #e3eafa;
-  color: #2f5fc4;
-  font-size: 12px;
-  font-weight: 500;
-}
-.dac-child-reply {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-height: 50px;
-  padding: 8px 10px 8px 14px;
-  border: 1px solid #dbe3ef;
-  border-radius: 12px;
-  background: #ffffff;
-  font-size: 13px;
-  color: #5b6675;
-}
-.dac-child-reply-hint { flex: 1; min-width: 0; }
-.dac-child-reply-btn {
-  flex: none;
-  height: 34px;
-  padding: 0 16px;
-  border: none;
-  border-radius: 8px;
-  background: var(--dac-primary, #2f5fc4);
-  color: #ffffff;
-  font: inherit;
-  font-size: 13.5px;
-  cursor: pointer;
-}
-.dac-child-reply-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 </style>

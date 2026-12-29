@@ -17,7 +17,6 @@
       :can-preview-files="canPreviewFiles"
       :show-attachments="showAttachments"
       :activity-label="activityLabel"
-      :topic-label="topicLabel"
       @rendered="scrollToBottom()"
       @preview="(file) => $emit('preview', file)"
       @download="(file) => $emit('download', file)"
@@ -27,7 +26,6 @@
       @answer="(payload) => $emit('answer', payload)"
       @retry="(message) => $emit('retry', message)"
       @feedback="(payload) => $emit('feedback', payload)"
-      @open-topic="(payload) => $emit('open-topic', payload)"
     />
     </div>
   </div>
@@ -48,11 +46,9 @@ const props = defineProps({
   showAttachments: { type: Boolean, default: true },
   /** Shown while an open turn has produced nothing yet. */
   activityLabel: { type: String, default: '正在处理…' },
-  /** Optional host resolver turning a quoted topic_id into a readable label. */
-  topicLabel: { type: Function, default: null },
 })
 
-const emit = defineEmits(['decide', 'answer', 'retry', 'feedback', 'preview', 'download', 'copied', 'copy-error', 'open-topic'])
+const emit = defineEmits(['decide', 'answer', 'retry', 'feedback', 'preview', 'download', 'copied', 'copy-error'])
 const scrollRef = ref(null)
 
 const onMessagesClick = (event) => {

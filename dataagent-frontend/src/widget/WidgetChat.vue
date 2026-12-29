@@ -36,35 +36,33 @@
       <div class="query-session-scroll">
         <div class="query-session-list">
           <button
-            v-for="row in groupedTopicRows"
-            :key="row.topic.topic_id"
+            v-for="topic in filteredTopics"
+            :key="topic.topic_id"
             class="query-session-item"
             type="button"
-            :class="{ active: row.topic.topic_id === topicId, 'is-child': row.isChild }"
-            :data-testid="`history-topic-${row.topic.topic_id}`"
-            @click="selectTopic(row.topic.topic_id)"
+            :class="{ active: topic.topic_id === topicId }"
+            :data-testid="`history-topic-${topic.topic_id}`"
+            @click="selectTopic(topic.topic_id)"
           >
             <div class="query-session-item-main">
-              <span v-if="row.isChild" class="query-session-indent" aria-hidden="true">↳</span>
-              <span v-if="row.isChild && row.agentTag" class="query-session-agent-tag">{{ row.agentTag }}</span>
-              <div class="query-session-title">{{ truncate(row.topic.title || '新话题', 26) }}</div>
-              <span v-if="topicBadgeKind(row.topic) === 'awaiting'" class="query-session-tag is-awaiting">待处理</span>
-              <span v-else-if="topicBadgeKind(row.topic) === 'awaiting_permission'" class="query-session-tag is-permission">待授权</span>
-              <span v-else-if="unviewedFinishedTopicIds.has(row.topic.topic_id)" class="query-session-tag is-completed">已就绪</span>
+              <div class="query-session-title">{{ truncate(topic.title || '新话题', 26) }}</div>
+              <span v-if="topicBadgeKind(topic) === 'awaiting'" class="query-session-tag is-awaiting">待处理</span>
+              <span v-else-if="topicBadgeKind(topic) === 'awaiting_permission'" class="query-session-tag is-permission">待授权</span>
+              <span v-else-if="unviewedFinishedTopicIds.has(topic.topic_id)" class="query-session-tag is-completed">已就绪</span>
             </div>
-            <div v-if="isTopicWorking(row.topic)" class="query-session-loading" title="正在分析中...">
+            <div v-if="isTopicWorking(topic)" class="query-session-loading" title="正在分析中...">
               <svg class="query-session-spinner" viewBox="0 0 24 24" fill="none" stroke="currentColor">
                 <circle class="query-session-spinner-track" cx="12" cy="12" r="10" stroke-width="3" />
                 <path class="query-session-spinner-head" d="M12 2a10 10 0 0 1 10 10" stroke-width="3" stroke-linecap="round" />
               </svg>
             </div>
             <div v-else class="query-session-meta">
-              <span v-if="topicBadgeKind(row.topic) === 'error'" class="query-session-dot is-error" title="执行失败" />
-              <span v-else-if="topicBadgeKind(row.topic) === 'suspended'" class="query-session-dot is-suspended" title="已取消" />
-              {{ formatTime(row.topic.updated_at || row.topic.created_at) }}
+              <span v-if="topicBadgeKind(topic) === 'error'" class="query-session-dot is-error" title="执行失败" />
+              <span v-else-if="topicBadgeKind(topic) === 'suspended'" class="query-session-dot is-suspended" title="已取消" />
+              {{ formatTime(topic.updated_at || topic.created_at) }}
             </div>
           </button>
-          <div v-if="!groupedTopicRows.length" class="query-empty-sessions">暂无话题</div>
+          <div v-if="!filteredTopics.length" class="query-empty-sessions">暂无话题</div>
         </div>
       </div>
     </aside>
@@ -130,16 +128,6 @@
       </div>
 
       <template v-else>
-        <div v-if="isChildTopic" class="query-child-bar" data-testid="widget-child-bar">
-          <span class="query-child-badge">{{ currentTopicAgentName }} · 子会话</span>
-          <button
-            v-if="currentTopic?.parent_topic_id"
-            type="button"
-            class="query-child-back-btn"
-            data-testid="widget-parent-back"
-            @click="selectTopic(currentTopic.parent_topic_id)"
-          >来自「我的助手」：{{ parentTopicTitle }}</button>
-        </div>
         <div v-if="copyNotice" class="query-copy-toast" role="status">{{ copyNotice }}</div>
 
         <div v-if="errorText" class="query-error-card query-error-banner" role="alert">
@@ -154,7 +142,7 @@
           :endpoint="topicId"
           placeholder="输入数据问题…（输入 / 调用命令）"
           :transportFactory.prop="conversationTransportFactory"
-          :endpointResolver.prop="isChildTopic ? null : resolveConversationEndpoint"
+          :endpointResolver.prop="resolveConversationEndpoint"
           :composerConfig.prop="conversationComposerConfig"
           @dataagent-ready="handleConversationReady"
           @dataagent-send-start="handleSendStart"
@@ -166,10 +154,6 @@
           @dataagent-message-copied="handleMessageCopied"
           @dataagent-message-feedback="handleMessageFeedback"
           @dataagent-queue-change="handleQueueChange"
-          @dataagent-open-topic="handleOpenChildTopic"
-          @dataagent-reply-child="handleReplyFromChild"
-          @dataagent-clear-quote="quotedTopic = null"
-          @dataagent-restore-quote="handleRestoreQuote"
         >
           <div slot="empty" class="query-sdk-empty">
             <div v-if="configLoaded && !hasAvailableModel" class="query-config-empty">
@@ -204,7 +188,7 @@ import { createNl2SqlApiClient } from '@/api/nl2sql'
 import { createNl2SqlTransport } from '@/views/intelligence/nl2sqlTransport'
 import { useTopicList } from '@/views/intelligence/useTopicList'
 import TopicSearchModal from '@/views/intelligence/TopicSearchModal.vue'
-import { DEFAULT_AGENT_ID, normalizeTopic, topicAgentName } from '@/views/intelligence/topicHelpers'
+import { normalizeTopic } from '@/views/intelligence/topicHelpers'
 import { PERMISSION_MODE_OPTIONS } from '@/views/intelligence/permissionModes'
 import { formatRelativeTime } from '@/utils/time'
 import { isWidgetLoginRequired, normalizePermissionMode } from './config'
@@ -240,7 +224,6 @@ const SDK_TO_TOPIC_STATUS = {
   running: 'running',
   waiting_input: 'waiting_input',
   waiting_permission: 'waiting_permission',
-  waiting_child: 'waiting_child',
   finished: 'finished',
   failed: 'error',
   cancelled: 'suspended',
@@ -277,7 +260,6 @@ const reloadPage = () => window.location.reload()
 
 const conversationRef = ref(null)
 const topicId = ref('')
-const quotedTopic = ref(null)
 const activeTaskId = ref('')
 const activeRunStatus = ref('')
 const sendInFlight = ref(false)
@@ -317,7 +299,7 @@ const hasAvailableModel = computed(() => (
 // completion notice transitions; parked waiting_input / waiting_permission runs
 // surface their own awaiting/permission badges while keeping isBusy true.
 const workingTaskId = computed(() => (
-  ['queued', 'running', 'waiting_child'].includes(activeRunStatus.value)
+  activeRunStatus.value === 'queued' || activeRunStatus.value === 'running'
     ? activeTaskId.value
     : ''
 ))
@@ -327,7 +309,6 @@ const {
   topics,
   searchKeyword,
   filteredTopics,
-  groupedTopicRows,
   activeTopic,
   isTopicWorking,
   topicBadgeKind,
@@ -339,12 +320,7 @@ const {
   api,
   topicId,
   activeTaskId: workingTaskId,
-  listTopicsParams: () => ({
-    page: 1,
-    page_size: 50,
-    agent_id: agentId.value || undefined,
-    ...(agentId.value === DEFAULT_AGENT_ID ? { include_children: true } : {}),
-  }),
+  listTopicsParams: () => ({ page: 1, page_size: 50, agent_id: agentId.value || undefined }),
 })
 
 const INLINE_NARROW_BREAKPOINT = 600
@@ -368,21 +344,6 @@ const syncNarrowInline = (measuredWidth) => {
 }
 
 const currentTopic = activeTopic
-const isChildTopic = computed(() => Boolean(currentTopic.value?.parent_topic_id))
-const currentTopicAgentName = computed(() => topicAgentName(currentTopic.value) || currentTopic.value?.agent_id || '专家助手')
-const parentTopicTitle = computed(() => {
-  const pid = currentTopic.value?.parent_topic_id
-  if (!pid) return '原主会话'
-  return topics.value.find((t) => t.topic_id === pid)?.title || '原主会话'
-})
-const topicLabels = computed(() => {
-  const labels = {}
-  for (const t of topics.value) {
-    if (!t?.topic_id) continue
-    labels[t.topic_id] = [topicAgentName(t), t.title].filter(Boolean).join(' · ') || t.topic_id
-  }
-  return labels
-})
 const showInlineHistoryBar = computed(() => isInline.value && isNarrowInline.value && !loginRequired.value)
 const historyVisible = computed(() => (isInline.value && !isNarrowInline.value) || Boolean(props.state.historyOpen))
 const hasWorkingTopicRecord = computed(() => topics.value.some((topic) => isTopicWorking(topic)))
@@ -426,11 +387,6 @@ const conversationComposerConfig = computed(() => ({
   permissionMode: currentTopic.value?.permission_mode || permissionMode.value,
   slashCommands: slashCommands.value,
   suggestions: suggestions.value,
-  quotedTopic: !isChildTopic.value ? quotedTopic.value : null,
-  replyTarget: isChildTopic.value
-    ? { parent_topic_id: currentTopic.value.parent_topic_id, agent_name: currentTopicAgentName.value }
-    : null,
-  topicLabels: topicLabels.value,
   uploadBeforeConversation: !demoMode.value,
 }))
 
@@ -440,7 +396,7 @@ function conversationTransportFactory(targetTopicId) {
     return demoStore.createTransport(targetTopicId)
   }
   return createNl2SqlTransport(api, targetTopicId, {
-    getAgentId: () => topics.value.find((t) => t.topic_id === targetTopicId)?.agent_id || agentId.value,
+    getAgentId: () => agentId.value,
   })
 }
 
@@ -865,7 +821,6 @@ const handleViewCapsule = async (targetTopicId) => {
 
 const selectTopic = async (targetTopicId, options = {}) => {
   if (!targetTopicId) return
-  if (!options.keepQuote) quotedTopic.value = null
   const focusId = String(options.messageId || '').trim()
   const focusQuery = String(options.query || '').trim()
   clearTopicNotice(targetTopicId)
@@ -883,38 +838,7 @@ const selectTopic = async (targetTopicId, options = {}) => {
   activeRunStatus.value = ''
   queueCount.value = 0
   queuePaused.value = false
-  if (!demoMode.value && !topics.value.some((t) => t.topic_id === targetTopicId)) {
-    try {
-      const fetched = await api.topicApi.getTopic(targetTopicId)
-      if (fetched?.topic_id) upsertTopicAtTop(normalizeTopic(fetched))
-    } catch {
-      // Conversation messages can still load even if summary refresh fails.
-    }
-  }
   topicId.value = targetTopicId
-}
-
-const handleOpenChildTopic = async (event) => {
-  const targetId = String(event?.detail?.topicId || '').trim()
-  if (targetId) await selectTopic(targetId)
-}
-
-const handleReplyFromChild = async () => {
-  const child = currentTopic.value
-  if (!child?.parent_topic_id) return
-  quotedTopic.value = {
-    topic_id: child.topic_id,
-    title: child.title || '子会话',
-    agent_name: currentTopicAgentName.value,
-  }
-  await selectTopic(child.parent_topic_id, { keepQuote: true })
-  await nextTick()
-  conversationRef.value?.focus?.()
-}
-
-const handleRestoreQuote = (event) => {
-  const restored = event?.detail?.quotedTopic
-  if (restored?.topic_id) quotedTopic.value = restored
 }
 
 const handleSearchSelect = async ({ topicId: targetTopicId, messageId, query }) => {
@@ -935,7 +859,6 @@ const newConversation = async () => {
   sessionEpoch += 1
   errorText.value = ''
   searchKeyword.value = ''
-  quotedTopic.value = null
   activeTaskId.value = ''
   activeRunStatus.value = ''
   queueCount.value = 0

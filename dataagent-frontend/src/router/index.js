@@ -195,12 +195,6 @@ export const routes = [
         meta: { tab: 'widget', title: 'Widget 接入', adminOnly: true }
       },
       {
-        path: 'topics',
-        name: 'AdminTopics',
-        component: () => import('@/views/settings/AdminTopicsView.vue'),
-        meta: { tab: 'topics', title: '会话记录', adminOnly: true }
-      },
-      {
         path: 'evaluations',
         name: 'EvaluationSets',
         component: () => import('@/views/evaluation/EvaluationSetsView.vue'),

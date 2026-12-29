@@ -6,8 +6,6 @@
     </div>
     <div v-for="(item, index) in items" :key="item.id" class="dac-queue-item" part="queue-item">
       <span class="dac-queue-index">{{ index + 1 }}</span>
-      <span v-if="item.targetAgent?.name" class="dac-queue-tag">@{{ item.targetAgent.name }}</span>
-      <span v-else-if="item.quotedTopic?.topic_id" class="dac-queue-tag">↪ 引用子会话</span>
       <span class="dac-queue-text" :title="item.content">{{ item.content || '（仅附件）' }}</span>
       <span v-if="item.attachments.length" class="dac-queue-files">{{ item.attachments.length }} 个附件</span>
       <button
@@ -64,14 +62,6 @@ defineEmits(['send-now', 'edit', 'remove'])
   padding: 4px 0;
 }
 .dac-queue-index { color: #9aa1ad; min-width: 14px; }
-.dac-queue-tag {
-  flex-shrink: 0;
-  padding: 1px 6px;
-  border-radius: 6px;
-  background: #e3eafa;
-  color: #2f5fc4;
-  font-size: 11px;
-}
 .dac-queue-text {
   flex: 1;
   min-width: 0;
