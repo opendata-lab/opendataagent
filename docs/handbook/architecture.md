@@ -34,6 +34,7 @@ Pi 将工具命名为 `mcp__服务名__工具名`。规范化后同名的工具�
 3. Task Coordinator 拾取任务（`running`），按智能体配置启动 Pi Cell；编排和 MCP 留在控制面，基础工具全部在沙箱中执行。
 4. 运行时事件写入 `da_agent_sdk_record`，前端通过 `GET /api/v1/nl2sql/tasks/{task_id}/sdk-events/stream` 实时读取。
 5. 结束后任务进入 `finished` / `error` / `suspended`，助手消息写入会话。卡片等待使用 `waiting_input` / `waiting_permission`，会话快照与卡片在同一事务提交后释放进程、容器及槽位；回答后同一 task_id 转回 waiting，以新执行段续聊。
+6. 默认助手（`agent_default`）的正式主会话在 Pi 工具装配阶段追加 `delegate_agent({target, task})` 与获授权专家目录（不含默认助手、经验总结及预览）。自动委派通过 `park("delegate", ...)` 结束当前执行段并释放信号量与 Redis 租约，与指定委派共用同一事务落库子话题、子任务、`delegation` 记录及 `waiting_child`；子任务在独立工作区和专家权限下串行执行，子卡片同步投影到父事件流与父定时执行日志，子任务在 `finish_task` 事务中结算末轮有效摘要（UTF-8 上限 4 KiB）和用量并唤醒同一父任务继续汇总。
 
 ## 运行预算
 

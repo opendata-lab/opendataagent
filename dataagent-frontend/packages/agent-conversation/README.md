@@ -327,9 +327,13 @@ All events bubble and compose across Shadow DOM (`bubbles: true, composed: true`
 | `dataagent-queue-change` | `{ count: number, paused: boolean }` | Emitted whenever the in-memory message queue size or paused state changes. |
 | `dataagent-message-copied` | `{ messageId: string, role: string }` | Emitted when a message copy button succeeds. |
 | `dataagent-message-feedback` | `{ messageId: string, feedback: string }` | Emitted when a thumbs up/down rating is persisted (`''` when cleared). |
-| `dataagent-run-change` | `{ taskId: string, status: RunStatus, detail: string }` | Emitted when the task status changes, including live `waiting_permission` / `waiting_input` transitions and their return to `running`. |
+| `dataagent-run-change` | `{ taskId: string, status: RunStatus, detail: string }` | Emitted when the task status changes, including live `waiting_permission` / `waiting_input` / `waiting_child` transitions and their return to `running`. |
 | `dataagent-complete` | `{ taskId: string, status: RunStatus, metadata?: object }` | Emitted when a run reaches terminal status. |
 | `dataagent-error` | `{ code: ErrorCode, message: string, hint?: string }` | Emitted when transport or protocol errors occur. |
+| `dataagent-open-topic` | `{ topicId: string, agentId?: string, agentName?: string }` | Emitted when clicking a delegation card or a user message quote chip to open a child conversation. |
+| `dataagent-clear-quote` | `{}` | Emitted when the user dismisses or consumes the active quoted sub-conversation in the composer. |
+| `dataagent-restore-quote` | `{ quotedTopic }` | Emitted when editing a queued message that carried a quoted sub-conversation. |
+| `dataagent-reply-child` | `{}` | Emitted when clicking the reply button in a child conversation (`composerConfig.replyTarget`). |
 
 ### Slots
 
@@ -453,6 +457,7 @@ chat.transportFactory = (endpoint) => {
 | `running` | Active | Agent is actively generating or executing tools. |
 | `waiting_input` | Active | Agent has asked a clarifying question; awaiting user response. |
 | `waiting_permission` | Active | Agent requested a sensitive tool invocation; awaiting user approval. |
+| `waiting_child` | Active | Main assistant is waiting for a delegated specialist sub-conversation to finish. |
 | `finished` | Terminal | Task finished successfully. |
 | `cancelled` | Terminal | Task was cancelled by user. |
 | `failed` | Terminal | Task encountered an unrecoverable error. |

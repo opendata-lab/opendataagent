@@ -1,4 +1,4 @@
-import { conversationLocation } from '@/router/agentContext'
+import { adminTopicLocation } from '@/router/agentContext'
 
 export const DIGEST_AGENT_ID = 'agent_experience_digest'
 
@@ -47,9 +47,6 @@ export function defaultExportDateRange(now = new Date(), lookbackDays = 30) {
   }
 }
 
-export function digestConversationLocation(topicId, digestAgentId = DIGEST_AGENT_ID) {
-  return conversationLocation({
-    agent_id: digestAgentId || DIGEST_AGENT_ID,
-    topic_id: topicId
-  })
+export function digestConversationLocation(topicId) {
+  return adminTopicLocation({ topic_id: topicId })
 }

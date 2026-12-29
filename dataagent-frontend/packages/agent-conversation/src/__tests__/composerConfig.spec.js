@@ -705,3 +705,74 @@ describe('after a plan is approved', () => {
     el.remove()
   })
 })
+
+describe('main-assistant composer mentions, quote bar, and child reply bar', () => {
+  const MENTION_AGENTS = [
+    { agent_id: 'agent_sales', name: '销售问数', description: '订单与退货' },
+    { agent_id: 'agent_finance', name: '财务问数', description: '成本与入账' },
+  ]
+
+  it('opens @ mention list, sends targetAgentId once, and clears for the next turn', async () => {
+    const transport = makeTransport({
+      streamEvents: async function* () {
+        yield { type: 'terminal', run: { taskId: 't-1', status: 'finished', detail: '' } }
+      },
+    })
+    const el = await mount({
+      transportFactory: () => transport,
+      composerConfig: { ...CONFIG, mentionAgents: MENTION_AGENTS },
+    })
+
+    await type(el, '@财')
+    const menuItems = [...el.shadowRoot.querySelectorAll('.dac-mention-item')]
+    expect(menuItems).toHaveLength(1)
+    expect(menuItems[0].textContent).toContain('财务问数')
+    key(el, { key: 'Enter' })
+    await settle()
+
+    expect(el.shadowRoot.querySelector('.dac-target-chip')?.textContent).toContain('@财务问数')
+    await type(el, '11 月成本是多少')
+    key(el, { key: 'Enter' })
+    await settle()
+
+    expect(transport.sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+      content: '11 月成本是多少',
+      targetAgentId: 'agent_finance',
+    }))
+    // Cleared for next turn
+    expect(el.shadowRoot.querySelector('.dac-target-chip')).toBeNull()
+    await type(el, '上月华东退货率')
+    key(el, { key: 'Enter' })
+    await settle()
+    expect(transport.sendMessage.mock.calls[1][0].targetAgentId).toBeUndefined()
+    el.remove()
+  })
+
+  it('shows removable quote bar and child reply bar', async () => {
+    const transport = makeTransport()
+    const cleared = []
+    const replied = []
+    const el = await mount({
+      transportFactory: () => transport,
+      composerConfig: {
+        ...CONFIG,
+        quotedTopic: { topic_id: 'child-1', title: '华东退货率', agent_name: '销售问数' },
+      },
+    })
+    el.addEventListener('dataagent-clear-quote', () => cleared.push(true))
+    el.addEventListener('dataagent-reply-child', () => replied.push(true))
+
+    expect(el.shadowRoot.querySelector('.dac-quote-bar')?.textContent).toContain('销售问数 · 华东退货率')
+    el.shadowRoot.querySelector('.dac-quote-clear').click()
+    await settle()
+    expect(cleared).toHaveLength(1)
+
+    el.composerConfig = { ...CONFIG, replyTarget: { parent_topic_id: 'parent-1', agent_name: '销售问数' } }
+    await settle()
+    expect(el.shadowRoot.querySelector('.dac-input')).toBeNull()
+    el.shadowRoot.querySelector('[part~="child-reply-button"]').click()
+    await settle()
+    expect(replied).toHaveLength(1)
+    el.remove()
+  })
+})

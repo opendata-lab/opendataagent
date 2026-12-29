@@ -499,3 +499,59 @@ describe('interaction failure recovery', () => {
     expect(qBlock._submitFailed).toBeTruthy()
   })
 })
+
+describe('waiting_child delegation lifecycle', () => {
+  it('treats waiting_child as active, keeps stream open across child completion, and supports cancel', async () => {
+    expect(toRunStatus('waiting_child')).toBe('waiting_child')
+    expect(ACTIVE_RUN_STATUSES.has('waiting_child')).toBe(true)
+
+    let push
+    const queue = []
+    const transport = makeTransport({
+      streamEvents: async function* () {
+        for (;;) {
+          if (queue.length) {
+            const next = queue.shift()
+            yield next
+            if (next.type === 'terminal') return
+          } else {
+            await new Promise((r) => { push = r })
+          }
+        }
+      },
+      loadConversation: async () => snapshot([], runRef({ status: 'finished' })),
+    })
+    const { api, events } = setup(transport)
+    await api.send('对比退货率和成本', { targetAgentId: 'agent_sales' })
+    expect(transport.sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+      content: '对比退货率和成本',
+      targetAgentId: 'agent_sales',
+    }))
+
+    queue.push({
+      type: 'event',
+      seqId: 1,
+      event: { record_type: 'delegation', data: { delegation_no: 1, status: 'running', agent_id: 'agent_sales', agent_name: '销售问数', child_topic_id: 'c1', child_task_id: 'ct1' } },
+    })
+    push?.()
+    await settle()
+    expect(api.run.value.status).toBe('waiting_child')
+    expect(api.isActive.value).toBe(true)
+    expect(named(events, 'complete')).toHaveLength(0)
+
+    queue.push({
+      type: 'event',
+      seqId: 2,
+      event: { record_type: 'delegation', data: { delegation_no: 1, status: 'finished', agent_id: 'agent_sales', agent_name: '销售问数', child_topic_id: 'c1', child_task_id: 'ct1' } },
+    })
+    push?.()
+    await settle()
+    expect(api.run.value.status).toBe('running')
+    expect(api.isActive.value).toBe(true)
+    expect(named(events, 'complete')).toHaveLength(0)
+
+    await api.cancel()
+    expect(transport.cancelRun).toHaveBeenCalledWith({ taskId: 't-1' })
+    expect(api.run.value.status).toBe('cancelled')
+  })
+})

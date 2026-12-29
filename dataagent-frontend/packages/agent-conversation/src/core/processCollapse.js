@@ -8,9 +8,9 @@
  */
 const COLLAPSIBLE_STATUSES = new Set(['finished', 'success', 'done'])
 
-// These tools surface as their own cards (question / plan); a raw tool row
-// beside the card would only repeat it.
-const CARD_TOOLS = new Set(['AskUserQuestion', 'ExitPlanMode'])
+// These tools surface as their own cards (question / plan / delegation); a raw
+// tool row beside the card would only repeat it.
+const CARD_TOOLS = new Set(['AskUserQuestion', 'ExitPlanMode', 'delegate_agent'])
 
 export function isCardToolBlock(block) {
   return CARD_TOOLS.has(String(block?.name || ''))

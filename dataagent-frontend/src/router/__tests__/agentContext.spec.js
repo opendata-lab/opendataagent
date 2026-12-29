@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { agentContextQuery, normalizeAgentId, withAgentContext } from '../agentContext'
+import { adminTopicLocation, agentContextQuery, normalizeAgentId, withAgentContext } from '../agentContext'
 
 describe('agent route context', () => {
   it('normalizes repeated query values and exposes only agent_id', () => {
@@ -22,5 +22,16 @@ describe('agent route context', () => {
       { path: '/chat', query: { agent_id: 'agent_modeling' } },
       { agent_id: 'agent_sales' },
     )).toEqual({ path: '/chat', query: { agent_id: 'agent_modeling' } })
+  })
+
+  it('builds admin topic inspection locations without agent_id', () => {
+    expect(adminTopicLocation({ topic_id: 'topic-9', message_id: 'msg-2' })).toEqual({
+      path: '/settings/topics',
+      query: { topic_id: 'topic-9', message_id: 'msg-2' }
+    })
+    expect(adminTopicLocation({ topic_id: 'topic-9' })).toEqual({
+      path: '/settings/topics',
+      query: { topic_id: 'topic-9' }
+    })
   })
 })
