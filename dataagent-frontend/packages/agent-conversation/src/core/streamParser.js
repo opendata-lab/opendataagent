@@ -92,8 +92,6 @@ export function processV2Record(state, record) {
     _handleQuestionRequest(state, record.data || {})
   } else if (record.record_type === 'question_answer') {
     _handleQuestionAnswer(state, record.data || {})
-  } else if (record.record_type === 'delegation') {
-    _handleDelegation(state, record.data || {})
   } else if (record.record_type === 'done') {
     state.status = (record.data || {}).is_error ? 'error' : 'done'
     state.startupPhase = ''
@@ -127,10 +125,6 @@ function _handlePermissionRequest(state, data) {
     note: '',
     decided_at: '',
     source: '',
-    ...(data.child_task_id ? { child_task_id: String(data.child_task_id) } : {}),
-    ...(data.child_topic_id ? { child_topic_id: String(data.child_topic_id) } : {}),
-    ...(data.agent_id ? { agent_id: String(data.agent_id) } : {}),
-    ...(data.agent_name ? { agent_name: String(data.agent_name) } : {}),
   }
   if (currentTurn) currentTurn.blocks.push(block)
   state.blocks.push(block)
@@ -181,10 +175,6 @@ function _handleQuestionRequest(state, data) {
     answered: false,
     answered_at: '',
     source: '',
-    ...(data.child_task_id ? { child_task_id: String(data.child_task_id) } : {}),
-    ...(data.child_topic_id ? { child_topic_id: String(data.child_topic_id) } : {}),
-    ...(data.agent_id ? { agent_id: String(data.agent_id) } : {}),
-    ...(data.agent_name ? { agent_name: String(data.agent_name) } : {}),
   }
   if (currentTurn) currentTurn.blocks.push(block)
   state.blocks.push(block)
@@ -198,38 +188,6 @@ function _handleQuestionAnswer(state, data) {
   block.answered = true
   block.answered_at = data.answered_at || ''
   block.source = data.source || 'user'
-}
-
-function _handleDelegation(state, data) {
-  const childTaskId = String(data.child_task_id || '')
-  let block = childTaskId
-    ? state.blocks.find((b) => b.type === 'delegation' && b.child_task_id === childTaskId)
-    : null
-  if (!block) {
-    const currentTurn = state.turns.at(-1)
-    block = {
-      turnIndex: currentTurn ? currentTurn.turnIndex : 0,
-      blockIndex: currentTurn ? currentTurn.blocks.length : state.blocks.length,
-      type: 'delegation',
-      content: '',
-      delegation_no: Number(data.delegation_no || 0),
-      agent_id: String(data.agent_id || ''),
-      agent_name: String(data.agent_name || ''),
-      child_topic_id: String(data.child_topic_id || ''),
-      child_task_id: childTaskId,
-      status: String(data.status || 'running'),
-      ...(data.task ? { task: String(data.task) } : {}),
-      ...(data.tool_call_id ? { tool_call_id: String(data.tool_call_id) } : {}),
-      ...(Object.prototype.hasOwnProperty.call(data, 'truncated') ? { truncated: Boolean(data.truncated) } : {}),
-    }
-    if (currentTurn) currentTurn.blocks.push(block)
-    state.blocks.push(block)
-    return
-  }
-  if (data.status) block.status = String(data.status)
-  if (data.agent_name) block.agent_name = String(data.agent_name)
-  if (data.child_topic_id) block.child_topic_id = String(data.child_topic_id)
-  if (Object.prototype.hasOwnProperty.call(data, 'truncated')) block.truncated = Boolean(data.truncated)
 }
 
 function _handleStreamEvent(state, evt) {

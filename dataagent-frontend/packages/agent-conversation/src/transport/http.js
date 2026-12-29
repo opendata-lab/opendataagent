@@ -97,12 +97,10 @@ export function createHttpTransport(endpointOrOptions, maybeOptions = {}) {
       return { messages: payload.messages, run: toRunRef(payload.run) }
     },
 
-    async sendMessage({ content, metadata, attachments, settings, targetAgentId, quotedTopicId }) {
+    async sendMessage({ content, metadata, attachments, settings }) {
       const body = { content, metadata }
       if (Array.isArray(attachments) && attachments.length) body.attachments = attachments
       if (settings && Object.keys(settings).length) body.settings = settings
-      if (targetAgentId) body.target_agent_id = targetAgentId
-      if (quotedTopicId) body.quoted_topic_id = quotedTopicId
       return toRunRef(await json('/messages', {
         method: 'POST',
         body: JSON.stringify(body)

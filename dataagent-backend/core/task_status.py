@@ -15,7 +15,7 @@ from __future__ import annotations
 
 # A task in one of these is still expected to produce more events.
 ACTIVE_TASK_STATUSES = frozenset(
-    {"waiting", "running", "waiting_input", "waiting_permission", "waiting_child"}
+    {"waiting", "running", "waiting_input", "waiting_permission"}
 )
 
 # A task in one of these will produce nothing further. The SSE loop closes on

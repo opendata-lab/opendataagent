@@ -481,8 +481,7 @@ def test_create_topic_writes_user_id(monkeypatch):
     assert "digest_target_agent_id" in sql
     assert "digest_context_json" in sql
     assert "daily_digest_key" in sql
-    assert "parent_topic_id" in sql
-    assert params[-7:] == [42, "", 0, None, None, None, None]
+    assert params[-6:] == [42, "", 0, None, None, None]
 
     store.create_topic(
         title="经验总结",
@@ -491,7 +490,7 @@ def test_create_topic_writes_user_id(monkeypatch):
         daily_digest_key="agent_1:2026-12-15",
     )
     _, digest_params = conn.executed[1]
-    assert digest_params[-4:] == ["agent_1", None, "agent_1:2026-12-15", None]
+    assert digest_params[-3:] == ["agent_1", None, "agent_1:2026-12-15"]
 
 
 # ---------------------------------------------------------------------------

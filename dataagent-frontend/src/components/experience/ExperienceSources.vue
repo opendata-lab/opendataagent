@@ -19,8 +19,7 @@
 <script setup>
 import { computed } from 'vue'
 import { useRouter } from 'vue-router'
-import { adminTopicLocation } from '@/router/agentContext'
-import { digestConversationLocation } from '@/components/experience/digestRuns'
+import { conversationLocation } from '@/router/agentContext'
 const props = defineProps({ item: { type: Object, required: true }, digestAgentId: { type: String, required: true } })
 const router = useRouter()
 const missingCount = computed(() => {
@@ -28,8 +27,8 @@ const missingCount = computed(() => {
   const resolved = Array.isArray(props.item.sources) ? props.item.sources.length : 0
   return Math.max(0, totalIds - resolved)
 })
-function openDigest() { router.push(digestConversationLocation(props.item.digest_topic_id)) }
-function openSource(src) { router.push(adminTopicLocation({ topic_id: src.topic_id })) }
+function openDigest() { openSource({ agent_id: props.digestAgentId, topic_id: props.item.digest_topic_id }) }
+function openSource(src) { router.push(conversationLocation(src)) }
 </script>
 <style scoped>
 h3 { font-size: 14px; margin: 24px 0 12px; }

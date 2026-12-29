@@ -113,7 +113,7 @@ class _FakeStore:
         self.topic_messages[topic_id] = []
         return self.get_topic(topic_id)
 
-    def list_topics(self, include_messages: bool = False, context=None, agent_id=None, include_children: bool = False):
+    def list_topics(self, include_messages: bool = False, context=None, agent_id=None):
         rows = [dict(self.get_topic(topic_id) or {}) for topic_id in self.topics]
         if agent_id:
             rows = [row for row in rows if row.get("agent_id") == agent_id]

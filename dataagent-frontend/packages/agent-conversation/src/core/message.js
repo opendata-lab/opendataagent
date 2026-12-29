@@ -252,10 +252,6 @@ export function buildV2StateFromStoredBlocks(item) {
           ...(b.remember ? { remember: b.remember } : {}),
           decided_at: b.decided_at || '',
           source: b.source || '',
-          ...(b.child_task_id ? { child_task_id: String(b.child_task_id) } : {}),
-          ...(b.child_topic_id ? { child_topic_id: String(b.child_topic_id) } : {}),
-          ...(b.agent_id ? { agent_id: String(b.agent_id) } : {}),
-          ...(b.agent_name ? { agent_name: String(b.agent_name) } : {}),
         }, b)
         break
       case 'question_request':
@@ -266,24 +262,6 @@ export function buildV2StateFromStoredBlocks(item) {
           answers: Array.isArray(b.answers) ? b.answers : [],
           answered: Boolean(b.answered),
           answered_at: b.answered_at || '',
-          ...(b.child_task_id ? { child_task_id: String(b.child_task_id) } : {}),
-          ...(b.child_topic_id ? { child_topic_id: String(b.child_topic_id) } : {}),
-          ...(b.agent_id ? { agent_id: String(b.agent_id) } : {}),
-          ...(b.agent_name ? { agent_name: String(b.agent_name) } : {}),
-        }, b)
-        break
-      case 'delegation':
-        push({
-          ...b, ...base, blockIndex: blockIdx++, type: 'delegation',
-          delegation_no: Number(b.delegation_no || 0),
-          agent_id: String(b.agent_id || ''),
-          agent_name: String(b.agent_name || ''),
-          child_topic_id: String(b.child_topic_id || ''),
-          child_task_id: String(b.child_task_id || ''),
-          status: String(b.status || 'running'),
-          ...(b.task ? { task: String(b.task) } : {}),
-          ...(b.tool_call_id ? { tool_call_id: String(b.tool_call_id) } : {}),
-          ...(Object.prototype.hasOwnProperty.call(b, 'truncated') ? { truncated: Boolean(b.truncated) } : {}),
         }, b)
         break
       default:
@@ -350,7 +328,6 @@ export function normalizeConversationMessage(item) {
     attachments: normalizeAttachments(item?.attachments),
     taskId: String(item?.taskId || item?.task_id || '') || undefined,
     createdAt: String(item?.createdAt || item?.created_at || '') || undefined,
-    quotedTopicId: String(item?.quotedTopicId || item?.quoted_topic_id || '') || undefined,
     feedback: String(item?.feedback || ''),
     // Direct transports already return the public camelCase field, while the
     // host BFF protocol commonly passes DataAgent's persisted snake_case row
@@ -361,7 +338,7 @@ export function normalizeConversationMessage(item) {
   if (role === 'user') return base
 
   const state = item?._v2state || buildV2StateFromStoredRecords(item)
-  const active = state.status === 'streaming' || ['queued', 'waiting', 'running', 'waiting_permission', 'waiting_input', 'waiting_child', 'streaming'].includes(String(item?.status || ''))
+  const active = state.status === 'streaming' || ['queued', 'waiting', 'running', 'waiting_permission', 'waiting_input', 'streaming'].includes(String(item?.status || ''))
   const liveState = active ? reactive(state) : markRaw(state)
   // Top-level feedback stays reactive. Completed records/blocks are immutable
   // snapshots, so Vue need not proxy every nested tool payload on first render.

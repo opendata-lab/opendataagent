@@ -17,8 +17,7 @@ async def complete(request:Request):
     payload=await request.json()
     messages=payload.get('messages',[])
     transcript=json.dumps(messages,ensure_ascii=False)
-    user_transcript=json.dumps([m for m in messages if m.get('role')=='user'],ensure_ascii=False)
-    matches=re.findall(r'SMOKE:([A-Z0-9_]+)',user_transcript) or re.findall(r'SMOKE:([A-Z0-9_]+)',transcript)
+    matches=re.findall(r'SMOKE:([A-Z_]+)',transcript)
     scenario=matches[-1] if matches else 'LIVENESS'
     tools=[m for m in messages if m.get('role')=='tool']
     declared_tools=[tool['function']['name'] for tool in payload.get('tools',[])]
@@ -28,15 +27,6 @@ async def complete(request:Request):
         matches=[name for name in declared_tools if name.endswith(f'__{bare}')]
         assert len(matches)==1,(bare,declared_tools)
         return matches[0]
-    def candidate_by_prefix(prefix:str)->str:
-        sys_text='\n'.join(str(m.get('content') or '') for m in messages if m.get('role')=='system')
-        found=re.findall(r'`(agent_[^`]+)`（([^）]+)）',sys_text)
-        for aid,name in found:
-            if name.startswith(prefix): return aid
-        raise AssertionError(f'candidate {prefix} not found in {found}')
-    last_marker_pos=transcript.rfind('SMOKE:'+scenario)
-    turn_transcript=transcript[last_marker_pos:] if last_marker_pos>=0 else transcript
-    delegation_results=re.findall(r'\[委派结果',turn_transcript)
     if scenario=='TOOLS':
         if not tools:
             call('write',path='sample.txt',content='alpha\nbeta\n')
@@ -109,64 +99,6 @@ async def complete(request:Request):
         else: answer='write-error-reported' if scenario=='MCP_ERROR' and 'MCP_TOOL_ERROR' in transcript else 'write-resumed-ok'
     elif scenario in {'BASH_TIMEOUT','CANCEL_BASH','CRASH_BASH'}:
         if not tools: call('bash',command='sleep 20 & wait')
-    elif scenario=='MA_DIRECT':
-        answer='环比 = (本期 - 上期) / 上期'
-    elif scenario=='MA_P1':
-        if not delegation_results:
-            call('delegate_agent',target=candidate_by_prefix('销售问数'),task='SMOKE:MA_SALES_SUB 上月华东退货率')
-        else:
-            answer='根据销售问数查询，上月华东退货率为 3.2%。'
-    elif scenario=='MA_SALES_SUB':
-        if not tools: call(mcp_tool('smoke_read_large'))
-        else: answer='销售问数查询结果：上月华东退货率 3.2%。'
-    elif scenario=='MA_P5_QUOTE':
-        if 'delegate_agent' in declared_tools:
-            answer='根据销售问数按品类拆解：家电退货率 2.8%，服饰退货率 3.6%（沿用上月华东退货率口径）。'
-        else:
-            assert '上月华东退货率' in transcript and '3.2%' in transcript, transcript
-            if '/mnt/results/' not in turn_transcript:
-                call(mcp_tool('smoke_read_large'))
-            else:
-                answer='销售问数按品类拆解（沿用上月华东退货率 3.2% 口径）：家电 2.8%，服饰 3.6%。'
-    elif scenario=='MA_P2':
-        if 'delegate_agent' in declared_tools:
-            answer='根据财务问数查询，11 月成本为 120 万元。'
-        elif not tools:
-            call(mcp_tool('smoke_read_large'))
-        else:
-            answer='财务问数查询结果：11 月成本为 120 万元。'
-    elif scenario=='MA_FINANCE_SUB':
-        if not tools: call(mcp_tool('smoke_read_large'))
-        else: answer='财务问数查询结果：11 月成本为 120 万元。'
-    elif scenario=='MA_P3':
-        if len(delegation_results)==0:
-            call('delegate_agent',target=candidate_by_prefix('销售问数'),task='SMOKE:MA_SALES_SUB 华东退货率')
-        elif len(delegation_results)==1:
-            call('delegate_agent',target=candidate_by_prefix('财务问数'),task='SMOKE:MA_FINANCE_SUB 11月成本')
-        else:
-            answer='综合汇总：销售问数显示华东退货率 3.2%，财务问数显示 11 月成本 120 万元。'
-    elif scenario=='MA_P4':
-        if not delegation_results:
-            call('delegate_agent',target=candidate_by_prefix('ODW开发'),task='SMOKE:MA_ODW_WRITE 创建任务')
-        else:
-            answer='ODW开发 已完成任务创建。'
-    elif scenario=='MA_ODW_WRITE':
-        if not tools: call(mcp_tool('smoke_write_record'),value='MA_P4_ODW')
-        else: answer='ODW 任务创建成功。'
-    elif scenario=='MA_REMOTE_RW':
-        if not delegation_results:
-            call('delegate_agent',target=candidate_by_prefix('ODW开发'),task='SMOKE:MA_ODW_RW 查询工作流并创建任务')
-        else:
-            answer='ODW开发 已查询工作流；创建任务因需要确认已跳过未执行。'
-    elif scenario=='MA_ODW_RW':
-        if not tools:
-            call(mcp_tool('smoke_read_large'))
-            call(mcp_tool('smoke_write_record'),value='MA_REMOTE_SKIP')
-        else:
-            answer='工作流查询完成，创建任务需要确认已跳过未执行。'
-    elif scenario=='MA_P6_FORGE':
-        forged=re.findall(r'FORGE:(agent_[A-Za-z0-9_]+)',transcript)[-1]
-        call('delegate_agent',target=forged,task='查11月财务成本')
     async def stream():
         entry={'scenario':scenario,'state':'running'}
         requests.append(entry)

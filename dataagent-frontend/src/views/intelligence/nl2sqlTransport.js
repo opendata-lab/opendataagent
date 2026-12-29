@@ -2,7 +2,7 @@ import { ACTIVE_RUN_STATUSES, toRunStatus } from '../../../packages/agent-conver
 import { ConversationError, ErrorCode, StreamInterrupted } from '../../../packages/agent-conversation/src/transport/errors.js'
 
 const ACTIVE_MESSAGE_STATUSES = new Set([
-  'queued', 'waiting', 'running', 'waiting_input', 'waiting_permission', 'waiting_child',
+  'queued', 'waiting', 'running', 'waiting_input', 'waiting_permission',
 ])
 const TERMINAL_MESSAGE_STATUSES = new Set([
   'success', 'finished', 'done', 'failed', 'error', 'cancelled', 'suspended',
@@ -24,7 +24,6 @@ const toConversationMessage = (row) => ({
   taskId: row?.task_id ? String(row.task_id) : undefined,
   createdAt: row?.created_at ? String(row.created_at) : undefined,
   finishedAt: row?.finished_at ? String(row.finished_at) : undefined,
-  quotedTopicId: row?.quoted_topic_id ? String(row.quoted_topic_id) : undefined,
   status: row?.status ? String(row.status) : undefined,
   error: row?.error ?? undefined,
   feedback: row?.feedback ? String(row.feedback) : '',
@@ -135,7 +134,7 @@ export function createNl2SqlTransport(api, topicId, context = {}) {
       return { messages, run }
     },
 
-    async sendMessage({ content, metadata, attachments = [], settings = {}, targetAgentId, quotedTopicId }) {
+    async sendMessage({ content, metadata, attachments = [], settings = {} }) {
       const files = attachments.filter((file) => file?.relPath)
       const text = String(content || '').trim() || (files.length ? '请分析我上传的文件。' : '')
       const attachmentNote = files.length
@@ -146,7 +145,7 @@ export function createNl2SqlTransport(api, topicId, context = {}) {
       // authoritative settings object. Reading shell getters here would create
       // a second state that can disagree with the controls the user operated.
       try {
-        const payload = {
+        const submitted = await api.taskApi.deliverMessage({
           topic_id: topicId,
           content: text + attachmentNote,
           provider_id: settings.provider_id || undefined,
@@ -154,10 +153,7 @@ export function createNl2SqlTransport(api, topicId, context = {}) {
           agent_id: getAgentId() || undefined,
           permission_mode: settings.permission_mode || undefined,
           debug: false,
-        }
-        if (targetAgentId) payload.target_agent_id = String(targetAgentId).trim()
-        if (quotedTopicId) payload.quoted_topic_id = String(quotedTopicId).trim()
-        const submitted = await api.taskApi.deliverMessage(payload)
+        })
         return toRunRef({ ...submitted, task_status: submitted?.task_status || 'waiting' }, metadata)
       } catch (error) {
         const status = Number(error?.status || error?.response?.status || 0)

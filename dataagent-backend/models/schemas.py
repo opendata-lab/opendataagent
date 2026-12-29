@@ -28,8 +28,6 @@ class DeliverMessageRequest(BaseModel):
     provider_id: Optional[str] = None
     model: Optional[str] = None
     permission_mode: Optional[str] = None
-    target_agent_id: Optional[str] = None
-    quoted_topic_id: Optional[str] = None
 
 
 class PermissionDecisionRequest(BaseModel):
@@ -521,7 +519,6 @@ class TopicMessage(BaseModel):
     records: Optional[List[Dict[str, Any]]] = None
     resume_after_seq: int = 0
     show_in_ui: bool = True
-    quoted_topic_id: Optional[str] = None
     feedback: str = ""
     # Files this message's run generated in the topic workspace (per-run diff),
     # so the chat surface can offer direct downloads on the message itself.
@@ -536,7 +533,6 @@ class TopicSummary(BaseModel):
     topic_id: str
     title: str
     agent_id: str = ""
-    parent_topic_id: Optional[str] = None
     source: str = "web"
     user_id: Optional[int] = None
     username: str = ""
@@ -555,7 +551,6 @@ class TopicDetail(BaseModel):
     topic_id: str
     title: str
     agent_id: str = ""
-    parent_topic_id: Optional[str] = None
     source: str = "web"
     user_id: Optional[int] = None
     username: str = ""

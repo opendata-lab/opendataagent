@@ -87,7 +87,6 @@ class PiRunContext:
     approved_tools: list[str] = field(default_factory=list)
     sandbox_tools: list[str] = field(default_factory=list)
     mcp_tool_selection: dict[str, list[str]] = field(default_factory=dict)
-    delegation: dict[str, Any] | None = None
 
     def to_init_payload(self) -> dict[str, Any]:
         """Serialize for the ``cell.init`` frame.
@@ -142,7 +141,6 @@ class PiRunContext:
             "governance_settings": dict(self.governance_settings),
             "permission_mode": self.permission_mode,
             "approved_tools": list(self.approved_tools),
-            **({"delegation": dict(self.delegation)} if self.delegation else {}),
         }
 
 
@@ -331,25 +329,12 @@ async def _terminate(process: asyncio.subprocess.Process, task_id: str) -> None:
 class PiRunOutcome:
     """Engine-level result, translated to TaskExecutionResult by the caller."""
 
-    terminal_status: str  # "success" | "failed" | "cancelled" | "parked"
+    terminal_status: str  # "success" | "failed" | "cancelled"
     answer: str = ""
-    last_turn_answer: str = ""
     error_code: str = ""
     error_message: str = ""
     usage: dict[str, Any] | None = None
     last_sequence: int = 0
-
-
-def _last_turn_text(answer_parts: list[tuple[str, str]]) -> str:
-    """Return text from the last non-empty turn only, excluding earlier turns."""
-    last_turn_id = None
-    for turn_id, text in reversed(answer_parts):
-        if text.strip():
-            last_turn_id = turn_id
-            break
-    if last_turn_id is None:
-        return ""
-    return "".join(text for turn_id, text in answer_parts if turn_id == last_turn_id)
 
 
 def _stdio_frame_limit() -> int:
@@ -493,8 +478,7 @@ async def _drive_cell(ctx: PiRunContext, process: asyncio.subprocess.Process, wr
                     # A timeout uses the Cell's abort path, but the task still failed.
                     raise TimeoutError(stop_reason)
                 if parked:
-                    return PiRunOutcome(terminal_status="parked", answer="".join(text for _, text in answer_parts),
-                        last_turn_answer=_last_turn_text(answer_parts), usage=usage, last_sequence=highest_sequence)
+                    return PiRunOutcome(terminal_status="parked", answer="".join(text for _, text in answer_parts), usage=usage, last_sequence=highest_sequence)
 
             if ftype == "session.entries":
                 if snapshot is not None:
@@ -521,14 +505,7 @@ async def _drive_cell(ctx: PiRunContext, process: asyncio.subprocess.Process, wr
                     if latest_context is not None:
                         usage["context_tokens"] = latest_context
                 elif event_type in TERMINAL_EVENT_TYPES:
-                    return _outcome_from_terminal_event(
-                        event_type,
-                        event_data,
-                        "".join(text for _, text in answer_parts),
-                        usage,
-                        highest_sequence,
-                        last_turn_answer=_last_turn_text(answer_parts),
-                    )
+                    return _outcome_from_terminal_event(event_type,event_data,"".join(text for _, text in answer_parts),usage,highest_sequence)
             elif ftype == "protocol.error":
                 raise RuntimeError(str(payload.get("error") or "PI_PROTOCOL_ERROR"))
             elif ftype == "run.settled":
@@ -600,30 +577,19 @@ def _outcome_from_terminal_event(
     answer: str,
     usage: dict[str, Any] | None,
     last_sequence: int,
-    *,
-    last_turn_answer: str = "",
 ) -> PiRunOutcome:
     if event_type == "run.completed":
-        resolved_answer = str(payload.get("answer") or answer)
         return PiRunOutcome(
             terminal_status="success",
-            answer=resolved_answer,
-            last_turn_answer=str(payload.get("answer") or last_turn_answer or resolved_answer),
+            answer=str(payload.get("answer") or answer),
             usage=usage,
             last_sequence=last_sequence,
         )
     if event_type == "run.cancelled":
-        return PiRunOutcome(
-            terminal_status="cancelled",
-            answer=answer,
-            last_turn_answer=last_turn_answer,
-            usage=usage,
-            last_sequence=last_sequence,
-        )
+        return PiRunOutcome(terminal_status="cancelled", answer=answer, usage=usage, last_sequence=last_sequence)
     return PiRunOutcome(
         terminal_status="failed",
         answer=answer,
-        last_turn_answer=last_turn_answer,
         error_code=str(payload.get("error_code") or "PI_EXECUTION_ERROR"),
         error_message=str(payload.get("message") or "Pi 运行时执行失败"),
         usage=usage,

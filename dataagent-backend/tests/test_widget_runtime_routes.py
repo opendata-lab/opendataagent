@@ -69,7 +69,7 @@ class FakeTopicStore:
         self.topics[payload["topic_id"]] = payload
         return payload
 
-    def list_topics(self, include_messages=False, *, context=None, agent_id=None, include_children=False):
+    def list_topics(self, include_messages=False, *, context=None, agent_id=None):
         self.calls.append(("list_topics", context, agent_id))
         return list(self.topics.values()) or [topic_payload("topic-widget")]
 

@@ -159,9 +159,6 @@ def _task_error(task: dict[str, Any], status: str) -> dict[str, str]:
     elif code == "PI_RUN_IDLE_TIMEOUT":
         message = "查询长时间没有进展。"
         next_step = "请重试一次。如仍无进展，请联系管理员并提供任务编号。"
-    elif code == "agent_access_denied":
-        message = "没有可用的助手"
-        next_step = "请联系管理员确认助手访问权限。"
     elif code == "run_interrupted":
         message = "执行中断，已发出的操作可能已经生效。"
         next_step = "请先核对操作结果，再决定是否重新提交。需要协助时，请向管理员提供任务编号。"
@@ -227,8 +224,6 @@ async def ask(
         topic = None
         if previous is None and thread_id:
             topic = await asyncio.to_thread(_thread, thread_id)
-            if str(topic.get("parent_topic_id") or "").strip():
-                return _error("request_failed", "子会话不能直接发送消息。", "请在所属主会话继续查询。")
             if topic.get("current_task_status") in ACTIVE_TASK_STATUSES:
                 previous = await asyncio.to_thread(store.find_task_by_request_key, key)
                 if previous is None:
