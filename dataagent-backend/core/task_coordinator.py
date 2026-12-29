@@ -17,15 +17,6 @@ from core.accounts import AgentAccessDeniedError, get_account_store, require_age
 from core.agent_profile_service import build_agent_snapshot
 from core.experience import DIGEST_AGENT_ID, candidates_changed, collect_candidates, run_daily_digest
 from core.logging_config import task_id_var, topic_id_var
-from core.main_assistant import (
-    MAX_AUTO_DELEGATIONS,
-    NO_AVAILABLE_AGENT_MESSAGE,
-    DelegationBudgetExhaustedError,
-    DelegationDeniedError,
-    is_main_assistant_topic,
-    list_accessible_specialists,
-    specialist_candidates_for_model,
-)
 from core.task_control import PARKED_TASK_STATUSES, CancelReason
 from core.task_submission_service import compute_next_run_at, submit_message_task
 from core.task_executor import TaskExecutionInput, execute_task_stream
@@ -185,8 +176,6 @@ class TaskCoordinator:
         # carries the task id (this coroutine runs in its own task context).
         task_id_var.set(task_id)
         topic_id = ""
-        current_task_row: dict[str, Any] | None = None
-        next_submit_task_id: str | None = None
         stop_heartbeat = asyncio.Event()
         lease_lost = asyncio.Event()
         running = asyncio.Event()
@@ -203,7 +192,6 @@ class TaskCoordinator:
         try:
             async with self._semaphore:
                 task = self.store.get_task(task_id)
-                current_task_row = task
                 if not task:
                     logger.warning("task.run.skip_missing task_id=%s", task_id)
                     return
@@ -243,64 +231,6 @@ class TaskCoordinator:
                 running.set()
                 self.store.ensure_assistant_message(topic_id=topic_id, task_id=task_id, status="running")
 
-                routing = task.get("routing") if isinstance(task.get("routing"), dict) else None
-                is_parent_main = is_main_assistant_topic(topic) and not task.get("parent_task_id")
-                if (
-                    is_parent_main
-                    and routing
-                    and str(routing.get("mode") or "") == "directed"
-                    and int(routing.get("delegation_count") or 0) == 0
-                    and not routing.get("pending_result")
-                ):
-                    try:
-                        handoff = await asyncio.to_thread(
-                            self.store.accept_delegation,
-                            parent_task_id=task_id,
-                            target_agent_id=str(routing.get("target_agent_id") or ""),
-                            sub_prompt=str(routing.get("sub_prompt") or task.get("prompt") or ""),
-                            checkpoint=None,
-                        )
-                        next_submit_task_id = str(handoff.get("child_task_id") or "") or None
-                        logger.info(
-                            "task.run.directed_delegated task_id=%s topic_id=%s child_task_id=%s",
-                            task_id,
-                            topic_id,
-                            next_submit_task_id or "",
-                        )
-                        return
-                    except DelegationDeniedError:
-                        err = {"code": "agent_access_denied", "message": NO_AVAILABLE_AGENT_MESSAGE}
-                        self.store.update_assistant_message(
-                            topic_id=topic_id, task_id=task_id, status="error",
-                            content=NO_AVAILABLE_AGENT_MESSAGE, usage=None, error=err,
-                        )
-                        self.store.finish_task(task_id=task_id, task_status="error", error=err)
-                        return
-                    except DelegationBudgetExhaustedError:
-                        err = {"code": "PI_RUN_TIMEOUT", "message": "单轮执行超时"}
-                        self.store.update_assistant_message(
-                            topic_id=topic_id, task_id=task_id, status="error",
-                            content="单轮执行超时", usage=None, error=err,
-                        )
-                        self.store.finish_task(task_id=task_id, task_status="error", error=err)
-                        return
-
-                delegation_config: dict[str, Any] | None = None
-                if is_parent_main:
-                    candidates = specialist_candidates_for_model(list_accessible_specialists(exec_user_id))
-                    max_d = int((routing or {}).get("max_delegations") or MAX_AUTO_DELEGATIONS)
-                    used_d = int((routing or {}).get("delegation_count") or 0)
-                    delegation_config = {
-                        "enabled": True,
-                        "remaining": max(0, max_d - used_d),
-                        "candidates": candidates,
-                    }
-                parent_budget = (
-                    routing.get("parent_budget")
-                    if task.get("parent_task_id") and isinstance(routing, dict) and isinstance(routing.get("parent_budget"), dict)
-                    else None
-                )
-
                 history = self._build_history(topic_id=topic_id, task_id=task_id)
                 saved = self.store.get_session_checkpoint(topic_id)
                 baseline = (saved["state"].get("workspace_before")
@@ -327,9 +257,6 @@ class TaskCoordinator:
                         # recent choice. The mode is then stable for the whole run.
                         permission_mode=self.store.get_topic_permission_mode(topic_id),
                         interactive=bool(task.get("interactive", True)),
-                        delegation_config=delegation_config,
-                        routing=routing if is_parent_main else None,
-                        parent_budget=parent_budget,
                     ),
                     is_cancel_requested=lambda: self._task_stop_reason(task_id, lease_lost),
                 )
@@ -345,15 +272,12 @@ class TaskCoordinator:
                     bool(result.usage),
                 )
                 if result.task_status == "parked":
-                    if result.delegated_child_task_id:
-                        next_submit_task_id = result.delegated_child_task_id
                     logger.info(
-                        "task.run.left_parked task_id=%s topic_id=%s result_status=%s error_code=%s delegated_child=%s",
+                        "task.run.left_parked task_id=%s topic_id=%s result_status=%s error_code=%s",
                         task_id,
                         topic_id,
                         result.task_status,
                         str((result.error or {}).get("code") or ""),
-                        next_submit_task_id or "",
                     )
                     return
                 attachments = self._collect_generated_files(topic_id, task_id, workspace_before)
@@ -370,9 +294,7 @@ class TaskCoordinator:
                     len(attachments),
                     str((result.error or {}).get("code") or ""),
                 )
-                finished = self.store.finish_task(task_id=task_id, task_status=result.task_status, error=result.error)
-                if finished and finished.get("wake_parent_task_id"):
-                    next_submit_task_id = str(finished["wake_parent_task_id"])
+                self.store.finish_task(task_id=task_id, task_status=result.task_status, error=result.error)
                 if str(task.get("agent_id") or "") == DIGEST_AGENT_ID and result.task_status == "finished":
                     try:
                         if candidates_changed(topic_id, workspace_before):
@@ -400,28 +322,13 @@ class TaskCoordinator:
                     exc.__class__.__name__,
                 )
                 return
-            is_child = bool((current_task_row or {}).get("parent_task_id"))
-            if isinstance(exc, AgentAccessDeniedError) and is_child:
-                terminal_status = "error"
-                error = {"code": "agent_access_denied", "message": NO_AVAILABLE_AGENT_MESSAGE}
-                content = NO_AVAILABLE_AGENT_MESSAGE
-            elif "OPERATION_RESULT_UNKNOWN" in str(exc):
-                terminal_status = "suspended"
-                error = {
-                    "code": "OPERATION_RESULT_UNKNOWN",
-                    "message": "外部写入结果未知，请核对外部状态后再决定是否重试。",
-                }
-                content = error["message"]
-            else:
-                terminal_status = "error"
-                error = {"code": "task_execution_failed", "message": str(exc)}
-                content = str(exc)
+            error = {"code": "task_execution_failed", "message": str(exc)}
             if topic_id:
                 self.store.update_assistant_message(
                     topic_id=topic_id,
                     task_id=task_id,
-                    status=terminal_status,
-                    content=content,
+                    status="error",
+                    content=str(exc),
                     usage=None,
                     error=error,
                 )
@@ -431,14 +338,11 @@ class TaskCoordinator:
                     topic_id,
                     error["code"],
                 )
-            finished = self.store.finish_task(task_id=task_id, task_status=terminal_status, error=error)
-            if finished and finished.get("wake_parent_task_id"):
-                next_submit_task_id = str(finished["wake_parent_task_id"])
+            self.store.finish_task(task_id=task_id, task_status="error", error=error)
             logger.info(
-                "task.run.crash_finished task_id=%s topic_id=%s task_status=%s error_code=%s",
+                "task.run.crash_finished task_id=%s topic_id=%s task_status=error error_code=%s",
                 task_id,
                 topic_id,
-                terminal_status,
                 error["code"],
             )
         finally:
@@ -449,8 +353,6 @@ class TaskCoordinator:
             await self._release_lease(task_id)
             if self._redis is not None:
                 await self._redis.delete(self._cancel_key(task_id))
-            if next_submit_task_id and not self._closing:
-                await self.submit_task(next_submit_task_id)
 
     # Attachment detection is a filesystem diff around the run, so it works the
     # same for local and sandbox-runner execution (shared workspace volume) and
@@ -572,9 +474,7 @@ class TaskCoordinator:
             error = {"code":"run_interrupted","message":"运行进程中断，外部操作结果可能未知；请核对状态后重新发起。"}
             self.store.update_assistant_message(topic_id=str(task.get("topic_id") or ""),task_id=task_id,
                 status="suspended",content="",usage=None,error=error)
-            finished = self.store.finish_task(task_id=task_id,task_status="suspended",error=error)
-            if finished and finished.get("wake_parent_task_id"):
-                await self.submit_task(str(finished["wake_parent_task_id"]))
+            self.store.finish_task(task_id=task_id,task_status="suspended",error=error)
 
     async def _recover_parked_tasks(self, *, batch_size: int) -> None:
         for task in self.store.list_parked_tasks(limit=batch_size):
@@ -625,9 +525,7 @@ class TaskCoordinator:
                     usage=None,
                     error=error,
                 )
-            finished = self.store.finish_task(task_id=task_id, task_status="suspended", error=error)
-            if finished and finished.get("wake_parent_task_id"):
-                await self.submit_task(str(finished["wake_parent_task_id"]))
+            self.store.finish_task(task_id=task_id, task_status="suspended", error=error)
 
     async def _experience_loop(self) -> None:
         """Once a day after the configured hour, start digests for the previous day.
@@ -705,8 +603,6 @@ class TaskCoordinator:
             schedule_topic = self.store.get_topic(source_topic_id)
             if not schedule_topic:
                 raise ValueError("topic not found")
-            if str(schedule_topic.get("parent_topic_id") or "").strip():
-                raise ValueError("子会话不能配置定时任务")
             agent_id = str(schedule_topic.get("agent_id") or "")
             target_topic_id = source_topic_id
             if run_mode == "new_topic":

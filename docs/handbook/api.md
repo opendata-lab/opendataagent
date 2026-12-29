@@ -53,12 +53,9 @@ POST /tasks/deliver-message
 {
   "topic_id": "<topic_id>",
   "content": "最近 30 天工作流发布次数趋势",
-  "agent_id": "<可选，默认用会话绑定的智能体>",
-  "target_agent_id": "<可选，仅默认助手主会话在 Web/Widget 中指定本轮专家>"
+  "agent_id": "<可选，默认用会话绑定的智能体>"
 }
 ```
-
-默认助手（`agent_default`）的正式主会话在 Web、Widget、远程 MCP 和定时任务中均可按会话所有者权限委派专家。Web 与 Widget 主会话还支持通过 `target_agent_id` 或前导 `@专家名称` 指定本轮唯一专家；无权、未知或歧义目标返回 `400` 与「没有可用的助手」。专家子会话不能直接投递新消息或创建队列/定时任务。
 
 所有任务使用同一档预算（总超时默认 1800 秒）。旧字段 `execution_mode`、`debug` 已删除，旧客户端继续发送会被忽略；旧入口 `POST /tasks` 已移除。
 
@@ -79,15 +76,15 @@ POST /tasks/deliver-message
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `GET` | `/tasks/{task_id}` | 任务状态：`waiting` → `running` → `waiting_input` / `waiting_permission` / `waiting_child` → `finished` / `error` / `suspended` |
+| `GET` | `/tasks/{task_id}` | 任务状态：`waiting` → `running` → `success` / `failed` / `suspended` |
 | `GET` | `/tasks/{task_id}/message` | 任务对应的助手消息 |
-| `GET` | `/tasks/{task_id}/sdk-events` | 已持久化的运行时事件（主助手委派包含 `delegation` 记录及附带 `child_task_id`/`child_topic_id` 的投影卡片） |
-| `GET` | `/tasks/{task_id}/sdk-events/stream` | SSE 实时事件流（`/events/stream` 不存在）；`waiting_child` 期间保持连接并在子任务完成后继续推送，支持 `after_id` 断线续传 |
-| `POST` | `/tasks/{task_id}/cancel` | 取消任务（父或当前活跃子任务取消时联动停止另一端，不影响已完成兄弟子任务） |
-| `POST` | `/tasks/{task_id}/permission-decision` | 审批工具调用：`{"request_id", "decision": "allow"\|"deny", "note"?}`（委派卡片发往 `child_task_id` 并复核专家权限） |
-| `POST` | `/tasks/{task_id}/question-answer` | 回答运行时向用户提出的问题（委派提问卡发往 `child_task_id` 并复核专家权限） |
+| `GET` | `/tasks/{task_id}/sdk-events` | 已持久化的运行时事件 |
+| `GET` | `/tasks/{task_id}/sdk-events/stream` | SSE 实时事件流（`/events/stream` 不存在） |
+| `POST` | `/tasks/{task_id}/cancel` | 取消任务 |
+| `POST` | `/tasks/{task_id}/permission-decision` | 审批工具调用：`{"request_id", "decision": "allow"\|"deny", "note"?}` |
+| `POST` | `/tasks/{task_id}/question-answer` | 回答运行时向用户提出的问题 |
 
-`waiting_input` / `waiting_permission` 表示任务在等待用户回答或审批；`waiting_child` 表示默认助手主任务已释放执行槽，正在等待专家子任务完成；`suspended` 表示任务已取消或因外部操作结果未知中止。
+`suspended` 表示任务在等待审批或回答，处理后自动继续。
 
 任务状态和取消响应的 `finished_at` 为已记录的任务完成时间。`/tasks/{task_id}/message` 返回的助手消息使用同一时间。
 
@@ -111,7 +108,7 @@ POST /tasks/deliver-message
 
 ### 助手工具
 
-Streamable HTTP 请求的 `Accept` 同时包含 `application/json` 和 `text/event-stream`。默认 `ask` 与 `get_run` 均使用服务端长轮询，单次最多等待约 25 秒；客户端提供 `_meta.progressToken` 时每 5 秒接收一次进度通知。默认助手在 `waiting_child` 等待专家期间仍视为活跃任务，继续返回同一个父 `run_id` 与 `in_progress`；子任务沿用非交互规则，跳过需要用户确认的操作并在父汇总中说明。任务在等待窗口内完成时直接返回终态结果；仍未完成则返回 `in_progress`、`run_id` 和 `retry_after_ms`，由调用方继续调用 `get_run(run_id)` 续等，或调用 `cancel_run(run_id)` 中止任务。断线后用 `get_run` 取结果；若还未收到句柄，用原问题、原会话参数和同一个 `request_key` 重试。
+Streamable HTTP 请求的 `Accept` 同时包含 `application/json` 和 `text/event-stream`。默认 `ask` 与 `get_run` 均使用服务端长轮询，单次最多等待约 25 秒；客户端提供 `_meta.progressToken` 时每 5 秒接收一次进度通知。任务在等待窗口内完成时直接返回终态结果；仍未完成则返回 `in_progress`、`run_id` 和 `retry_after_ms`，由调用方继续调用 `get_run(run_id)` 续等，或调用 `cancel_run(run_id)` 中止任务。断线后用 `get_run` 取结果；若还未收到句柄，用原问题、原会话参数和同一个 `request_key` 重试。
 
 工具调用失败时返回 `isError: true`。`structuredContent.error` 包含 `code`（供客户端判断）、`message`（发生了什么）和 `next_step`（如何继续），同一结果也以 JSON 放在 `content[0].text` 中。收到 `thread_busy` 时，用返回的 `run_id` 查询当前任务。收到 `request_conflict` 时，提交新问题要使用新的请求键。查询已终止时，如用户决定重试，也用新的请求键提交；连接丢失或暂时未收到结果时，仍用原请求键恢复。`get_run` 与 `cancel_run` 查到已失败或已取消的任务时，正常返回任务状态以及相应的 `error` 和后续建议。外层 HTTP `401` 表示客户端需要检查访问令牌。参见 [MCP 工具错误规范](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#error-handling)。
 

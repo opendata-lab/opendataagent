@@ -6,7 +6,7 @@
   "type": "object",
   "properties": {
     "engine_outcome": { "enum": ["success", "failed", "error", "cancelled", "suspended"] },
-    "task_status_active": { "enum": ["waiting", "running", "waiting_input", "waiting_permission", "waiting_child"] },
+    "task_status_active": { "enum": ["waiting", "running", "waiting_input", "waiting_permission"] },
     "task_status_terminal": { "enum": ["finished", "error", "suspended"] },
     "downstream_status": { "enum": ["completed", "failed", "suspended"] }
   },

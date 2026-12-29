@@ -85,38 +85,3 @@ def test_backend_projection_matches_golden_fixtures() -> None:
     for case in _load_cases():
         projected = _project_sdk_records(case["records"])["blocks"]
         assert _to_canonical(projected) == case["expected"], f"case mismatch: {case.get('name')}"
-
-
-def test_backend_projection_updates_delegation_card_in_place_and_preserves_projected_card_child_ids() -> None:
-    records = [
-        {"seq_id": 1, "record_type": "delegation", "event_type": None, "data": {
-            "delegation_no": 1, "status": "running", "agent_id": "agent_odw",
-            "agent_name": "ODW开发", "child_topic_id": "topic_c1", "child_task_id": "task_c1", "task": "创建任务",
-        }},
-        {"seq_id": 2, "record_type": "permission_request", "event_type": None, "data": {
-            "request_id": "req-1", "tool_name": "create_task", "risk_level": "high",
-            "title": "创建任务 需要你确认", "summary": "create_task",
-            "child_task_id": "task_c1", "child_topic_id": "topic_c1",
-            "agent_id": "agent_odw", "agent_name": "ODW开发",
-        }},
-        {"seq_id": 3, "record_type": "permission_decision", "event_type": None, "data": {
-            "request_id": "req-1", "decision": "allow", "source": "user", "child_task_id": "task_c1",
-        }},
-        {"seq_id": 4, "record_type": "delegation", "event_type": None, "data": {
-            "delegation_no": 1, "status": "finished", "agent_id": "agent_odw",
-            "agent_name": "ODW开发", "child_topic_id": "topic_c1", "child_task_id": "task_c1", "truncated": False,
-        }},
-    ]
-    projected = _project_sdk_records(records)
-    assert projected["resume_after_seq"] == 4
-    blocks = projected["blocks"]
-    assert len(blocks) == 2
-    assert blocks[0]["type"] == "delegation"
-    assert blocks[0]["child_task_id"] == "task_c1"
-    assert blocks[0]["status"] == "finished"
-    assert blocks[0]["delegation_no"] == 1
-    assert blocks[1]["type"] == "permission_request"
-    assert blocks[1]["child_task_id"] == "task_c1"
-    assert blocks[1]["child_topic_id"] == "topic_c1"
-    assert blocks[1]["agent_name"] == "ODW开发"
-    assert blocks[1]["decision"] == "allow"

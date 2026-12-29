@@ -214,7 +214,6 @@ class AgentDraftStore:
 
     def set_remote_mcp(self, agent_id: str, enabled: bool) -> dict:
         """Open or close MCP access on the published assistant, without a publish."""
-        self.ensure(agent_id)
         conn = self._connect()
         try:
             with conn.cursor() as cur:

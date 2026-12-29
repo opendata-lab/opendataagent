@@ -28,8 +28,6 @@ class DeliverMessageRequest(BaseModel):
     provider_id: Optional[str] = None
     model: Optional[str] = None
     permission_mode: Optional[str] = None
-    target_agent_id: Optional[str] = None
-    quoted_topic_id: Optional[str] = None
 
 
 class PermissionDecisionRequest(BaseModel):
