@@ -147,18 +147,14 @@ def resolve_delivery_routing(
         if clean_target or clean_quote:
             raise DelegationError("仅默认助手主会话支持指定或引用专家")
         return None
+    if clean_quote:
+        raise DelegationError("当前版本暂不支持引用续聊")
     if not allow_directed:
-        if clean_target or clean_quote:
-            raise DelegationError("当前入口不支持指定或引用专家")
+        if clean_target:
+            raise DelegationError("当前入口不支持指定专家")
         return build_initial_routing(mode="auto")
 
     stripped = str(content or "").strip()
-    if clean_quote:
-        if stripped.startswith("@"):
-            raise DelegationError("不能同时指定专家和引用子会话")
-        if not stripped:
-            raise DelegationError("请输入要委派的问题")
-        return build_initial_routing(mode="quote", quoted_topic_id=clean_quote, sub_prompt=stripped)
     has_at, at_matches, at_rest = _match_leading_mention(stripped, list_accessible_specialists(user_id))
     if clean_target:
         profile = require_specialist_access(user_id, clean_target)

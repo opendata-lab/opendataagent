@@ -18,10 +18,10 @@
 
 ## 2. PR B — 引用续聊、统一历史与搜索 API
 
-- [x] 2.1 （P1、P5、P6）在 Web 与 Widget 主投递及消息分页支持 `quoted_topic_id`，复用原专家快照与检查点。覆盖「按品类拆」、重新发布后沿用原快照、跨父或跨用户或跨站点、与指定互斥、忙碌 409、撤权和直接投递被拒。核对子话题数量不变、父引用及汇总落库。更新 `docs/handbook/api.md`。运行 `DATAAGENT_TEST_MYSQL=1 dataagent-backend/.venv-py313/bin/python -m pytest -q dataagent-backend/tests/test_main_assistant_store.py -k quote`。
-- [x] 2.2 （P1、P5、P7）在列表和详情返回父关系。主站以 `include_children=true` 查询本人 Web 历史，默认助手 Widget 以 `agent_id=agent_default&include_children=true` 展开当前上下文可见的主项和子项。覆盖旧直聊、无子项的默认助手会话、跨站点列表及详情拒绝、P3 两个子项、P5 原项重用及管理端鉴权。更新 `docs/handbook/api.md`。运行 `DATAAGENT_TEST_MYSQL=1 dataagent-backend/.venv-py313/bin/python -m pytest -q dataagent-backend/tests/test_main_assistant_history.py dataagent-backend/tests/test_widget_topic_isolation.py dataagent-backend/tests/test_admin_routes.py`。
-- [x] 2.3 （P7）把 #225 的主站查询扩大至本人的各助手、可见来源和非预览会话，保留 Widget 的助手、身份与站点校验。覆盖主子会话、旧直聊和远程命中、两种凭证、他人和预览排除、标题优先、分页及原有高亮。更新搜索接口文档。运行 `DATAAGENT_TEST_MYSQL=1 dataagent-backend/.venv-py313/bin/python -m pytest -q dataagent-backend/tests/test_topic_search.py dataagent-backend/tests/test_widget_topic_isolation.py`。
-- [x] 2.4 （P1、P5、P7）扩展 A 的本地 HTTP 冒烟，串接 P1 → P5 和 P3 → P7，通过消息、历史、搜索和详情接口比对原子话题、引用、专家上下文、SQL 与结果。增加双站点 Widget 认证夹具，验证委派、引用及站点隔离。验证旧专家直聊在原话题完成新任务，旧默认助手会话可在同一话题发起新子会话。运行 `DATAAGENT_NODE_BIN="$(command -v node)" dataagent-backend/.venv-py313/bin/python dataagent-backend/tests/runtime_http_smoke.py`。
+- [ ] 2.1 （P1、P5、P6）在 Web 与 Widget 主投递及消息分页支持 `quoted_topic_id`，复用原专家快照与检查点。覆盖「按品类拆」、重新发布后沿用原快照、跨父或跨用户或跨站点、与指定互斥、忙碌 409、撤权和直接投递被拒。核对子话题数量不变、父引用及汇总落库。更新 `docs/handbook/api.md`。运行 `DATAAGENT_TEST_MYSQL=1 dataagent-backend/.venv-py313/bin/python -m pytest -q dataagent-backend/tests/test_main_assistant_store.py -k quote`。
+- [ ] 2.2 （P1、P5、P7）在列表和详情返回父关系。主站以 `include_children=true` 查询本人 Web 历史，默认助手 Widget 以 `agent_id=agent_default&include_children=true` 展开当前上下文可见的主项和子项。覆盖旧直聊、无子项的默认助手会话、跨站点列表及详情拒绝、P3 两个子项、P5 原项重用及管理端鉴权。更新 `docs/handbook/api.md`。运行 `DATAAGENT_TEST_MYSQL=1 dataagent-backend/.venv-py313/bin/python -m pytest -q dataagent-backend/tests/test_main_assistant_history.py dataagent-backend/tests/test_widget_topic_isolation.py dataagent-backend/tests/test_admin_routes.py`。
+- [ ] 2.3 （P7）把 #225 的主站查询扩大至本人的各助手、可见来源和非预览会话，保留 Widget 的助手、身份与站点校验。覆盖主子会话、旧直聊和远程命中、两种凭证、他人和预览排除、标题优先、分页及原有高亮。更新搜索接口文档。运行 `DATAAGENT_TEST_MYSQL=1 dataagent-backend/.venv-py313/bin/python -m pytest -q dataagent-backend/tests/test_topic_search.py dataagent-backend/tests/test_widget_topic_isolation.py`。
+- [ ] 2.4 （P1、P5、P7）扩展 A 的本地 HTTP 冒烟，串接 P1 → P5 和 P3 → P7，通过消息、历史、搜索和详情接口比对原子话题、引用、专家上下文、SQL 与结果。增加双站点 Widget 认证夹具，验证委派、引用及站点隔离。验证旧专家直聊在原话题完成新任务，旧默认助手会话可在同一话题发起新子会话。运行 `DATAAGENT_NODE_BIN="$(command -v node)" dataagent-backend/.venv-py313/bin/python dataagent-backend/tests/runtime_http_smoke.py`。
 
 ## 3. PR C — 主站入口、分组、卡片、引用和 @
 

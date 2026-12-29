@@ -15,10 +15,8 @@ from core.main_assistant import (
     MAX_AUTO_DELEGATIONS,
     NO_AVAILABLE_AGENT_MESSAGE,
     DelegationBudgetExhaustedError,
-    DelegationConflictError,
     DelegationDeniedError,
     DelegationError,
-    build_initial_routing,
     effective_child_permission_mode,
     extract_last_turn_assistant_text,
     is_main_assistant_topic,
@@ -27,11 +25,9 @@ from core.main_assistant import (
     truncate_utf8_summary,
 )
 from core.pi_runtime import accumulate_usage
-from core.task_status import ACTIVE_TASK_STATUSES, TERMINAL_TASK_STATUSES, to_downstream_status
+from core.task_status import TERMINAL_TASK_STATUSES, to_downstream_status
 
 _IMMEDIATE_CANCEL_STATUSES = frozenset({"waiting", "waiting_permission", "waiting_input", "waiting_child"})
-_ACTIVE_TASK_STATUS_LIST = tuple(sorted(ACTIVE_TASK_STATUSES))
-_ACTIVE_STATUS_PLACEHOLDERS = ", ".join(["%s"] * len(_ACTIVE_TASK_STATUS_LIST))
 
 
 def _load_json(raw: Any) -> Any:
@@ -105,120 +101,11 @@ class DelegationStore:
             )
         return affected
 
-    def _has_active_task_cur(self, cur, topic_id: str) -> bool:
-        cur.execute(
-            f"SELECT task_id FROM da_agent_task WHERE topic_id=%s AND task_status IN ({_ACTIVE_STATUS_PLACEHOLDERS}) LIMIT 1",
-            (topic_id, *_ACTIVE_TASK_STATUS_LIST),
-        )
-        return cur.fetchone() is not None
-
-    def _lock_and_verify_quoted_child_cur(
-        self, cur, *, parent_topic: dict[str, Any], quoted_topic_id: str, context: dict[str, Any] | None = None,
-    ) -> tuple[dict[str, Any], dict[str, Any]]:
-        parent_topic_id = str(parent_topic.get("topic_id") or "")
-        clean_quote = str(quoted_topic_id or "").strip()
-        if not clean_quote or clean_quote == parent_topic_id:
-            raise DelegationError("引用的子会话无效")
-        ctx_sql, ctx_params = self._topic_context_predicate(context, alias="t")
-        cur.execute(
-            f"SELECT t.topic_id, t.agent_id, t.agent_snapshot_json, t.parent_topic_id, t.is_agent_preview, "
-            f"t.current_task_id, t.current_task_status, t.permission_mode, t.source, t.website_id, t.user_id "
-            f"FROM da_agent_topic t WHERE t.topic_id=%s AND {ctx_sql} FOR UPDATE",
-            [clean_quote, *ctx_params],
-        )
-        child_topic = cur.fetchone()
-        if (
-            not child_topic
-            or bool(child_topic.get("is_agent_preview"))
-            or str(child_topic.get("parent_topic_id") or "") != parent_topic_id
-            or child_topic.get("user_id") != parent_topic.get("user_id")
-            or (
-                str(parent_topic.get("source") or "") == "widget"
-                and (
-                    str(child_topic.get("source") or "") != "widget"
-                    or str(child_topic.get("website_id") or "") != str(parent_topic.get("website_id") or "")
-                )
-            )
-        ):
-            raise DelegationError("引用的子会话无效")
-        require_specialist_access(parent_topic.get("user_id"), str(child_topic.get("agent_id") or ""))
-        if self._has_active_task_cur(cur, clean_quote):
-            raise DelegationConflictError("引用的子会话正在处理中，请稍后再试")
-        return child_topic, normalize_agent_snapshot(child_topic.get("agent_snapshot_json"))
-
-    def create_quoted_task_turn(
-        self, *, parent_topic_id: str, quoted_topic_id: str, prompt: str,
-        provider_id: str, model: str, timeout_seconds: int,
-        sql_read_timeout_seconds: int, sql_write_timeout_seconds: int,
-        source_queue_id: str | None = None, source_schedule_id: str | None = None,
-        source_schedule_log_id: str | None = None, interactive: bool = True,
-        request_key: str | None = None, context: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Atomically verify parent/child quote invariants, busy state, and insert the parent turn."""
-        self._ensure_ready()
-        ctx_sql, ctx_params = self._topic_context_predicate(context, alias="t")
-        conn = self._connect(database=self._schema_name())
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"SELECT t.topic_id, t.agent_id, t.agent_snapshot_json, t.parent_topic_id, t.is_agent_preview, "
-                    f"t.current_task_id, t.current_task_status, t.permission_mode, t.source, t.website_id, t.user_id "
-                    f"FROM da_agent_topic t WHERE t.topic_id=%s AND {ctx_sql} FOR UPDATE",
-                    [parent_topic_id, *ctx_params],
-                )
-                parent_topic = cur.fetchone()
-                if not parent_topic or not is_main_assistant_topic(parent_topic):
-                    raise DelegationError("仅默认助手主会话支持引用子会话")
-                _child_topic, child_snapshot = self._lock_and_verify_quoted_child_cur(
-                    cur, parent_topic=parent_topic, quoted_topic_id=quoted_topic_id, context=context,
-                )
-                if self._has_active_task_cur(cur, parent_topic_id):
-                    raise DelegationConflictError("当前会话正在处理中，请稍后再试")
-                routing = build_initial_routing(
-                    mode="quote",
-                    target_agent_id=str(child_snapshot.get("agent_id") or ""),
-                    target_agent_name=str(child_snapshot.get("name") or ""),
-                    quoted_topic_id=str(quoted_topic_id or "").strip(),
-                    sub_prompt=prompt,
-                )
-                parent_snapshot = normalize_agent_snapshot(parent_topic.get("agent_snapshot_json"))
-                task_id = self._insert_task_cur(
-                    cur, topic_id=parent_topic_id, prompt=prompt,
-                    provider_id=provider_id, model=model,
-                    timeout_seconds=timeout_seconds,
-                    sql_read_timeout_seconds=sql_read_timeout_seconds,
-                    sql_write_timeout_seconds=sql_write_timeout_seconds,
-                    snapshot=parent_snapshot,
-                    source_queue_id=source_queue_id,
-                    source_schedule_id=source_schedule_id,
-                    source_schedule_log_id=source_schedule_log_id,
-                    interactive=interactive,
-                    request_key=request_key,
-                    routing=routing,
-                )
-                user_msg_id = self._insert_user_message_cur(
-                    cur, topic_id=parent_topic_id, task_id=task_id, content=prompt,
-                    quoted_topic_id=str(quoted_topic_id or "").strip(),
-                )
-                self._insert_assistant_placeholder_cur(cur, topic_id=parent_topic_id, task_id=task_id, status="waiting")
-            conn.commit()
-        except BaseException:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
-        return {
-            "task": self.get_task(task_id) or {},
-            "user_message": self.get_message(user_msg_id) or {},
-            "assistant_message": self.get_assistant_message(task_id) or {},
-        }
-
     def accept_delegation(
         self, *, parent_task_id: str, target_agent_id: str, sub_prompt: str,
         tool_call_id: str = "", request_id: str = "", checkpoint: dict[str, Any] | None = None,
         expected_version: int = 0, state: dict[str, Any] | None = None,
         turn_index: int = 0, consume_delegation_no: int | None = None,
-        quoted_topic_id: str | None = None,
     ) -> dict[str, Any]:
         """Atomically park parent in `waiting_child` and create the specialist child task."""
         self._ensure_ready()
@@ -272,26 +159,14 @@ class DelegationStore:
                 count = int(routing.get("delegation_count") or 0)
                 if count >= max_d:
                     raise DelegationError("本轮委派次数已达上限")
-                mode = str(routing.get("mode") or "auto")
-                if mode == "directed" and str(routing.get("target_agent_id") or "") != str(target_agent_id or "").strip():
+                if str(routing.get("mode") or "auto") == "directed" and str(routing.get("target_agent_id") or "") != str(target_agent_id or "").strip():
                     raise DelegationDeniedError(NO_AVAILABLE_AGENT_MESSAGE)
 
                 delegation_no = count + 1
                 parent_owner_uid = parent_topic.get("user_id")
-                parent_interactive = bool(parent_task.get("interactive", 1))
-                reused_child_topic: dict[str, Any] | None = None
-                if mode == "quote" or str(quoted_topic_id or "").strip():
-                    resolved_quote = str(quoted_topic_id or routing.get("quoted_topic_id") or "").strip()
-                    if mode != "quote" or not resolved_quote or (routing.get("quoted_topic_id") and str(routing.get("quoted_topic_id")) != resolved_quote):
-                        raise DelegationError("引用的子会话无效")
-                    reused_child_topic, specialist_snapshot = self._lock_and_verify_quoted_child_cur(
-                        cur, parent_topic=parent_topic, quoted_topic_id=resolved_quote, context=None,
-                    )
-                    specialist_id, specialist_name = str(specialist_snapshot["agent_id"]), str(specialist_snapshot["name"])
-                else:
-                    profile = require_specialist_access(parent_owner_uid, target_agent_id)
-                    specialist_snapshot = build_agent_snapshot(profile)
-                    specialist_id, specialist_name = str(specialist_snapshot["agent_id"]), str(specialist_snapshot["name"])
+                profile = require_specialist_access(parent_owner_uid, target_agent_id)
+                specialist_snapshot = build_agent_snapshot(profile)
+                specialist_id, specialist_name = str(specialist_snapshot["agent_id"]), str(specialist_snapshot["name"])
 
                 parent_snapshot = normalize_agent_snapshot(parent_task.get("agent_snapshot_json"))
                 limits = resolve_run_limits(
@@ -319,29 +194,18 @@ class DelegationStore:
                          _dump_json(checkpoint["entries"]), checkpoint.get("leaf_id"), int(expected_version) + 1, _dump_json(state or {})),
                     )
 
-                if reused_child_topic is not None:
-                    child_topic_id = str(reused_child_topic["topic_id"])
-                    reapplied_mode = effective_child_permission_mode(
-                        parent_topic.get("permission_mode"),
-                        interactive=parent_interactive,
-                        existing_child_mode=reused_child_topic.get("permission_mode"),
-                    )
-                    cur.execute(
-                        "UPDATE da_agent_topic SET permission_mode=%s, updated_at=CURRENT_TIMESTAMP WHERE topic_id=%s",
-                        (reapplied_mode, child_topic_id),
-                    )
-                else:
-                    child_context = self._normalize_context({
-                        "source": str(parent_topic.get("source") or "web"),
-                        "website_id": str(parent_topic.get("website_id") or ""),
-                        "user_id": parent_owner_uid,
-                    })
-                    child_topic_id = self._insert_topic_cur(
-                        cur, title=clean_prompt.splitlines()[0].strip()[:60] or specialist_name,
-                        snapshot=specialist_snapshot,
-                        permission_mode=effective_child_permission_mode(parent_topic.get("permission_mode"), interactive=parent_interactive),
-                        normalized_context=child_context, parent_topic_id=parent_topic_id,
-                    )
+                parent_interactive = bool(parent_task.get("interactive", 1))
+                child_context = self._normalize_context({
+                    "source": str(parent_topic.get("source") or "web"),
+                    "website_id": str(parent_topic.get("website_id") or ""),
+                    "user_id": parent_owner_uid,
+                })
+                child_topic_id = self._insert_topic_cur(
+                    cur, title=clean_prompt.splitlines()[0].strip()[:60] or specialist_name,
+                    snapshot=specialist_snapshot,
+                    permission_mode=effective_child_permission_mode(parent_topic.get("permission_mode"), interactive=parent_interactive),
+                    normalized_context=child_context, parent_topic_id=parent_topic_id,
+                )
                 child_task_id = self._insert_task_cur(
                     cur, topic_id=child_topic_id, prompt=clean_prompt,
                     provider_id=str(parent_task.get("provider_id") or ""), model=str(parent_task.get("model_name") or ""),

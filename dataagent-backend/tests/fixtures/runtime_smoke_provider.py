@@ -119,15 +119,6 @@ async def complete(request:Request):
     elif scenario=='MA_SALES_SUB':
         if not tools: call(mcp_tool('smoke_read_large'))
         else: answer='销售问数查询结果：上月华东退货率 3.2%。'
-    elif scenario=='MA_P5_QUOTE':
-        if 'delegate_agent' in declared_tools:
-            answer='根据销售问数按品类拆解：家电退货率 2.8%，服饰退货率 3.6%（沿用上月华东退货率口径）。'
-        else:
-            assert '上月华东退货率' in transcript and '3.2%' in transcript, transcript
-            if '/mnt/results/' not in turn_transcript:
-                call(mcp_tool('smoke_read_large'))
-            else:
-                answer='销售问数按品类拆解（沿用上月华东退货率 3.2% 口径）：家电 2.8%，服饰 3.6%。'
     elif scenario=='MA_P2':
         if 'delegate_agent' in declared_tools:
             answer='根据财务问数查询，11 月成本为 120 万元。'
