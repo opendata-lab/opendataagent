@@ -92,18 +92,22 @@ lines.on("line", (line) => {
 test("default assistant handles general QA and own tools directly without specialists", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "oda-ma-direct-"));
   t.after(() => { fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(root + "-results", { recursive: true, force: true }); });
-  let declared: string[] = [];
+  let declared: Array<{ name: string; description?: string; parameters?: Record<string, unknown> }> = [];
   const cell = new Cell(scripted([
     { calls: [{ name: "write", arguments: { path: "output/chart.json", content: "{\"kind\":\"chart_spec\"}" } }] },
     { text: "环比 = (本期 - 上期) / 上期，已生成图表和报告。" },
-  ], (ctx) => { declared = getCurrentTools(ctx.messages as never).map((tool) => tool.name); }));
+  ], (ctx) => { declared = getCurrentTools(ctx.messages as never) as Array<{ name: string; description?: string; parameters?: Record<string, unknown> }>; }));
   const result = await cell.run(makeInit(root, {
     delegation: { enabled: true, remaining: 3, candidates: [] },
   }), () => {});
   assert.equal(result.terminal_status, "success", result.error);
   assert.equal(result.interaction, undefined);
-  assert.ok(declared.includes("delegate_agent"));
-  assert.ok(declared.includes("write"));
+  const delegateTool = declared.find((tool) => tool.name === "delegate_agent");
+  assert.ok(delegateTool);
+  assert.match(delegateTool.description ?? "", /display name/i);
+  const targetSchema = (delegateTool.parameters as { properties?: { target?: { description?: string } } })?.properties?.target;
+  assert.match(targetSchema?.description ?? "", /display name/i);
+  assert.ok(declared.some((tool) => tool.name === "write"));
   assert.equal(fs.readFileSync(path.join(root, "output/chart.json"), "utf8"), "{\"kind\":\"chart_spec\"}");
 });
 
@@ -132,8 +136,8 @@ test("delegate_agent parks in both interactive and non-interactive runs, blocks 
     const first = new Cell(scripted([
       {
         calls: [
-          { name: "delegate_agent", arguments: { target: "agent_sales", task: "查询上月华东退货率" } },
-          { name: "delegate_agent", arguments: { target: "agent_finance", task: "同批第二个委派必须被拒绝" } },
+          { name: "delegate_agent", arguments: { target: "销售问数", task: "查询上月华东退货率" } },
+          { name: "delegate_agent", arguments: { target: "财务问数", task: "同批第二个委派必须被拒绝" } },
           { name: "write", arguments: { path: "should-not-exist.txt", content: "no" } },
         ],
       },
@@ -143,12 +147,12 @@ test("delegate_agent parks in both interactive and non-interactive runs, blocks 
       delegation: {
         enabled: true,
         remaining: 3,
-        candidates: [{ agent_id: "agent_sales", name: "销售问数", description: "销售与退货率" }],
+        candidates: [{ name: "销售问数", description: "销售与退货率" }],
       },
     }), (e) => events.push(e));
     assert.equal(parked.terminal_status, "parked", parked.error);
     assert.equal(parked.interaction?.kind, "delegate");
-    assert.equal(parked.interaction?.payload.target, "agent_sales");
+    assert.equal(parked.interaction?.payload.target, "销售问数");
     assert.equal(parked.interaction?.payload.task, "查询上月华东退货率");
     assert.equal(fs.existsSync(path.join(root, "should-not-exist.txt")), false);
     const completed = events.filter((e) => e.type === "tool.completed");
@@ -166,7 +170,7 @@ test("delegate_agent parks in both interactive and non-interactive runs, blocks 
       run_id: `resume-${interactive}`,
       interactive,
       session_checkpoint: parked.checkpoint,
-      prompt: JSON.stringify({ agent_id: "agent_sales", agent_name: "销售问数", status: "finished", summary: "3.2%" }),
+      prompt: JSON.stringify({ delegation_no: 1, agent_name: "销售问数", status: "finished", summary: "3.2%", truncated: false }),
       delegation: { enabled: true, remaining: 2, candidates: [] },
     }), () => {});
     assert.equal(resumed.terminal_status, "success", resumed.error);
@@ -179,7 +183,7 @@ test("specialist without delegation config has no delegate_agent tool, and remai
   t.after(() => { fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(root + "-results", { recursive: true, force: true }); });
   let specialistTools: string[] = [];
   const specialist = new Cell(scripted([
-    { calls: [{ name: "delegate_agent", arguments: { target: "agent_finance", task: "nested" } }] },
+    { calls: [{ name: "delegate_agent", arguments: { target: "财务问数", task: "nested" } }] },
     { text: "无法委派" },
   ], (ctx) => { specialistTools = getCurrentTools(ctx.messages as never).map((tool) => tool.name); }));
   const specRes = await specialist.run(makeInit(root), () => {});
@@ -189,7 +193,7 @@ test("specialist without delegation config has no delegate_agent tool, and remai
 
   // Remaining=0 returns limit message without parking so model summarizes with gap.
   const limited = new Cell(scripted([
-    { calls: [{ name: "delegate_agent", arguments: { target: "agent_sales", task: "fourth" } }] },
+    { calls: [{ name: "delegate_agent", arguments: { target: "销售问数", task: "fourth" } }] },
     { text: "已达委派上限，以下为已有汇总与缺口说明。" },
   ]));
   const limRes = await limited.run(makeInit(root, {

@@ -194,24 +194,27 @@ async def test_executor_forwards_delegation_config_and_handles_delegate_park_and
         captured["init_payload"] = ctx.to_init_payload()
         await segment_handler(
             {"header": {}, "entries": [], "leaf_id": None, "turns": 1, "tool_calls": 1},
-            {"kind": "delegate", "request_id": "run1:call-d", "payload": {"tool_call_id": "call-d", "target": "agent_sales", "task": "查退货率"}},
+            {"kind": "delegate", "request_id": "run1:call-d", "payload": {"tool_call_id": "call-d", "target": "销售问数", "task": "查退货率"}},
             0.5,
             None,
         )
         return PiRunOutcome(terminal_status="parked")
 
-    # 1) Authorized delegation parks parent and returns delegated_child_task_id.
+    # 1) Authorized delegation parks parent, hides agent_id from prompts, and passes display name to store.
     store_ok = _FakeStore(deny=False)
     _patch_executor(monkeypatch, tmp_path, store_ok, fake_execute_pi_run)
     res_ok = await task_executor.execute_task_stream(TaskExecutionInput(
         task_id="task-p1", topic_id="topic-p1", question="上月华东退货率", history=[],
         provider_id="p1", model="m1",
-        delegation_config={"enabled": True, "remaining": 3, "candidates": [{"agent_id": "agent_sales", "name": "销售问数", "description": "销售"}]},
+        delegation_config={"enabled": True, "remaining": 3, "candidates": [{"name": "销售问数", "description": "销售"}]},
     ))
     assert res_ok.task_status == "parked"
     assert res_ok.delegated_child_task_id == "task_child_1"
     assert captured["init_payload"]["delegation"]["enabled"] is True
-    assert "agent_sales" in captured["system_prompt"]
+    assert "销售问数" in captured["system_prompt"]
+    assert "agent_sales" not in captured["system_prompt"]
+    assert store_ok.accepted[0]["target_agent_name"] == "销售问数"
+    assert "target_agent_id" not in store_ok.accepted[0]
 
     # 2) Denied delegation returns NO_AVAILABLE_AGENT_MESSAGE without parking.
     store_deny = _FakeStore(deny=True)
@@ -224,3 +227,28 @@ async def test_executor_forwards_delegation_config_and_handles_delegate_park_and
     assert res_deny.task_status == "error"
     assert res_deny.content == NO_AVAILABLE_AGENT_MESSAGE
     assert res_deny.error["code"] == "agent_access_denied"
+
+    # 3) Resume prompt sent to the model omits internal agent/child ids.
+    async def fake_resume_pi_run(ctx, *, writer, cancel_reason, segment_handler, operation_handler):
+        captured["resume_prompt"] = ctx.to_init_payload()["prompt"]
+        return PiRunOutcome(terminal_status="success", answer="销售问数：3.2%")
+
+    _patch_executor(monkeypatch, tmp_path, store_ok, fake_resume_pi_run)
+    res_resume = await task_executor.execute_task_stream(TaskExecutionInput(
+        task_id="task-p3", topic_id="topic-p3", question="上月华东退货率", history=[],
+        provider_id="p1", model="m1",
+        delegation_config={"enabled": True, "remaining": 2, "candidates": [{"name": "销售问数", "description": "销售"}]},
+        routing={
+            "mode": "auto",
+            "pending_result": {
+                "delegation_no": 1, "tool_call_id": "call-d",
+                "agent_id": "agent_sales", "agent_name": "销售问数",
+                "child_topic_id": "topic_child_1", "child_task_id": "task_child_1",
+                "status": "finished", "summary": "3.2%", "truncated": False,
+            },
+        },
+    ))
+    assert res_resume.task_status == "finished"
+    assert "销售问数" in captured["resume_prompt"]
+    for forbidden in ("agent_sales", "topic_child_1", "task_child_1", "call-d"):
+        assert forbidden not in captured["resume_prompt"]

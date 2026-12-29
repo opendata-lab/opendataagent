@@ -239,11 +239,11 @@ async def _execute_task_stream(params: TaskExecutionInput, *,
                 "workspace_before":params.workspace_before}
             if request and request.get("kind") == "delegate":
                 try:
-                    target_agent_id, sub_task = validate_delegation_tool_args(request.get("payload"))
+                    target_name, sub_task = validate_delegation_tool_args(request.get("payload"))
                     handoff = await asyncio.to_thread(
                         store.accept_delegation,
                         parent_task_id=params.task_id,
-                        target_agent_id=target_agent_id,
+                        target_agent_name=target_name,
                         sub_prompt=sub_task,
                         tool_call_id=str((request.get("payload") or {}).get("tool_call_id") or ""),
                         request_id=str(request.get("request_id") or ""),

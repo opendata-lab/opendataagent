@@ -185,7 +185,7 @@ export interface CellInitPayload {
   delegation?: {
     enabled: boolean;
     remaining?: number;
-    candidates?: Array<{ agent_id: string; name: string; description: string }>;
+    candidates?: Array<{ name: string; description: string }>;
   };
 }
 

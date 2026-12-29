@@ -61,7 +61,8 @@ def test_accessible_specialists_excludes_default_and_digest_and_honors_user_and_
     alice_specs = ma.list_accessible_specialists(alice.id)
     assert {p["agent_id"] for p in alice_specs} == {"agent_sales", "agent_odw"}
     candidates = ma.specialist_candidates_for_model(alice_specs)
-    assert all(set(item.keys()) == {"agent_id", "name", "description"} for item in candidates)
+    assert all(set(item.keys()) == {"name", "description"} for item in candidates)
+    assert all("agent_id" not in item for item in candidates)
 
     admin_specs = ma.list_accessible_specialists(admin.id)
     assert {p["agent_id"] for p in admin_specs} == {"agent_sales", "agent_finance", "agent_odw"}
@@ -189,3 +190,167 @@ def test_validate_delegation_tool_args_and_utf8_truncation():
     assert len(summary.encode("utf-8")) <= 4096
     assert "topic_c1" in summary
     summary.encode("utf-8").decode("utf-8")  # valid UTF-8 boundary
+
+
+def test_delegation_prompts_never_expose_internal_ids(monkeypatch):
+    _, _, alice, _ = _setup_catalog(monkeypatch)
+    candidates = ma.specialist_candidates_for_model(ma.list_accessible_specialists(alice.id))
+    sys_prompt = ma.build_delegation_system_prompt(candidates, remaining=2)
+    assert "`销售问数`：销售与退货率" in sys_prompt
+    assert "`ODW开发`：工作流与任务" in sys_prompt
+    for forbidden in ("agent_sales", "agent_odw", "agent_finance", DEFAULT_AGENT_ID, ma.DIGEST_AGENT_ID):
+        assert forbidden not in sys_prompt
+
+    resume_prompt = ma.build_delegation_resume_prompt(
+        pending_result={
+            "delegation_no": 1,
+            "tool_call_id": "call-99",
+            "agent_id": "agent_sales",
+            "agent_name": "销售问数",
+            "child_topic_id": "topic_child_1",
+            "child_task_id": "task_child_1",
+            "status": "finished",
+            "summary": "上月华东退货率 3.2%",
+            "truncated": False,
+        },
+        original_question="上月华东退货率",
+        include_original_question=True,
+    )
+    assert "销售问数" in resume_prompt
+    assert "上月华东退货率 3.2%" in resume_prompt
+    for forbidden in ("agent_id", "agent_sales", "child_topic_id", "topic_child_1", "child_task_id", "task_child_1", "tool_call_id", "call-99"):
+        assert forbidden not in resume_prompt
+
+
+def test_resolve_specialist_by_name_and_accept_delegation_denies_without_creating_child(monkeypatch):
+    import json
+    from core.delegation_store import DelegationStore
+
+    store, admin, alice, profiles = _setup_catalog(monkeypatch)
+
+    # Exact display name resolves to the right specialist.
+    assert ma.resolve_specialist_by_name(alice.id, "销售问数")["agent_id"] == "agent_sales"
+    assert ma.resolve_specialist_by_name(alice.id, "  ODW开发  ")["agent_id"] == "agent_odw"
+
+    # Unknown, ungranted, raw agent_id, built-in, and blank names are denied.
+    for bad_name in ("", "   ", None, "不存在助手", "财务问数", "agent_sales", "默认助手", "经验总结"):
+        with pytest.raises(ma.DelegationDeniedError, match=ma.NO_AVAILABLE_AGENT_MESSAGE):
+            ma.resolve_specialist_by_name(alice.id, bad_name)
+
+    # Duplicate display names among accessible specialists are denied.
+    profiles["agent_dup_1"] = {"agent_id": "agent_dup_1", "name": "重名助手", "description": "a", "visibility": {"mode": "all"}}
+    profiles["agent_dup_2"] = {"agent_id": "agent_dup_2", "name": "重名助手", "description": "b", "visibility": {"mode": "all"}}
+    with pytest.raises(ma.DelegationDeniedError, match=ma.NO_AVAILABLE_AGENT_MESSAGE):
+        ma.resolve_specialist_by_name(admin.id, "重名助手")
+
+    # End-to-end accept_delegation check without MySQL: name resolves and denials roll back with zero child created.
+    class _FakeCursor:
+        def __init__(self, owner_uid: int):
+            self.owner_uid = owner_uid
+            self.rowcount = 1
+            self._next = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params=None):
+            if "FROM da_agent_task" in sql:
+                self._next = {
+                    "task_id": "task_p1", "topic_id": "topic_p1", "task_status": "running",
+                    "cancel_requested_at": None, "parent_task_id": None, "provider_id": "p1",
+                    "model_name": "m1", "agent_id": DEFAULT_AGENT_ID, "agent_snapshot_json": "{}",
+                    "timeout_seconds": 600, "sql_read_timeout_seconds": 60, "sql_write_timeout_seconds": 60,
+                    "interactive": 1, "routing_json": json.dumps(ma.build_initial_routing(mode="auto")),
+                }
+            elif "FROM da_agent_topic" in sql:
+                self._next = {
+                    "topic_id": "topic_p1", "agent_id": DEFAULT_AGENT_ID, "parent_topic_id": None,
+                    "is_agent_preview": 0, "current_task_id": "task_p1", "permission_mode": "default",
+                    "source": "web", "website_id": "", "user_id": self.owner_uid,
+                }
+            else:
+                self._next = None
+
+        def fetchone(self):
+            return self._next
+
+    class _FakeConn:
+        def __init__(self, owner_uid: int):
+            self.owner_uid = owner_uid
+            self.committed = False
+            self.rolled_back = False
+
+        def cursor(self):
+            return _FakeCursor(self.owner_uid)
+
+        def commit(self):
+            self.committed = True
+
+        def rollback(self):
+            self.rolled_back = True
+
+        def close(self):
+            pass
+
+    class _HarnessStore(DelegationStore):
+        def __init__(self, owner_uid: int):
+            self.owner_uid = owner_uid
+            self.last_conn = None
+            self.inserted_topics: list[dict] = []
+            self.inserted_tasks: list[dict] = []
+
+        def _ensure_ready(self):
+            pass
+
+        def _schema_name(self):
+            return "test_db"
+
+        def _connect(self, database=None):
+            self.last_conn = _FakeConn(self.owner_uid)
+            return self.last_conn
+
+        def _normalize_context(self, ctx):
+            return ctx
+
+        def _insert_topic_cur(self, cur, **kwargs):
+            self.inserted_topics.append(kwargs)
+            return "topic_child_1"
+
+        def _insert_task_cur(self, cur, **kwargs):
+            self.inserted_tasks.append(kwargs)
+            return "task_child_1"
+
+        def _insert_user_message_cur(self, cur, **kwargs):
+            pass
+
+        def _insert_assistant_placeholder_cur(self, cur, **kwargs):
+            pass
+
+        def _insert_delegation_record_cur(self, cur, **kwargs):
+            pass
+
+    # Valid display name -> resolves to agent_sales and creates child.
+    ok_store = _HarnessStore(alice.id)
+    handoff = ok_store.accept_delegation(parent_task_id="task_p1", target_agent_name="销售问数", sub_prompt="查退货率")
+    assert handoff["agent_id"] == "agent_sales"
+    assert handoff["agent_name"] == "销售问数"
+    assert len(ok_store.inserted_topics) == 1 and len(ok_store.inserted_tasks) == 1
+    assert ok_store.last_conn.committed is True
+
+    # Unknown, ungranted, raw agent_id, and duplicate names -> denied, rolled back, zero child created.
+    for owner_uid, bad_name in (
+        (alice.id, "不存在助手"),
+        (alice.id, "财务问数"),
+        (alice.id, "agent_sales"),
+        (admin.id, "重名助手"),
+    ):
+        deny_store = _HarnessStore(owner_uid)
+        with pytest.raises(ma.DelegationDeniedError, match=ma.NO_AVAILABLE_AGENT_MESSAGE):
+            deny_store.accept_delegation(parent_task_id="task_p1", target_agent_name=bad_name, sub_prompt="查数据")
+        assert deny_store.inserted_topics == []
+        assert deny_store.inserted_tasks == []
+        assert deny_store.last_conn.rolled_back is True
+        assert deny_store.last_conn.committed is False

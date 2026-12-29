@@ -203,14 +203,43 @@ def test_delegate_transaction_auto_directed_rollback_isolation_and_direct_delive
     assert store.get_task(task["task_id"])["task_status"] == "running"
     assert store.get_session_checkpoint(topic["topic_id"]) is None
 
-    # Success auto delegation.
+    # Name-based denials (unknown, ungranted, raw agent_id, duplicate) create ZERO child topics/tasks/records.
+    dup_name = f"重名专家_{_suffix()}"
+    dup_ids = [f"agent_dup_a_{_suffix()}", f"agent_dup_b_{_suffix()}"]
+    try:
+        for aid in dup_ids:
+            env_setup["prof"].save_profile({
+                "agent_id": aid, "name": dup_name, "description": "dup",
+                "visibility": {"mode": "selected"}, "max_turns": 10,
+            })
+            env_setup["acc"].set_agent_grants(aid, user_ids=[alice.id])
+        for bad_name in ("不存在助手", finance["name"], sales["agent_id"], dup_name):
+            with pytest.raises(ma.DelegationDeniedError, match=ma.NO_AVAILABLE_AGENT_MESSAGE):
+                store.accept_delegation(
+                    parent_task_id=task["task_id"], target_agent_name=bad_name, sub_prompt="查财务",
+                    checkpoint={"header": {"type": "session"}, "entries": [], "leaf_id": None}, expected_version=0,
+                    state={"usage": {"elapsed_seconds": 1.0, "turns": 1, "tool_calls": 1}},
+                )
+        assert store.get_task(task["task_id"])["task_status"] == "running"
+        assert store.get_session_checkpoint(topic["topic_id"]) is None
+        assert store.list_sdk_records(task_id=task["task_id"]) == []
+    finally:
+        for aid in dup_ids:
+            try:
+                env_setup["prof"].delete_profile(aid)
+            except Exception:
+                pass
+
+    # Success auto delegation by display name resolves to sales["agent_id"].
     handoff = store.accept_delegation(
-        parent_task_id=task["task_id"], target_agent_id=sales["agent_id"], sub_prompt="上月华东退货率",
+        parent_task_id=task["task_id"], target_agent_name=sales["name"], sub_prompt="上月华东退货率",
         tool_call_id="tc-1", request_id="run1:tc-1",
         checkpoint={"header": {"type": "session"}, "entries": [{"id": "e1"}], "leaf_id": "e1"},
         expected_version=0,
         state={"usage": {"elapsed_seconds": 1.5, "turns": 1, "tool_calls": 1}},
     )
+    assert handoff["agent_id"] == sales["agent_id"]
+    assert handoff["agent_name"] == sales["name"]
     env_setup["created_topics"].append(handoff["child_topic_id"])
 
     parent_after = store.get_task(task["task_id"])

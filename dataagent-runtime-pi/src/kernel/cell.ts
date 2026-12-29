@@ -210,10 +210,10 @@ export class Cell {
         ? [{
             name: "delegate_agent",
             label: "delegate_agent",
-            description: "Delegate a domain or data task to an authorized specialist agent and wait for its summarized result.",
+            description: "Delegate a domain or data task to an authorized specialist agent by its display name and wait for its summarized result.",
             parameters: Type.Object({
-              target: Type.String({ minLength: 1 }),
-              task: Type.String({ minLength: 1 }),
+              target: Type.String({ minLength: 1, description: "Exact display name of an authorized specialist agent listed in the system prompt." }),
+              task: Type.String({ minLength: 1, description: "Focused subtask or question for the specialist agent." }),
             }, { additionalProperties: false }),
             execute: async (id, args) => {
               const raw = args && typeof args === "object" && !Array.isArray(args) ? args as Record<string, unknown> : null;

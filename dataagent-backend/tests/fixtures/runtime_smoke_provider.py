@@ -30,9 +30,9 @@ async def complete(request:Request):
         return matches[0]
     def candidate_by_prefix(prefix:str)->str:
         sys_text='\n'.join(str(m.get('content') or '') for m in messages if m.get('role')=='system')
-        found=re.findall(r'`(agent_[^`]+)`（([^）]+)）',sys_text)
-        for aid,name in found:
-            if name.startswith(prefix): return aid
+        found=re.findall(r'^\s*-\s+`([^`]+)`：',sys_text,re.M)
+        for name in found:
+            if name.startswith(prefix): return name
         raise AssertionError(f'candidate {prefix} not found in {found}')
     last_marker_pos=transcript.rfind('SMOKE:'+scenario)
     turn_transcript=transcript[last_marker_pos:] if last_marker_pos>=0 else transcript

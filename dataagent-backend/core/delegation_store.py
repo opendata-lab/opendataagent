@@ -24,6 +24,7 @@ from core.main_assistant import (
     is_main_assistant_topic,
     is_unknown_write_error,
     require_specialist_access,
+    resolve_specialist_by_name,
     truncate_utf8_summary,
 )
 from core.pi_runtime import accumulate_usage
@@ -214,7 +215,8 @@ class DelegationStore:
         }
 
     def accept_delegation(
-        self, *, parent_task_id: str, target_agent_id: str, sub_prompt: str,
+        self, *, parent_task_id: str, target_agent_id: str | None = None,
+        target_agent_name: str | None = None, sub_prompt: str,
         tool_call_id: str = "", request_id: str = "", checkpoint: dict[str, Any] | None = None,
         expected_version: int = 0, state: dict[str, Any] | None = None,
         turn_index: int = 0, consume_delegation_no: int | None = None,
@@ -273,9 +275,6 @@ class DelegationStore:
                 if count >= max_d:
                     raise DelegationError("本轮委派次数已达上限")
                 mode = str(routing.get("mode") or "auto")
-                if mode == "directed" and str(routing.get("target_agent_id") or "") != str(target_agent_id or "").strip():
-                    raise DelegationDeniedError(NO_AVAILABLE_AGENT_MESSAGE)
-
                 delegation_no = count + 1
                 parent_owner_uid = parent_topic.get("user_id")
                 parent_interactive = bool(parent_task.get("interactive", 1))
@@ -289,7 +288,14 @@ class DelegationStore:
                     )
                     specialist_id, specialist_name = str(specialist_snapshot["agent_id"]), str(specialist_snapshot["name"])
                 else:
-                    profile = require_specialist_access(parent_owner_uid, target_agent_id)
+                    resolved_target_id = str(target_agent_id or "").strip()
+                    if not resolved_target_id and target_agent_name is not None:
+                        resolved_target_id = str(
+                            resolve_specialist_by_name(parent_owner_uid, target_agent_name).get("agent_id") or ""
+                        )
+                    if mode == "directed" and str(routing.get("target_agent_id") or "") != resolved_target_id:
+                        raise DelegationDeniedError(NO_AVAILABLE_AGENT_MESSAGE)
+                    profile = require_specialist_access(parent_owner_uid, resolved_target_id)
                     specialist_snapshot = build_agent_snapshot(profile)
                     specialist_id, specialist_name = str(specialist_snapshot["agent_id"]), str(specialist_snapshot["name"])
 
