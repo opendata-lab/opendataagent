@@ -128,6 +128,8 @@ class Settings(BaseSettings):
     # reach PyPI set a mirror here. Empty keeps pip's default.
     dataagent_sandbox_pip_index_url: str = ""
     dataagent_sandbox_pip_trusted_host: str = ""
+    dataagent_sandbox_docker_idle_seconds: int = Field(default=900, gt=0)
+    dataagent_sandbox_lease_ttl_seconds: int = Field(default=60, gt=0)
 
     @model_validator(mode="before")
     @classmethod

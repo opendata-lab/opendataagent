@@ -1312,6 +1312,10 @@ class TopicTaskStore(SessionCheckpointStore, DelegationStore):
             conn.close()
         return self.get_topic(topic_id, context=context)
 
+    def get_sandbox_lease(self, topic_id: str, capability: str = "terminal") -> dict[str, Any] | None:
+        from core.sandbox_lease import get_sandbox_lease_store
+        return get_sandbox_lease_store().get_lease(topic_id, capability)
+
     def delete_topic(self, topic_id: str, context: dict[str, Any] | None = None):
         self._ensure_ready()
         if not self.get_topic(topic_id, context=context):

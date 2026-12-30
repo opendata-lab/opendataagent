@@ -6,7 +6,8 @@ import path from "node:path";
 import { createAssistantMessageEventStream, type AssistantMessage, type JsonObject } from "@earendil-works/pi-ai";
 import { Cell } from "../src/kernel/cell.js";
 import { resolveModel } from "../src/providers/stream-fn-resolver.js";
-import { sandboxFixture } from "./runtime-fixture.js";
+import { execFileSync } from "node:child_process";
+import { createMemoryLeaseClient, sandboxFixture } from "./runtime-fixture.js";
 import type { CellInitPayload, NeutralAgentEvent } from "../src/protocol/frames.js";
 
 type Call = { name: string; arguments: JsonObject };
@@ -37,11 +38,15 @@ const question: Call = { name: "AskUserQuestion", arguments: { questions: [{ que
 
 test("a question ends the segment, preserves completed results, and resumes without replay", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "oda-card-"));
-  t.after(() => { fs.rmSync(root,{recursive:true,force:true}); fs.rmSync(root+"-results",{recursive:true,force:true}); });
+  const lease = createMemoryLeaseClient();
+  t.after(() => {
+    if (lease.state.sandboxId) try { execFileSync("docker", ["rm", "-f", lease.state.sandboxId], { stdio: "ignore" }); } catch { /* ignore */ }
+    fs.rmSync(root,{recursive:true,force:true}); fs.rmSync(root+"-results",{recursive:true,force:true}); fs.rmSync(root+"-skills",{recursive:true,force:true});
+  });
   const first = new Cell(scripted([[{name:"bash",arguments:{command:"echo before >before.txt"}}, question,
     {name:"bash",arguments:{command:"echo after >after.txt"}}]]));
   const events: NeutralAgentEvent[] = [];
-  const result = await first.run(init(root), e => events.push(e));
+  const result = await first.run(init(root), e => events.push(e), () => {}, undefined, lease);
   assert.equal(result.terminal_status,"parked",result.error);
   assert.equal(result.interaction?.kind,"question");
   assert.equal(fs.readFileSync(path.join(root,"before.txt"),"utf8"),"before\n");
@@ -51,7 +56,7 @@ test("a question ends the segment, preserves completed results, and resumes with
   assert.equal(events.some(e => e.type==="run.completed"),false);
   let restored: unknown[] = [];
   const next = new Cell(scripted([[]], messages => { restored = messages; }));
-  const completed = await next.run(init(root,{run_id:"next-segment",session_checkpoint:result.checkpoint,prompt:"User chose A"}),()=>{});
+  const completed = await next.run(init(root,{run_id:"next-segment",session_checkpoint:result.checkpoint,prompt:"User chose A"}),()=>{},()=>{},undefined,lease);
   assert.equal(completed.terminal_status,"success",completed.error);
   assert.match(JSON.stringify(restored),/before.txt/);
   assert.match(JSON.stringify(restored),/User chose A/);
@@ -60,22 +65,26 @@ test("a question ends the segment, preserves completed results, and resumes with
 
 test("plan approval is restored explicitly and gates write/edit across segments", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "oda-plan-"));
-  t.after(() => { fs.rmSync(root,{recursive:true,force:true}); fs.rmSync(root+"-results",{recursive:true,force:true}); });
+  const lease = createMemoryLeaseClient();
+  t.after(() => {
+    if (lease.state.sandboxId) try { execFileSync("docker", ["rm", "-f", lease.state.sandboxId], { stdio: "ignore" }); } catch { /* ignore */ }
+    fs.rmSync(root,{recursive:true,force:true}); fs.rmSync(root+"-results",{recursive:true,force:true}); fs.rmSync(root+"-skills",{recursive:true,force:true});
+  });
   const submit = new Cell(scripted([[{name:"write",arguments:{path:"denied.txt",content:"no"}},
     {name:"ExitPlanMode",arguments:{plan:"# Plan\nCreate the file"}}]]));
-  const result = await submit.run(init(root,{permission_mode:"plan"}),()=>{});
+  const result = await submit.run(init(root,{permission_mode:"plan"}),()=>{},()=>{},undefined,lease);
   assert.equal(result.terminal_status,"parked",result.error);
   assert.equal(fs.existsSync(path.join(root,"denied.txt")),false);
   const events: NeutralAgentEvent[] = [];
   const reject = new Cell(scripted([[{name:"write",arguments:{path:"still-denied.txt",content:"no"}}],[]]));
   const rejected = await reject.run(init(root,{run_id:"reject",permission_mode:"plan",plan_approved:false,
-    session_checkpoint:result.checkpoint,prompt:"User rejected; revise"}), e=>events.push(e));
+    session_checkpoint:result.checkpoint,prompt:"User rejected; revise"}), e=>events.push(e),()=>{},undefined,lease);
   assert.equal(rejected.terminal_status,"success",rejected.error);
   assert.equal(fs.existsSync(path.join(root,"still-denied.txt")),false);
   assert.ok(events.some(e=>e.type==="tool.denied"));
   const approve = new Cell(scripted([[{name:"write",arguments:{path:"approved.txt",content:"yes"}}],[]]));
   const approved = await approve.run(init(root,{run_id:"approve",permission_mode:"plan",plan_approved:true,
-    session_checkpoint:result.checkpoint,prompt:"User approved this plan"}),()=>{});
+    session_checkpoint:result.checkpoint,prompt:"User approved this plan"}),()=>{},()=>{},undefined,lease);
   assert.equal(approved.terminal_status,"success",approved.error);
   assert.equal(fs.readFileSync(path.join(root,"approved.txt"),"utf8"),"yes");
 });

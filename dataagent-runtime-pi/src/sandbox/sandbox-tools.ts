@@ -5,7 +5,7 @@ import { Type } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { isRenderableStructuredOutput, STRUCTURED_OUTPUT_MAX_BYTES } from "../context/tabular-digest.js";
 import { logDiagnostic } from "../protocol/channel.js";
-import { DockerSandboxManager } from "./docker-sandbox-manager.js";
+import type { SandboxManager } from "./sandbox-manager.js";
 
 // All model paths, file operations and pattern matching execute in the container.
 // JSON stdin avoids shell quoting and the OS argument-size ceiling on file writes.
@@ -51,7 +51,7 @@ elif name=='grep':
     sys.exit(0 if result.returncode==1 else result.returncode)
 `;
 
-export function createSandboxTools(manager: DockerSandboxManager, options: {
+export function createSandboxTools(manager: SandboxManager, options: {
   resultsDir: string; timeoutMs: number; inlineBytes: number;
   allowedTools?: ReadonlySet<string>;
   onUiResult?: (id: string, result: { content: Array<{ type: "text"; text: string }>; details: Record<string, unknown> }) => void;
@@ -83,7 +83,7 @@ export function createSandboxTools(manager: DockerSandboxManager, options: {
           output = await fs.open(path.join(options.resultsDir, filename), "wx");
         }
       } catch (cause) {
-        await manager.close();
+        await manager.disconnect();
         const error = `RESULT_STORAGE_FAILED: ${String(cause)}`;
         return { content: [{ type: "text", text: error }], details: { error, segment_failed: true }, isError: true };
       }
@@ -120,7 +120,7 @@ export function createSandboxTools(manager: DockerSandboxManager, options: {
       } catch (cause) { error = String(cause); }
       finally { await writeChain; try { await output?.close(); } catch (cause) { writeError = cause; } }
       if (writeError) {
-        await manager.close();
+        await manager.disconnect();
         error = `RESULT_STORAGE_FAILED: saved ${storedBytes} of ${bytes} received bytes. ${String(writeError)}`;
       }
       const file = name === "read" ? path.posix.resolve("/mnt/workspace", String(params.path)) : `/mnt/results/${filename}`;
