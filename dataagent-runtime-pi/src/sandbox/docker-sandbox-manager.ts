@@ -1,16 +1,78 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { logDiagnostic } from "../protocol/channel.js";
 import type { SandboxConfig } from "../protocol/frames.js";
 import { dockerContainerName, type ExecuteOptions, type OutputHandler, type SandboxLeaseClient, type SandboxManager } from "./sandbox-manager.js";
 
 const CONTAINER_NAME_RE = /^oda-sandbox-[0-9a-f]{24}$/;
+const PGID_PREFIX = "__ODA_PGID__:";
+const SETSID_BOOTSTRAP = 'printf "__ODA_PGID__:%s:%s\\n" "$ODA_OP_ID" "$$"; exec "$@"';
 
-/** Per-topic reusable Docker container. Disconnects at segment end without removing it. */
+const STOP_PGROUP_SCRIPT = String.raw`
+import os, pathlib, signal, sys, time
+key, val = sys.argv[1], sys.argv[2]
+expected = int(sys.argv[3]) if len(sys.argv) > 3 else 0
+needle = f"{key}={val}".encode()
+me = os.getpid()
+def scan():
+    pids, pgids = set(), set()
+    for e in pathlib.Path("/proc").iterdir():
+        if not e.name.isdigit(): continue
+        pid = int(e.name)
+        if pid <= 1 or pid == me: continue
+        try:
+            rest = (e / "stat").read_text().rsplit(")", 1)[1].split()
+            if rest[0] == "Z": continue
+            pgid = int(rest[2])
+            env = (e / "environ").read_bytes().split(b"\0")
+        except OSError: continue
+        if needle in env:
+            pids.add(pid)
+            if pgid > 1: pgids.add(pgid)
+    if expected > 1 and expected in pgids:
+        for e in pathlib.Path("/proc").iterdir():
+            if not e.name.isdigit(): continue
+            pid = int(e.name)
+            if pid <= 1 or pid == me: continue
+            try:
+                rest = (e / "stat").read_text().rsplit(")", 1)[1].split()
+                if rest[0] != "Z" and int(rest[2]) == expected: pids.add(pid)
+            except OSError: continue
+    return pids, pgids
+pids, pgids = scan()
+if not pids: print("STOPPED"); sys.exit(0)
+for sig in (signal.SIGTERM, signal.SIGKILL):
+    for pg in pgids:
+        try: os.killpg(pg, sig)
+        except OSError: pass
+    for pid in pids:
+        try: os.kill(pid, sig)
+        except OSError: pass
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline:
+        pids, pgids = scan()
+        if not pids: print("STOPPED"); sys.exit(0)
+        time.sleep(0.05)
+print("ALIVE:" + ",".join(map(str, sorted(pids))), file=sys.stderr)
+sys.exit(2)
+`;
+
+interface ActiveOp {
+  opId: string;
+  containerName: string;
+  pgid?: number;
+  pgidReady: Promise<number | undefined>;
+  child?: ChildProcessWithoutNullStreams;
+  stopPromise?: Promise<void>;
+}
+
+/** Per-topic reusable Docker container with setsid process-group stop and segment-end disconnect. */
 export class DockerSandboxManager implements SandboxManager {
   readonly provider = "docker";
   private activeSandboxId?: string;
   private readyPromise?: Promise<string>;
   private disconnected = false;
+  private readonly activeOps = new Set<ActiveOp>();
 
   constructor(private readonly config: SandboxConfig, private readonly leaseClient: SandboxLeaseClient) {
     if (!Number.isInteger(config.uid) || !Number.isInteger(config.gid) || config.uid <= 0 || config.gid <= 0) {
@@ -26,7 +88,6 @@ export class DockerSandboxManager implements SandboxManager {
     if (config.networkMode !== undefined && config.networkMode !== "bridge" && config.networkMode !== "host") {
       throw new Error("Invalid sandbox networkMode: expected 'bridge' or 'host'");
     }
-    // --mount uses commas as delimiters; never allow a source to inject options.
     for (const source of [config.workspaceSource, config.resultsSource, config.skillsSource]) {
       if (typeof source !== "string" || !source.startsWith("/") || /[,\n\r\0]/.test(source)) {
         throw new Error("Invalid sandbox mount source");
@@ -39,9 +100,13 @@ export class DockerSandboxManager implements SandboxManager {
 
   get sandboxId(): string | undefined { return this.activeSandboxId; }
 
-  protected command(args: string[], onData: OutputHandler = () => {}, timeoutMs = 30_000, input?: string): Promise<number> {
+  protected command(
+    args: string[], onData: OutputHandler = () => {}, timeoutMs = 30_000, input?: string,
+    onSpawn?: (child: ChildProcessWithoutNullStreams) => void,
+  ): Promise<number> {
     return new Promise((resolve, reject) => {
       const child = spawn(this.config.cli, args, { stdio: ["pipe", "pipe", "pipe"] });
+      onSpawn?.(child);
       child.stdin.on("error", () => {});
       child.stdin.end(input);
       const timer = timeoutMs > 0 ? setTimeout(() => { child.kill("SIGKILL"); reject(new Error("Container CLI timed out")); }, timeoutMs) : undefined;
@@ -141,34 +206,121 @@ export class DockerSandboxManager implements SandboxManager {
     return id;
   }
 
+  async stopProcessGroup(containerName: string, opId: string, pgid = 0): Promise<void> {
+    let err = "";
+    const code = await this.command(
+      ["exec", containerName, "python", "-c", STOP_PGROUP_SCRIPT, "ODA_OP_ID", opId, String(pgid)],
+      (b, s) => { if (s === "stderr") err = (err + b.toString()).slice(-1024); },
+      10_000,
+    );
+    if (code !== 0 && !/no such (object|container)|is not running/i.test(err)) {
+      throw new Error(`SANDBOX_STOP_UNVERIFIED: ${err.trim() || `exit ${code}`}`);
+    }
+  }
+
+  private async stopOp(op: ActiveOp): Promise<void> {
+    op.stopPromise ??= (async () => {
+      const pgid = await Promise.race([
+        op.pgidReady,
+        new Promise<undefined>(resolve => setTimeout(() => resolve(undefined), 1000)),
+      ]);
+      try {
+        await this.stopProcessGroup(op.containerName, op.opId, pgid ?? op.pgid ?? 0);
+      } finally {
+        try { op.child?.kill("SIGKILL"); } catch { /* ignore */ }
+      }
+    })();
+    return op.stopPromise;
+  }
+
   async execute(argv: string[], options: ExecuteOptions): Promise<number> {
     if (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0) throw new Error("Invalid command timeout");
     if (options.signal?.aborted) throw new Error("SANDBOX_CANCELLED");
     let timer: NodeJS.Timeout | undefined;
     let reason: string | undefined;
+    let activeOp: ActiveOp | undefined;
     let rejectStopped: (error: Error) => void = () => {};
     const stopped = new Promise<never>((_, reject) => { rejectStopped = reject; });
     const stop = (message: string) => {
       if (reason) return;
       reason = message;
-      rejectStopped(new Error(message));
+      const cleanup = activeOp ? this.stopOp(activeOp) : Promise.resolve();
+      void cleanup.then(() => rejectStopped(new Error(message)), err => rejectStopped(err instanceof Error ? err : new Error(message)));
     };
     const cancel = () => stop("SANDBOX_CANCELLED");
     options.signal?.addEventListener("abort", cancel, { once: true });
+
     const run = async () => {
       let name: string;
       try { name = await this.ensureReady(options.signal); }
       catch (error) { if (reason) return stopped; throw error; }
-      if (reason) return stopped;
+      if (reason || options.signal?.aborted) { stop("SANDBOX_CANCELLED"); return stopped; }
+
+      const opId = randomUUID().replace(/-/g, "");
+      let resolvePgid: (pgid: number | undefined) => void = () => {};
+      const op: ActiveOp = {
+        opId, containerName: name,
+        pgidReady: new Promise(resolve => { resolvePgid = resolve; }),
+      };
+      activeOp = op;
+      this.activeOps.add(op);
       timer = setTimeout(() => stop("SANDBOX_COMMAND_TIMEOUT"), options.timeoutMs);
-      const envArgs: string[] = [];
+
+      let headerParsed = false;
+      let headerBuf = Buffer.alloc(0);
+      const handleData: OutputHandler = async (chunk, source) => {
+        if (source !== "stdout" || headerParsed) return options.onData(chunk, source);
+        headerBuf = Buffer.concat([headerBuf, chunk]);
+        const nl = headerBuf.indexOf(0x0a);
+        if (nl < 0) {
+          if (headerBuf.length > 128) {
+            headerParsed = true;
+            resolvePgid(undefined);
+            const flush = headerBuf;
+            headerBuf = Buffer.alloc(0);
+            return options.onData(flush, "stdout");
+          }
+          return;
+        }
+        headerParsed = true;
+        const line = headerBuf.subarray(0, nl).toString("utf8").replace(/\r$/, "");
+        const rest = headerBuf.subarray(nl + 1);
+        headerBuf = Buffer.alloc(0);
+        if (line.startsWith(PGID_PREFIX)) {
+          const parts = line.slice(PGID_PREFIX.length).split(":");
+          const parsedPgid = Number(parts[1]);
+          if (parts[0] === opId && Number.isInteger(parsedPgid) && parsedPgid > 1) {
+            op.pgid = parsedPgid;
+            resolvePgid(parsedPgid);
+          } else {
+            resolvePgid(undefined);
+          }
+          if (rest.length > 0) return options.onData(rest, "stdout");
+          return;
+        }
+        resolvePgid(undefined);
+        return options.onData(Buffer.concat([Buffer.from(line + "\n", "utf8"), rest]), "stdout");
+      };
+
+      const envArgs: string[] = ["-e", `ODA_RUN_ID=${this.config.runId}`, "-e", `ODA_OP_ID=${opId}`];
       for (const [key, value] of Object.entries(this.config.env ?? {})) envArgs.push("-e", `${key}=${value}`);
-      const code = await this.command(
-        ["exec", ...(options.input === undefined ? [] : ["-i"]), ...envArgs, "--workdir", "/mnt/workspace", name, ...argv],
-        options.onData, 0, options.input,
-      );
-      if (reason) return stopped;
-      return code;
+      try {
+        const code = await this.command(
+          ["exec", ...(options.input === undefined ? [] : ["-i"]), ...envArgs, "--workdir", "/mnt/workspace", name,
+            "setsid", "--wait", "bash", "-c", SETSID_BOOTSTRAP, "_", ...argv],
+          handleData, 0, options.input, child => { op.child = child; },
+        );
+        if (!headerParsed) {
+          headerParsed = true;
+          resolvePgid(undefined);
+          if (headerBuf.length > 0) await options.onData(headerBuf, "stdout");
+        }
+        if (reason) return stopped;
+        return code;
+      } finally {
+        resolvePgid(op.pgid);
+        this.activeOps.delete(op);
+      }
     };
     try { return await Promise.race([run(), stopped]); }
     finally {
@@ -179,5 +331,6 @@ export class DockerSandboxManager implements SandboxManager {
 
   async disconnect(): Promise<void> {
     this.disconnected = true;
+    await Promise.allSettled([...this.activeOps].map(op => this.stopOp(op)));
   }
 }

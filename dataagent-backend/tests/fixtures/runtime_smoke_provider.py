@@ -108,7 +108,7 @@ async def complete(request:Request):
             else: call(mcp_tool('smoke_write_record'),value=scenario,hold=scenario=='MCP_UNKNOWN')
         else: answer='write-error-reported' if scenario=='MCP_ERROR' and 'MCP_TOOL_ERROR' in transcript else 'write-resumed-ok'
     elif scenario in {'BASH_TIMEOUT','CANCEL_BASH','CRASH_BASH'}:
-        if not tools: call('bash',command='sleep 20 & wait')
+        if not tools: call('bash',command='sleep 600 & sleep 600 & wait')
     elif scenario=='MA_DIRECT':
         answer='环比 = (本期 - 上期) / 上期'
     elif scenario=='MA_P1':

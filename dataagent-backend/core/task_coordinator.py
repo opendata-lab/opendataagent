@@ -541,6 +541,7 @@ class TaskCoordinator:
     async def _recovery_loop(self) -> None:
         interval = max(1, int(self.settings.task_recovery_scan_interval_seconds or 2))
         batch_size = max(1, int(self.settings.task_recovery_batch_size or 20))
+        next_sandbox_sweep = 0.0
         while not self._closing:
             try:
                 if await self._acquire_recovery_lock():
@@ -548,6 +549,11 @@ class TaskCoordinator:
                         await self._recover_waiting_tasks(batch_size=batch_size)
                         await self._recover_expired_tasks(batch_size=batch_size)
                         await self._recover_parked_tasks(batch_size=batch_size)
+                        now = asyncio.get_running_loop().time()
+                        if now >= next_sandbox_sweep:
+                            next_sandbox_sweep = now + 15.0
+                            from core.sandbox_lifecycle import sweep_docker_sandboxes
+                            await asyncio.to_thread(sweep_docker_sandboxes)
                     finally:
                         await self._release_recovery_lock()
             except asyncio.CancelledError:

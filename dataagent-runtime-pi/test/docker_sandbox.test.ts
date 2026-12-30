@@ -54,7 +54,9 @@ test("sandbox chart output renders with stderr warnings still visible to the mod
     path.join(root, "docker"),
     '#!/bin/sh\nif [ "$1" = inspect ]; then echo "Error: No such object" >&2; exit 1; fi\n' +
     'if [ "$1" = run ]; then exit 0; fi\n' +
-    'if [ "$1" = exec ]; then\n  shift\n  while [ "$1" = "-i" ] || [ "$1" = "-e" ] || [ "$1" = "--workdir" ]; do\n    if [ "$1" = "-i" ]; then shift; else shift 2; fi\n  done\n  shift\n  exec "$@"\nfi\n',
+    'if [ "$1" = exec ]; then\n  shift\n  while [ "$1" = "-i" ] || [ "$1" = "-e" ] || [ "$1" = "--workdir" ]; do\n' +
+    '    if [ "$1" = "-i" ]; then shift; elif [ "$1" = "-e" ]; then export "$2"; shift 2; else shift 2; fi\n  done\n' +
+    '  shift\n  if [ "$1" = "setsid" ] && [ "$2" = "--wait" ]; then shift 2; fi\n  exec "$@"\nfi\n',
     { mode: 0o755 },
   );
   process.env.PATH = `${root}${path.delimiter}${originalPath ?? ""}`;

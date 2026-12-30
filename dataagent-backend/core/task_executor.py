@@ -32,6 +32,7 @@ from core.pi_event_writer import PiEventWriter
 from core.pi_runtime import PiRunContext, accumulate_usage, execute_pi_run
 from core.sandbox_config import build_sandbox_config, sync_topic_skills_dir
 from core.sandbox_lease import SegmentLeaseHandler, get_sandbox_lease_store
+from core.sandbox_lifecycle import remove_docker_container_async, stop_docker_process_group
 from core.topic_task_store import get_topic_task_store
 from core.topic_workspace import prepare_topic_workspace
 from core.task_status import from_engine_outcome
@@ -197,6 +198,8 @@ async def _execute_task_stream(params: TaskExecutionInput, *,
         lease_ttl_seconds=int(getattr(cfg, "dataagent_sandbox_lease_ttl_seconds", 60) or 60),
         store=get_sandbox_lease_store(),
         on_acquired=lambda: sync_topic_skills_dir(skills_dir, roots, experience_files),
+        on_verify_stop=lambda sbx_id, old_run: stop_docker_process_group(sbx_id, key="ODA_RUN_ID", value=old_run),
+        on_cleanup_sandbox=lambda _prov, sbx_id: remove_docker_container_async(sbx_id),
     )
     provider_env = _build_provider_env(api_format,api_key=str(target.get("api_key") or ""),
         auth_token=str(target.get("auth_token") or ""),base_url=str(target.get("base_url") or ""))

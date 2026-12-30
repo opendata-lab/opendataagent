@@ -87,6 +87,14 @@ def sandbox_ids(topic):
     return [item['Id'] for item in inspected if any(topic in m.get('Source', '') for m in item['Mounts'])]
 
 
+def live_sleeps(container_id):
+    out = subprocess.check_output([
+        'docker', 'exec', container_id, 'python', '-c',
+        "import os, pathlib\nme=os.getpid()\nfor e in pathlib.Path('/proc').iterdir():\n  if not e.name.isdigit() or int(e.name)==me: continue\n  try:\n    argv=[a for a in (e/'cmdline').read_bytes().split(b'\\x00') if a]\n    st=(e/'stat').read_text().rsplit(')',1)[1].split()[0]\n    if len(argv)==2 and argv[0].endswith(b'sleep') and argv[1]==b'600' and st!='Z': print(e.name)\n  except OSError: pass"
+    ], text=True)
+    return [line for line in out.splitlines() if line.strip()]
+
+
 def main():
     global agent
     request('POST', ADMIN+'/providers', json={'provider_id': NAME, 'name': 'Free cancellation fixture',
@@ -95,7 +103,7 @@ def main():
     draft = request('POST', AGENTS+'/agents', json={'name': NAME, 'skill_folders': [], 'mcp_server_ids': []})
     agent = draft['agent_id']
     request('POST', f'{AGENTS}/agents/{agent}/publish', json={'expected_revision': draft['revision']})
-    coordination = redis.Redis(host='127.0.0.1', port=6379, db=int(os.environ.get('REDIS_DB', '0')))
+    coordination = redis.Redis(host='127.0.0.1', port=int(os.environ.get('REDIS_PORT', '6379')), db=int(os.environ.get('REDIS_DB', '0')))
     results = []
     for scenario in ['CANCEL', 'CANCEL_BASH', 'CRASH_BASH']:
         topic = request('POST', API+'/topics', json={'title': NAME+scenario, 'agent_id': agent})['topic_id']
@@ -105,6 +113,8 @@ def main():
         until(lambda: any(x['scenario'] == scenario and x['state'] in {'running', 'finished'} for x in provider_state()))
         pids = until(lambda: cell_pids(topic))
         containers = until(lambda: sandbox_ids(topic)) if scenario != 'CANCEL' else []
+        if containers:
+            until(lambda: len(live_sleeps(containers[0])) == 2)
         started = time.monotonic()
         crashed = scenario == 'CRASH_BASH'
         if crashed:
@@ -115,11 +125,17 @@ def main():
         terminal_event = 'run.failed' if crashed else 'run.cancelled'
         until(lambda: request('GET', f'{API}/tasks/{task}')['task_status'] == expected_status)
         until(lambda: not cell_pids(topic))
-        until(lambda: not sandbox_ids(topic))
+        if containers:
+            # PR1a: container survives cancel/crash while process-group sleeps vanish within 5s.
+            until(lambda: not live_sleeps(containers[0]), seconds=5)
+            assert sandbox_ids(topic) == containers, 'Container must remain reusable after cancel/crash'
+        else:
+            assert not sandbox_ids(topic)
         until(lambda: not coordination.exists('da:task:lease:'+task))
         if scenario == 'CANCEL':
             until(lambda: any(x['scenario'] == scenario and x['state'] == 'disconnected' for x in provider_state()))
         elapsed = round(time.monotonic()-started, 2)
+        assert elapsed <= 5.0 or crashed, f'Cancel took {elapsed}s (>5s)'
         message = request('GET', f'{API}/tasks/{task}/message')
         assert message['status'] == expected_status, message
         before = records(task)
@@ -129,7 +145,7 @@ def main():
             assert any(terminal_event in line for line in stream.iter_lines())
         time.sleep(1)
         assert len(records(task)) == len(before), 'Events continued after cancellation'
-        assert not cell_pids(topic) and not sandbox_ids(topic)
+        assert not cell_pids(topic)
         assert sum(x['scenario'] == scenario for x in provider_state()) == 1, 'Unexpected model retry'
         for pid in pids:
             try:
@@ -137,11 +153,24 @@ def main():
             except ProcessLookupError:
                 continue
             raise AssertionError(f'Pi child {pid} survived cancellation')
+        reused = False
+        if containers:
+            # Follow-up turn in the same topic reuses the exact same container!
+            t2 = request('POST', API+'/tasks/deliver-message', json={'topic_id': topic,
+                'content': 'SMOKE:TOOLS', 'provider_id': NAME, 'model': 'smoke'})['task_id']
+            until(lambda: request('GET', f'{API}/tasks/{t2}')['task_status'] == 'finished', seconds=25)
+            assert sandbox_ids(topic) == containers, 'Follow-up turn must reuse the same container'
+            reused = True
         result = {'scenario': scenario, 'cancel_seconds': elapsed, 'cell_pids_gone': pids,
-            'containers_removed': len(containers), 'lease_released': True, 'terminal_sse': True,
+            'containers_reused': reused, 'lease_released': True, 'terminal_sse': True,
             'events_stable': True, 'provider_disconnected': scenario == 'CANCEL'}
         results.append(result)
         print('PASS', json.dumps(result), flush=True)
+    # Deleting topics must remove their containers!
+    for topic in list(topics):
+        request('DELETE', API+'/topics/'+topic)
+        topics.remove(topic)
+        until(lambda: not sandbox_ids(topic), seconds=10)
     (LOGS/'result.json').write_text(json.dumps(results, indent=2))
 
 
