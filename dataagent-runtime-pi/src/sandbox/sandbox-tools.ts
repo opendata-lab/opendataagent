@@ -76,11 +76,13 @@ export function createSandboxTools(manager: SandboxManager, options: {
     execute: async (id, raw, signal) => {
       const params = raw as Record<string, unknown>;
       const filename = `res_${randomUUID().replace(/-/g, "")}.txt`;
+      const tempPath = path.join(options.resultsDir, `.${filename}.tmp`);
+      const finalPath = path.join(options.resultsDir, filename);
       let output: fs.FileHandle | undefined;
       try {
         if (name !== "read") {
           await fs.mkdir(options.resultsDir, { recursive: true });
-          output = await fs.open(path.join(options.resultsDir, filename), "wx");
+          output = await fs.open(tempPath, "wx");
         }
       } catch (cause) {
         await manager.disconnect();
@@ -126,10 +128,19 @@ export function createSandboxTools(manager: SandboxManager, options: {
       const file = name === "read" ? path.posix.resolve("/mnt/workspace", String(params.path)) : `/mnt/results/${filename}`;
       const text = Buffer.concat(preview).toString("utf8");
       const readTruncated = name === "read" && bytes > options.inlineBytes && !error && exitCode === 0;
-      const saved = !writeError && name !== "read" && bytes > options.inlineBytes;
+      let saved = !writeError && name !== "read" && bytes > options.inlineBytes;
+      if (saved && output) {
+        try {
+          await fs.rename(tempPath, finalPath);
+        } catch (cause) {
+          saved = false;
+          await manager.disconnect();
+          error = `RESULT_STORAGE_FAILED: failed to publish ${filename}. ${String(cause)}`;
+        }
+      }
       if (!saved && output) {
         try {
-          await fs.unlink(path.join(options.resultsDir, filename));
+          await fs.unlink(tempPath);
         } catch (cause) {
           logDiagnostic(`Failed to remove sandbox result ${filename}: ${String(cause)}`, { level: "WARN", source: "sandbox" });
         }
