@@ -114,7 +114,7 @@ async def complete(request:Request):
             call('bash',command='python -c "from pathlib import Path; Path(\'output\').mkdir(exist_ok=True); Path(\'output/a.txt\').write_text(str(1+1)); print(Path(\'output/a.txt\').read_text())"')
         else: answer='calc-add-ok'
     elif scenario=='REUSE_WRITE':
-        if not tools:
+        if 'k,v' not in turn_transcript:
             call('write',path='work/report.py',content='VAL = 1\n')
             call('edit',path='work/report.py',edits=[{'oldText':'VAL = 1','newText':'VAL = 2'}])
             call('bash',command='mkdir -p output; printf "col\\n1\\n" > output/a.csv; cat uploads/in.csv')
