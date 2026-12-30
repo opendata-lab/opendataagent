@@ -12,10 +12,10 @@ dataagent-backend（FastAPI :8900）
     ├── 运行时            Pi SDK（pi-coding-agent 1.4.0），每个执行段一个 Node 子进程
     ├── Skill / MCP       通用内置 Skill + 管理员导入的 Skill；智能体显式绑定的 MCP
     └── 存储              MySQL（dataagent schema）、Redis（任务协调）
-    └── Pi Cell 按需通过 Docker CLI 启动 oda-sandbox
+    └── Pi Cell 按话题租约通过 Docker CLI 启动/重连 oda-sandbox
         ├── bash/read/write/edit/ls/find/grep（固定启用）
-        ├── 当前 topic workspace 读写、results 与启用 skills 只读
-        └── 无网络、无凭据、无 Docker socket；本段结束即销毁
+        ├── 当前 topic workspace 读写、results 与稳定 /opt/skills 只读
+        └── 无网络、无凭据、无 Docker socket；跨段复用，取消/超时停进程组，空闲回收或删话题时销毁
 ```
 
 DataAgent 不内置任何数据平台。访问外部系统只通过智能体显式绑定的 MCP；对每个 HTTP MCP，后端都附加
@@ -33,7 +33,8 @@ Pi 将工具命名为 `mcp__服务名__工具名`。规范化后同名的工具�
 2. 用户发送消息：`POST /api/v1/nl2sql/tasks/deliver-message`，返回 `task_id`，任务进入 `waiting`。
 3. Task Coordinator 拾取任务（`running`），按智能体配置启动 Pi Cell；编排和 MCP 留在控制面，基础工具全部在沙箱中执行。
 4. 运行时事件写入 `da_agent_sdk_record`，前端通过 `GET /api/v1/nl2sql/tasks/{task_id}/sdk-events/stream` 实时读取。
-5. 结束后任务进入 `finished` / `error` / `suspended`，助手消息写入会话。卡片等待使用 `waiting_input` / `waiting_permission`，会话快照与卡片在同一事务提交后释放进程、容器及槽位；回答后同一 task_id 转回 waiting，以新执行段续聊。
+5. 结束后任务进入 `finished` / `error` / `suspended`，助手消息写入会话。卡片等待使用 `waiting_input` / `waiting_permission`，会话快照与卡片在同一事务提交后释放 Pi 进程、沙箱租约占用及并发槽位（保留话题容器供续用）；回答后同一 task_id 转回 waiting，以新执行段重连续聊。
+6. 主站已打开的文件面板在当前话题收到 `tool.completed` 事件后合并刷新宿主文件列表，并在段末消息可见后再次刷新回答所链接的交付物。
 6. 默认助手（`agent_default`）的正式主会话在 Pi 工具装配阶段追加 `delegate_agent({target, task})` 与获授权专家目录（不含默认助手、经验总结及预览）。自动委派通过 `park("delegate", ...)` 结束当前执行段并释放信号量与 Redis 租约，与指定委派共用同一事务落库子话题、子任务、`delegation` 记录及 `waiting_child`；子任务在独立工作区和专家权限下串行执行，子卡片同步投影到父事件流与父定时执行日志，子任务在 `finish_task` 事务中结算末轮有效摘要（UTF-8 上限 4 KiB）和用量并唤醒同一父任务继续汇总。
 
 ## 运行预算
@@ -59,8 +60,9 @@ Pi 将工具命名为 `mcp__服务名__工具名`。规范化后同名的工具�
 | `da_skill_document` / `da_skill_document_version` | 导入的 Skill |
 | `da_agent_message_queue` / `da_agent_message_schedule` | 排队消息与定时消息 |
 | `da_agent_settings` | 全局设置（含 widget 站点白名单） |
+| `da_topic_sandbox_lease` | 话题级沙箱租约（提供方、实例 ID、创建 UUID、占用与空闲回收） |
 
-topic 文件位于宿主机 `DATAAGENT_HOST_ROOT/<topic_id>/`；workspace 供上传和产物使用，results 保存未经预览截断的原始 JSON/文本，沙箱只读路径为 `/mnt/results`。具体 MCP 写操作批准绑定服务、工具和原参数，只领取一次；结果未知时中止并等待核查，不自动重放。
+topic 文件位于宿主机 `DATAAGENT_HOST_ROOT/<topic_id>/`；workspace 供上传和产物使用，results 保存未经预览截断的原始 JSON/文本（沙箱只读 `/mnt/results`），skills 存放按租约同步的启用技能与知识注入（沙箱只读 `/opt/skills`）。具体 MCP 写操作批准绑定服务、工具和原参数，只领取一次；结果未知时中止并等待核查，不自动重放。
 
 ## 前端图表渲染边界
 

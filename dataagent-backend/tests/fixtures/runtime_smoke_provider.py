@@ -109,6 +109,20 @@ async def complete(request:Request):
         else: answer='write-error-reported' if scenario=='MCP_ERROR' and 'MCP_TOOL_ERROR' in transcript else 'write-resumed-ok'
     elif scenario in {'BASH_TIMEOUT','CANCEL_BASH','CRASH_BASH'}:
         if not tools: call('bash',command='sleep 600 & sleep 600 & wait')
+    elif scenario=='CALC_ADD':
+        if not tools:
+            call('bash',command='python -c "from pathlib import Path; Path(\'output\').mkdir(exist_ok=True); Path(\'output/a.txt\').write_text(str(1+1)); print(Path(\'output/a.txt\').read_text())"')
+        else: answer='calc-add-ok'
+    elif scenario=='REUSE_WRITE':
+        if not tools:
+            call('write',path='work/report.py',content='VAL = 1\n')
+            call('edit',path='work/report.py',edits=[{'oldText':'VAL = 1','newText':'VAL = 2'}])
+            call('bash',command='mkdir -p output; printf "col\\n1\\n" > output/a.csv; cat uploads/in.csv')
+        else: answer='reuse-write-ok'
+    elif scenario=='REUSE_READ':
+        if 'VAL = 2' not in turn_transcript:
+            call('read',path='work/report.py')
+        else: answer='reuse-read-ok'
     elif scenario=='MA_DIRECT':
         answer='环比 = (本期 - 上期) / 上期'
     elif scenario=='MA_P1':
