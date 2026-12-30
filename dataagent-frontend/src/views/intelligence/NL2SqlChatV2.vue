@@ -868,6 +868,14 @@ function conversationTransportFactory(topicId) {
       }
       return snapshot
     },
+    async *streamEvents(params) {
+      for await (const item of transport.streamEvents(params)) {
+        if (item?.type === 'event' && item.event?.event_type === 'tool.completed') {
+          scheduleArtifactsRefresh(topicId)
+        }
+        yield item
+      }
+    },
   }
 }
 
@@ -917,6 +925,7 @@ async function handleConversationComplete(event) {
   const detail = event?.detail || {}
   activeTaskId.value = ''
   updateActiveTopicRun(detail)
+  await addLinksFromLatestAnswers()
   if (artifactsPanelOpen.value) await refreshArtifacts()
   await loadTopics({ selectDefault: false, skipRouteTopic: true })
 }
@@ -995,6 +1004,31 @@ function toggleArtifactDir(path) {
 const artifactsLoading = ref(false)
 const artifactsError = ref('')
 let artifactListSequence = 0
+let artifactsRefreshTimer = null
+let artifactsRefreshInFlight = false
+let artifactsRefreshPendingTopicId = ''
+
+function clearScheduledArtifactsRefresh() {
+  if (artifactsRefreshTimer !== null) {
+    clearTimeout(artifactsRefreshTimer)
+    artifactsRefreshTimer = null
+  }
+  artifactsRefreshPendingTopicId = ''
+}
+
+function scheduleArtifactsRefresh(topicId) {
+  if (!artifactsPanelOpen.value || !topicId || topicId !== activeTopicId.value) return
+  if (artifactsRefreshInFlight) {
+    artifactsRefreshPendingTopicId = topicId
+    return
+  }
+  if (artifactsRefreshTimer !== null) return
+  artifactsRefreshTimer = setTimeout(() => {
+    artifactsRefreshTimer = null
+    if (!artifactsPanelOpen.value || topicId !== activeTopicId.value) return
+    void refreshArtifacts()
+  }, 0)
+}
 
 function readArtifactsPref() {
   try { return localStorage.getItem(ARTIFACTS_PREF_KEY) === '1' } catch (_e) { return false }
@@ -1004,6 +1038,7 @@ function toggleArtifactsPanel() {
   artifactsPanelOpen.value = !artifactsPanelOpen.value
   try { localStorage.setItem(ARTIFACTS_PREF_KEY, artifactsPanelOpen.value ? '1' : '0') } catch (_e) { /* ignore */ }
   if (artifactsPanelOpen.value) refreshArtifacts()
+  else clearScheduledArtifactsRefresh()
 }
 
 async function refreshArtifacts() {
@@ -1012,14 +1047,25 @@ async function refreshArtifacts() {
   artifactsError.value = ''
   if (!topicId) { artifacts.value = []; artifactsLoading.value = false; return }
   artifactsLoading.value = true
+  artifactsRefreshInFlight = true
   try {
     const res = await topicApi.listFiles(topicId)
-    if (seq !== artifactListSequence) return
+    if (seq !== artifactListSequence || topicId !== activeTopicId.value) return
     artifacts.value = Array.isArray(res?.files) ? res.files : []
   } catch {
-    if (seq === artifactListSequence) artifactsError.value = '会话文件加载失败，请刷新重试。'
+    if (seq === artifactListSequence && topicId === activeTopicId.value) {
+      artifactsError.value = '会话文件加载失败，请刷新重试。'
+    }
   } finally {
-    if (seq === artifactListSequence) artifactsLoading.value = false
+    if (seq === artifactListSequence) {
+      artifactsLoading.value = false
+      artifactsRefreshInFlight = false
+      const pendingTopic = artifactsRefreshPendingTopicId
+      artifactsRefreshPendingTopicId = ''
+      if (pendingTopic && pendingTopic === activeTopicId.value && artifactsPanelOpen.value) {
+        scheduleArtifactsRefresh(pendingTopic)
+      }
+    }
   }
 }
 
@@ -1094,6 +1140,9 @@ async function addLinksFromLatestAnswers() {
   }
 }
 watch(activeTopicId, () => {
+  clearScheduledArtifactsRefresh()
+  artifactListSequence += 1
+  artifactsRefreshInFlight = false
   closeArtifactPreview()
   artifacts.value = []
   linkedWorkspacePaths.value = new Set()
@@ -1112,6 +1161,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  clearScheduledArtifactsRefresh()
   window.removeEventListener('keydown', handleGlobalSearchShortcut)
 })
 
