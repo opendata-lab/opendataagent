@@ -601,16 +601,19 @@ def test_executor_uses_existing_skill_mount_without_registering_entry_as_skill(m
 
     async def run(ctx, **kwargs):
         seen.append(ctx)
+        assert ctx.sandbox["skillsSource"] == str((workspace.parent / "skills").resolve())
+        kwargs["lease_handler"].on_acquired()
+        exp_dir = workspace.parent / "skills" / experience.INJECTION_FOLDER
         if enabled and not digest:
-            [mount] = ctx.sandbox["skills"]
-            assert mount["folder"] == experience.INJECTION_FOLDER
-            assert Path(mount["source"]).parent == workspace.parent
-            assert list(Path(mount["source"]).glob("*.md"))
-            assert ctx.skills == []  # Only the existing read-only mount, never a discovered skill.
+            assert ctx.sandbox["hasSkills"] is True
+            assert list(exp_dir.glob("*.md"))
+            assert ctx.skills == []  # Only the stable read-only skills mount, never a discovered skill.
             assert experience.INJECTION_ROOT in ctx.system_prompt
             assert preview["prompt"] in ctx.system_prompt and preview["eligible"] is True
         else:
-            assert ctx.sandbox["skills"] == [] and experience.INJECTION_ROOT not in ctx.system_prompt
+            assert ctx.sandbox["hasSkills"] is False
+            assert not exp_dir.exists()
+            assert experience.INJECTION_ROOT not in ctx.system_prompt
             assert preview["prompt"] == "" and preview["eligible"] is False
         if fail:
             raise RuntimeError("model unavailable")
