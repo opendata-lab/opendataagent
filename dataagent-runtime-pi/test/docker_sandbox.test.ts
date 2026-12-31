@@ -308,7 +308,16 @@ with zipfile.ZipFile(w, 'w') as z:
   });
   await new Promise<void>(resolve => server.listen(0, "0.0.0.0", () => resolve()));
   const port = (server.address() as { port: number }).port;
-  const host = process.platform === "darwin" ? "host.docker.internal" : "127.0.0.1";
+  const host = process.platform === "darwin" ? "host.docker.internal" : (() => {
+    const [net] = JSON.parse(execFileSync("docker", ["network", "inspect", "bridge"], { encoding: "utf8" })) as Array<{
+      IPAM?: { Config?: Array<{ Gateway?: string }> };
+    }>;
+    const configs = net?.IPAM?.Config ?? [];
+    const gw = configs.find(c => typeof c.Gateway === "string" && /^\d+\.\d+\.\d+\.\d+$/.test(c.Gateway))?.Gateway
+      ?? configs.find(c => typeof c.Gateway === "string" && c.Gateway.length > 0)?.Gateway;
+    if (!gw) throw new Error("Docker bridge network has no IPAM Gateway");
+    return gw;
+  })();
   const pipEnv = { PIP_INDEX_URL: `http://${host}:${port}/simple`, PIP_TRUSTED_HOST: host };
   const f1 = fixture({ networkEnabled: true, networkMode: "bridge", env: pipEnv });
   const f2 = fixture({ networkEnabled: false });
@@ -341,8 +350,8 @@ with zipfile.ZipFile(w, 'w') as z:
     await f2.manager.disconnect();
   } finally {
     server.close();
-    rmContainer(id1);
-    rmContainer(idOther);
+    rmContainer(id1 ?? f1.manager.sandboxId ?? f1.lease.state.sandboxId);
+    rmContainer(idOther ?? f2.manager.sandboxId ?? f2.lease.state.sandboxId);
     fs.rmSync(indexRoot, { recursive: true, force: true });
     fs.rmSync(f1.root, { recursive: true, force: true });
     fs.rmSync(f2.root, { recursive: true, force: true });
