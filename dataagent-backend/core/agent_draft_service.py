@@ -244,11 +244,19 @@ class AgentDraftStore:
                 previews = cur.fetchall()
                 if any(topic.get("current_task_status") in {"waiting", "running", "waiting_input", "waiting_permission"} for topic in previews):
                     raise DraftConflict("请先停止正在运行的调试，再删除智能体")
+                from core.sandbox_lease import get_sandbox_lease_store
+                from core.sandbox_lifecycle import cleanup_marked_leases
+                marked_leases = get_sandbox_lease_store().mark_topic_leases_deleting(cur, [t["topic_id"] for t in previews])
                 cur.execute("DELETE FROM da_agent_topic WHERE agent_id = %s AND is_agent_preview = 1", (agent_id,))
                 cur.execute("DELETE FROM da_agent_grant WHERE agent_id = %s", (agent_id,))
                 cur.execute("DELETE FROM da_agent_profile WHERE agent_id = %s", (agent_id,))
                 cur.execute("DELETE FROM da_agent_draft WHERE agent_id = %s", (agent_id,))
             conn.commit()
+            if marked_leases:
+                try:
+                    cleanup_marked_leases(marked_leases)
+                except Exception:
+                    logger.warning("Preview sandbox cleanup failed agent_id=%s", agent_id, exc_info=True)
             from core.topic_workspace import delete_topic_workspace
             for topic in previews:
                 try:

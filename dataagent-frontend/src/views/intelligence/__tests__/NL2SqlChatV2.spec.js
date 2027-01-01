@@ -945,6 +945,65 @@ describe('NL2SqlChatV2 URL location', () => {
     localStorage.removeItem('nl2sql.artifactsPanelOpen')
   })
 
+  it('refreshes the open file panel mid-segment on tool.completed without leaking across topic switches (E3.6, E3.7)', async () => {
+    localStorage.removeItem('nl2sql.artifactsPanelOpen')
+    routeState.query = { topic_id: 'topic-1' }
+    let pushRecord
+    let finishStream
+    apiMocks.topicApi.getTopic.mockImplementation(async (tid) =>
+      tid === 'topic-1'
+        ? makeTopic('topic-1', 'First topic', { current_task_id: 'task-live', current_task_status: 'running' })
+        : makeTopic(tid, `Topic ${tid}`)
+    )
+    apiMocks.taskApi.streamSdkEvents.mockImplementation((_taskId, opts) => {
+      pushRecord = opts.onRecord
+      return new Promise((resolve) => { finishStream = resolve })
+    })
+    apiMocks.taskApi.getTask.mockResolvedValue({ task_id: 'task-live', task_status: 'finished' })
+    apiMocks.topicApi.listFiles.mockResolvedValue({ files: [] })
+
+    const wrapper = mountChat()
+    await flushPromises()
+    await nextTick()
+    await wrapper.get('.v2-artifacts-toggle').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('.v2-artifact-name')).toHaveLength(0)
+
+    // Tool completes while SSE stays open: output/a.csv appears immediately, work/tmp.py stays hidden.
+    apiMocks.topicApi.listFiles.mockResolvedValue({
+      files: [
+        { name: 'a.csv', rel_path: 'output/a.csv', size: 128, kind: 'output' },
+        { name: 'tmp.py', rel_path: 'work/tmp.py', size: 64, kind: 'output' }
+      ]
+    })
+    const callsBefore = apiMocks.topicApi.listFiles.mock.calls.length
+    // Coalesce burst of two tool.completed events into a single refresh.
+    pushRecord({ seq_id: 1, record_type: 'agent_event', event_type: 'tool.completed', data: { tool_call_id: 'tc-1' } })
+    pushRecord({ seq_id: 2, record_type: 'agent_event', event_type: 'tool.completed', data: { tool_call_id: 'tc-2' } })
+    await vi.waitFor(() => {
+      expect(wrapper.findAll('.v2-artifact-name').map((n) => n.text())).toEqual(['a.csv'])
+    })
+    expect(apiMocks.topicApi.listFiles.mock.calls.length - callsBefore).toBe(1)
+
+    // Switching to topic-2 while a slow topic-1 refresh is in flight must never leak topic-1 files into topic-2.
+    let resolveStaleTopic1
+    apiMocks.topicApi.listFiles.mockImplementation((tid) => {
+      if (tid === 'topic-1') return new Promise((resolve) => { resolveStaleTopic1 = resolve })
+      return Promise.resolve({ files: [{ name: 'b.csv', rel_path: 'output/b.csv', size: 64, kind: 'output' }] })
+    })
+    pushRecord({ seq_id: 3, record_type: 'agent_event', event_type: 'tool.completed', data: { tool_call_id: 'tc-3' } })
+    await vi.waitFor(() => expect(typeof resolveStaleTopic1).toBe('function'))
+    await wrapper.get('[data-testid="session-topic-topic-2"]').trigger('click')
+    await flushPromises()
+    resolveStaleTopic1({ files: [{ name: 'stale.csv', rel_path: 'output/stale.csv', size: 10, kind: 'output' }] })
+    await flushPromises()
+    await nextTick()
+    expect(wrapper.findAll('.v2-artifact-name').map((n) => n.text())).toEqual(['b.csv'])
+
+    finishStream?.()
+    localStorage.removeItem('nl2sql.artifactsPanelOpen')
+  })
+
   it('shows empty state in the file panel when workspace only contains non-deliverable files', async () => {
     localStorage.removeItem('nl2sql.artifactsPanelOpen')
     routeState.query = { agent_id: 'agent_default', topic_id: 'topic-1' }

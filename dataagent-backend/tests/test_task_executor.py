@@ -81,7 +81,7 @@ async def test_executor_forwards_approved_tools_and_builds_permission_card_field
         def commit_session_segment(self, **kwargs):
             committed.append(kwargs)
 
-    async def fake_execute_pi_run(ctx, *, writer, cancel_reason, segment_handler, operation_handler):
+    async def fake_execute_pi_run(ctx, *, writer, cancel_reason, segment_handler, operation_handler, lease_handler=None):
         captured["approved_tools"] = ctx.approved_tools
         captured["init_payload"] = ctx.to_init_payload()
         await segment_handler(
@@ -141,7 +141,7 @@ async def test_executor_ignores_remembered_approvals_when_non_interactive(monkey
         def get_topic_approved_tools(self, topic_id):
             return ["srv1:create_table"]
 
-    async def fake_execute_pi_run(ctx, *, writer, cancel_reason, segment_handler, operation_handler):
+    async def fake_execute_pi_run(ctx, *, writer, cancel_reason, segment_handler, operation_handler, lease_handler=None):
         captured["approved_tools"] = ctx.approved_tools
         captured["init_payload"] = ctx.to_init_payload()
         return PiRunOutcome(terminal_status="success", answer="ok")
@@ -190,7 +190,7 @@ async def test_executor_forwards_delegation_config_and_handles_delegate_park_and
             self.accepted.append(kwargs)
             return {"child_task_id": "task_child_1"}
 
-    async def fake_execute_pi_run(ctx, *, writer, cancel_reason, segment_handler, operation_handler):
+    async def fake_execute_pi_run(ctx, *, writer, cancel_reason, segment_handler, operation_handler, lease_handler=None):
         captured["init_payload"] = ctx.to_init_payload()
         await segment_handler(
             {"header": {}, "entries": [], "leaf_id": None, "turns": 1, "tool_calls": 1},
@@ -229,7 +229,7 @@ async def test_executor_forwards_delegation_config_and_handles_delegate_park_and
     assert res_deny.error["code"] == "agent_access_denied"
 
     # 3) Resume prompt sent to the model omits internal agent/child ids.
-    async def fake_resume_pi_run(ctx, *, writer, cancel_reason, segment_handler, operation_handler):
+    async def fake_resume_pi_run(ctx, *, writer, cancel_reason, segment_handler, operation_handler, lease_handler=None):
         captured["resume_prompt"] = ctx.to_init_payload()["prompt"]
         return PiRunOutcome(terminal_status="success", answer="销售问数：3.2%")
 

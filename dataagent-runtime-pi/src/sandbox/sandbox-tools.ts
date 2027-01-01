@@ -5,7 +5,7 @@ import { Type } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { isRenderableStructuredOutput, STRUCTURED_OUTPUT_MAX_BYTES } from "../context/tabular-digest.js";
 import { logDiagnostic } from "../protocol/channel.js";
-import { DockerSandboxManager } from "./docker-sandbox-manager.js";
+import type { SandboxManager } from "./sandbox-manager.js";
 
 // All model paths, file operations and pattern matching execute in the container.
 // JSON stdin avoids shell quoting and the OS argument-size ceiling on file writes.
@@ -51,7 +51,7 @@ elif name=='grep':
     sys.exit(0 if result.returncode==1 else result.returncode)
 `;
 
-export function createSandboxTools(manager: DockerSandboxManager, options: {
+export function createSandboxTools(manager: SandboxManager, options: {
   resultsDir: string; timeoutMs: number; inlineBytes: number;
   allowedTools?: ReadonlySet<string>;
   onUiResult?: (id: string, result: { content: Array<{ type: "text"; text: string }>; details: Record<string, unknown> }) => void;
@@ -76,14 +76,16 @@ export function createSandboxTools(manager: DockerSandboxManager, options: {
     execute: async (id, raw, signal) => {
       const params = raw as Record<string, unknown>;
       const filename = `res_${randomUUID().replace(/-/g, "")}.txt`;
+      const tempPath = path.join(options.resultsDir, `.${filename}.tmp`);
+      const finalPath = path.join(options.resultsDir, filename);
       let output: fs.FileHandle | undefined;
       try {
         if (name !== "read") {
           await fs.mkdir(options.resultsDir, { recursive: true });
-          output = await fs.open(path.join(options.resultsDir, filename), "wx");
+          output = await fs.open(tempPath, "wx");
         }
       } catch (cause) {
-        await manager.close();
+        await manager.disconnect();
         const error = `RESULT_STORAGE_FAILED: ${String(cause)}`;
         return { content: [{ type: "text", text: error }], details: { error, segment_failed: true }, isError: true };
       }
@@ -120,16 +122,25 @@ export function createSandboxTools(manager: DockerSandboxManager, options: {
       } catch (cause) { error = String(cause); }
       finally { await writeChain; try { await output?.close(); } catch (cause) { writeError = cause; } }
       if (writeError) {
-        await manager.close();
+        await manager.disconnect();
         error = `RESULT_STORAGE_FAILED: saved ${storedBytes} of ${bytes} received bytes. ${String(writeError)}`;
       }
       const file = name === "read" ? path.posix.resolve("/mnt/workspace", String(params.path)) : `/mnt/results/${filename}`;
       const text = Buffer.concat(preview).toString("utf8");
       const readTruncated = name === "read" && bytes > options.inlineBytes && !error && exitCode === 0;
-      const saved = !writeError && name !== "read" && bytes > options.inlineBytes;
+      let saved = !writeError && name !== "read" && bytes > options.inlineBytes;
+      if (saved && output) {
+        try {
+          await fs.rename(tempPath, finalPath);
+        } catch (cause) {
+          saved = false;
+          await manager.disconnect();
+          error = `RESULT_STORAGE_FAILED: failed to publish ${filename}. ${String(cause)}`;
+        }
+      }
       if (!saved && output) {
         try {
-          await fs.unlink(path.join(options.resultsDir, filename));
+          await fs.unlink(tempPath);
         } catch (cause) {
           logDiagnostic(`Failed to remove sandbox result ${filename}: ${String(cause)}`, { level: "WARN", source: "sandbox" });
         }

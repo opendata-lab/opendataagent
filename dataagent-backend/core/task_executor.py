@@ -5,7 +5,6 @@ import inspect
 import json
 import logging
 import math
-import shutil
 import time
 import uuid
 from dataclasses import dataclass
@@ -13,7 +12,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from config import get_settings, resolve_run_limits
-from core.experience import INJECTION_FOLDER, active_experiences_for, injection_eligibility, prepare_injection
+from core.experience import INJECTION_FOLDER, active_experiences_for, build_injection, injection_eligibility
 from core.agent_profile_service import normalize_agent_snapshot, normalize_permission_mode
 from core.agent_runtime import (_build_system_prompt, _build_mcp_servers, _build_provider_env,
     resolve_agent_skill_runtime, resolve_enabled_skill_runtime, resolve_runtime_provider_selection)
@@ -31,7 +30,9 @@ from core.main_assistant import (
 )
 from core.pi_event_writer import PiEventWriter
 from core.pi_runtime import PiRunContext, accumulate_usage, execute_pi_run
-from core.sandbox_config import build_sandbox_config
+from core.sandbox_config import build_sandbox_config, sync_topic_skills_dir
+from core.sandbox_lease import SegmentLeaseHandler, get_sandbox_lease_store
+from core.sandbox_lifecycle import remove_docker_container_async, stop_docker_process_group
 from core.topic_task_store import get_topic_task_store
 from core.topic_workspace import prepare_topic_workspace
 from core.task_status import from_engine_outcome
@@ -167,184 +168,194 @@ async def _execute_task_stream(params: TaskExecutionInput, *,
         "DATAAGENT_SQL_WRITE_TIMEOUT_SECONDS":str(min(params.sql_write_timeout_seconds or 60,limits["total_timeout_seconds"]))}
     runtime_env.update((snapshot or {}).get("env_vars") or {})
     run_id = uuid.uuid4().hex
-    injection_dir = workspace.parent / f"injection-{run_id}"
-    try:
-        injection_prompt = ""
-        mount_roots = dict(roots)
-        agent_id = str((snapshot or {}).get("agent_id") or "")
-        eligible, _reason = injection_eligibility(
-            agent_id,
-            injection_enabled=bool(cfg.dataagent_experience_injection_enabled),
-        )
-        if eligible:
-            try:
-                if INJECTION_FOLDER in roots:
-                    raise ValueError("Reserved injection mount name is already used by a skill")
-                items = await asyncio.to_thread(active_experiences_for, agent_id)
-                injection_prompt, extra_roots = prepare_injection(items, injection_dir)
-                mount_roots.update(extra_roots)
-            except Exception:
-                # Advisory entries must not make the task unavailable.
-                logger.warning("experience.inject_failed task_id=%s agent_id=%s", params.task_id, agent_id, exc_info=True)
-        sandbox,results = build_sandbox_config(cfg,run_id=run_id,workspace=workspace,
-            enabled_roots=mount_roots,lifetime=limits["total_timeout_seconds"],env=runtime_env)
-        provider_env = _build_provider_env(api_format,api_key=str(target.get("api_key") or ""),
-            auth_token=str(target.get("auth_token") or ""),base_url=str(target.get("base_url") or ""))
-        system_prompt = _build_system_prompt(skills,snapshot)
-        if not saved and params.history:
-            system_prompt += "\nHistorical result caches at workspace/.dataagent/results were migrated to /mnt/results with the same filenames."
-        system_prompt += injection_prompt
-        if mode == "plan" and not plan_approved:
-            system_prompt += "\n" + (Path(__file__).parents[1]/"prompts/plan_mode.md").read_text()
-        if not params.interactive:
-            system_prompt += "\n" + (Path(__file__).parents[1]/"prompts/non_interactive_mode.md").read_text()
-        if params.delegation_config and params.delegation_config.get("enabled"):
-            system_prompt += "\n\n" + build_delegation_system_prompt(
-                params.delegation_config.get("candidates") or [],
-                remaining=int(params.delegation_config.get("remaining") or 0),
-            )
-        await asyncio.to_thread(store.record_task_system_prompt,params.task_id,system_prompt)
-        approved_tools = (
-            await asyncio.to_thread(store.get_topic_approved_tools, params.topic_id)
-            if params.interactive
-            else []
-        )
-        servers = _build_mcp_servers(cfg,(snapshot or {}).get("mcp_server_ids"),agent_snapshot=snapshot)
-        ctx = PiRunContext(task_id=params.task_id,topic_id=params.topic_id,run_id=run_id,
-            provider_id=provider_id,api_format=api_format,model=model,system_prompt=system_prompt,
-            messages=[],history=params.history if not saved else [],prompt=prompt,project_cwd=workspace,
-            provider_env=provider_env,runtime_env=runtime_env,sandbox=sandbox,results_dir=str(results),
-            session_checkpoint={key:saved[key] for key in ("header","entries","leaf_id")} if saved else None,
-            plan_approved=plan_approved,resume_operation=operation,permission_mode=mode,
-            approved_tools=approved_tools,
-            sandbox_tools=(snapshot or {}).get("sandbox_tools", []),
-            mcp_tool_selection=(snapshot or {}).get("mcp_tool_selection", {}),
-            delegation=params.delegation_config if (params.delegation_config and params.delegation_config.get("enabled")) else None,
-            turn_offset=int(previous_usage.get("turns",0)),
-            allow_questions=cfg.dataagent_ask_user_question_enabled,
-            interactive=params.interactive,
-            skills=[{"name":name,"root_path":f"/opt/skills/{name}"} for name in roots],
-            mcp_servers=[{"name":name,**conf} for name,conf in servers.items()],
-            max_output_tokens=target.get("max_output_tokens"),context_window=target.get("context_window"),
-            governance_settings=build_governance_settings(cfg,provider_env),**limits)
-        writer = PiEventWriter(store,params.task_id,params.topic_id,initial_turn_index=int(previous_usage.get("turns",0)))
-        delegation_outcome: dict[str, Any] = {}
-
-        async def commit(checkpoint,request,elapsed,token_usage,*,allow_cancel_requested=False):
-            next_state = {"plan_approved":plan_approved,"usage":{
-                "elapsed_seconds":previous_usage.get("elapsed_seconds",0)+elapsed,
-                "turns":previous_usage.get("turns",0)+int(checkpoint.get("turns") or 0),
-                "tool_calls":previous_usage.get("tool_calls",0)+int(checkpoint.get("tool_calls") or 0),
-                "tokens":accumulate_usage(previous_usage.get("tokens"),token_usage)},
-                "workspace_before":params.workspace_before}
-            if request and request.get("kind") == "delegate":
-                try:
-                    target_name, sub_task = validate_delegation_tool_args(request.get("payload"))
-                    handoff = await asyncio.to_thread(
-                        store.accept_delegation,
-                        parent_task_id=params.task_id,
-                        target_agent_name=target_name,
-                        sub_prompt=sub_task,
-                        tool_call_id=str((request.get("payload") or {}).get("tool_call_id") or ""),
-                        request_id=str(request.get("request_id") or ""),
-                        checkpoint=checkpoint,
-                        expected_version=int((saved or {}).get("version", 0)),
-                        state=next_state,
-                        turn_index=writer.turn_index,
-                        consume_delegation_no=consume_delegation_no,
-                    )
-                    delegation_outcome["child_task_id"] = str(handoff.get("child_task_id") or "")
-                except DelegationError as exc:
-                    delegation_outcome["error"] = exc
-                return
-            card = None
-            if request:
-                kind = request["kind"]; data=request["payload"]; request_id=request["request_id"]
-                if kind not in {"question","plan","permission"}: raise ValueError("Invalid interaction kind")
-                next_state["interaction"] = request
-                if kind == "question":
-                    deadline = question_deadline(cfg).iso
-                    card={"record_type":"question_request","data":{"request_id":request_id,"questions":data["questions"],"deadline_at":deadline}}
-                else:
-                    deadline = plan_deadline(cfg,snapshot).iso if kind == "plan" else ""
-                    annotations = data.get("annotations") if isinstance(data.get("annotations"), dict) else {}
-                    destructive = kind != "plan" and annotations.get("destructiveHint") is True
-                    tool_name = "ExitPlanMode" if kind == "plan" else data["tool_name"]
-                    display_name = data.get("tool_title") or tool_name
-                    card={"record_type":"permission_request","data":{"request_id":request_id,
-                        "tool_name":tool_name,
-                        "risk_level":"plan" if kind == "plan" else "high",
-                        "title":"请确认执行计划" if kind == "plan" else f"{display_name} 需要你确认",
-                        "summary":data.get("plan") or display_name,
-                        "payload_preview":data,"deadline_at":deadline,
-                        "destructive":destructive}}
-                    if data.get("tool_call_id"): card["data"]["tool_call_id"]=str(data["tool_call_id"])
-                    if data.get("tool_title"): card["data"]["tool_title"]=data["tool_title"]
-                    if kind == "plan": next_state["plan_approved"]=False
-                next_state["interaction"]["deadline_at"] = deadline
-            commit_kwargs: dict[str, Any] = {
-                "task_id": params.task_id,
-                "checkpoint": checkpoint,
-                "expected_version": int((saved or {}).get("version", 0)),
-                "state": next_state,
-                "card": card,
-                "turn_index": writer.turn_index,
-                "allow_cancel_requested": allow_cancel_requested,
-            }
-            if consume_delegation_no is not None:
-                commit_kwargs["consume_delegation_no"] = consume_delegation_no
-            await asyncio.to_thread(store.commit_session_segment, **commit_kwargs)
-
-        async def operation_result(payload):
-            await asyncio.to_thread(store.save_confirmed_operation_result,topic_id=params.topic_id,task_id=params.task_id,
-                request_id=payload["request_id"],result=payload["result"])
-
-        async def cancelled():
-            if is_cancel_requested is None: return None
-            value=is_cancel_requested()
-            return await value if inspect.isawaitable(value) else value
-
-        live_events.open_channel(params.task_id,writer.open_blocks_snapshot)
+    injection_prompt = ""
+    experience_files: dict[str, str] = {}
+    agent_id = str((snapshot or {}).get("agent_id") or "")
+    eligible, _reason = injection_eligibility(
+        agent_id,
+        injection_enabled=bool(cfg.dataagent_experience_injection_enabled),
+    )
+    if eligible:
         try:
-            outcome = await execute_pi_run(ctx,writer=writer,cancel_reason=cancelled,segment_handler=commit,operation_handler=operation_result)
-        finally:
-            live_events.close_channel(params.task_id)
-        if delegation_outcome.get("error") is not None:
-            exc = delegation_outcome["error"]
-            total_usage = accumulate_usage(previous_usage.get("tokens"), outcome.usage) or None
-            if isinstance(exc, DelegationDeniedError):
-                return TaskExecutionResult(
-                    task_status="error",
-                    content=NO_AVAILABLE_AGENT_MESSAGE,
-                    usage=total_usage,
-                    error={"code": "agent_access_denied", "message": NO_AVAILABLE_AGENT_MESSAGE},
-                    provider_id=provider_id,
-                    model=model,
+            if INJECTION_FOLDER in roots:
+                raise ValueError("Reserved injection mount name is already used by a skill")
+            items = await asyncio.to_thread(active_experiences_for, agent_id)
+            built = build_injection(items)
+            injection_prompt = built["prompt"]
+            experience_files = built["files"]
+        except Exception:
+            # Advisory entries must not make the task unavailable.
+            logger.warning("experience.inject_failed task_id=%s agent_id=%s", params.task_id, agent_id, exc_info=True)
+    known_lease = await asyncio.to_thread(store.get_sandbox_lease, params.topic_id) if hasattr(store, "get_sandbox_lease") else None
+    sandbox, results = build_sandbox_config(
+        cfg, run_id=run_id, workspace=workspace,
+        known_sandbox_id=(known_lease or {}).get("sandbox_id"),
+        has_skills=bool(roots or experience_files), env=runtime_env,
+    )
+    skills_dir = workspace.parent / "skills"
+    lease_handler = SegmentLeaseHandler(
+        topic_id=params.topic_id, run_id=run_id,
+        lease_ttl_seconds=int(getattr(cfg, "dataagent_sandbox_lease_ttl_seconds", 60) or 60),
+        store=get_sandbox_lease_store(),
+        on_acquired=lambda: sync_topic_skills_dir(skills_dir, roots, experience_files),
+        on_verify_stop=lambda sbx_id, old_run: stop_docker_process_group(sbx_id, key="ODA_RUN_ID", value=old_run),
+        on_cleanup_sandbox=lambda _prov, sbx_id: remove_docker_container_async(sbx_id),
+    )
+    provider_env = _build_provider_env(api_format,api_key=str(target.get("api_key") or ""),
+        auth_token=str(target.get("auth_token") or ""),base_url=str(target.get("base_url") or ""))
+    system_prompt = _build_system_prompt(skills,snapshot)
+    if not saved and params.history:
+        system_prompt += "\nHistorical result caches at workspace/.dataagent/results were migrated to /mnt/results with the same filenames."
+    system_prompt += injection_prompt
+    if mode == "plan" and not plan_approved:
+        system_prompt += "\n" + (Path(__file__).parents[1]/"prompts/plan_mode.md").read_text()
+    if not params.interactive:
+        system_prompt += "\n" + (Path(__file__).parents[1]/"prompts/non_interactive_mode.md").read_text()
+    if params.delegation_config and params.delegation_config.get("enabled"):
+        system_prompt += "\n\n" + build_delegation_system_prompt(
+            params.delegation_config.get("candidates") or [],
+            remaining=int(params.delegation_config.get("remaining") or 0),
+        )
+    await asyncio.to_thread(store.record_task_system_prompt,params.task_id,system_prompt)
+    approved_tools = (
+        await asyncio.to_thread(store.get_topic_approved_tools, params.topic_id)
+        if params.interactive
+        else []
+    )
+    servers = _build_mcp_servers(cfg,(snapshot or {}).get("mcp_server_ids"),agent_snapshot=snapshot)
+    ctx = PiRunContext(task_id=params.task_id,topic_id=params.topic_id,run_id=run_id,
+        provider_id=provider_id,api_format=api_format,model=model,system_prompt=system_prompt,
+        messages=[],history=params.history if not saved else [],prompt=prompt,project_cwd=workspace,
+        provider_env=provider_env,runtime_env=runtime_env,sandbox=sandbox,results_dir=str(results),
+        session_checkpoint={key:saved[key] for key in ("header","entries","leaf_id")} if saved else None,
+        plan_approved=plan_approved,resume_operation=operation,permission_mode=mode,
+        approved_tools=approved_tools,
+        sandbox_tools=(snapshot or {}).get("sandbox_tools", []),
+        mcp_tool_selection=(snapshot or {}).get("mcp_tool_selection", {}),
+        delegation=params.delegation_config if (params.delegation_config and params.delegation_config.get("enabled")) else None,
+        turn_offset=int(previous_usage.get("turns",0)),
+        allow_questions=cfg.dataagent_ask_user_question_enabled,
+        interactive=params.interactive,
+        skills=[{"name":name,"root_path":f"/opt/skills/{name}"} for name in roots],
+        mcp_servers=[{"name":name,**conf} for name,conf in servers.items()],
+        max_output_tokens=target.get("max_output_tokens"),context_window=target.get("context_window"),
+        governance_settings=build_governance_settings(cfg,provider_env),**limits)
+    writer = PiEventWriter(store,params.task_id,params.topic_id,initial_turn_index=int(previous_usage.get("turns",0)))
+    delegation_outcome: dict[str, Any] = {}
+
+    async def commit(checkpoint,request,elapsed,token_usage,*,allow_cancel_requested=False):
+        next_state = {"plan_approved":plan_approved,"usage":{
+            "elapsed_seconds":previous_usage.get("elapsed_seconds",0)+elapsed,
+            "turns":previous_usage.get("turns",0)+int(checkpoint.get("turns") or 0),
+            "tool_calls":previous_usage.get("tool_calls",0)+int(checkpoint.get("tool_calls") or 0),
+            "tokens":accumulate_usage(previous_usage.get("tokens"),token_usage)},
+            "workspace_before":params.workspace_before}
+        if request and request.get("kind") == "delegate":
+            try:
+                target_name, sub_task = validate_delegation_tool_args(request.get("payload"))
+                handoff = await asyncio.to_thread(
+                    store.accept_delegation,
+                    parent_task_id=params.task_id,
+                    target_agent_name=target_name,
+                    sub_prompt=sub_task,
+                    tool_call_id=str((request.get("payload") or {}).get("tool_call_id") or ""),
+                    request_id=str(request.get("request_id") or ""),
+                    checkpoint=checkpoint,
+                    expected_version=int((saved or {}).get("version", 0)),
+                    state=next_state,
+                    turn_index=writer.turn_index,
+                    consume_delegation_no=consume_delegation_no,
                 )
-            if isinstance(exc, DelegationBudgetExhaustedError):
-                return TaskExecutionResult(
-                    task_status="error",
-                    content="单轮执行超时",
-                    usage=total_usage,
-                    error={"code": "PI_RUN_TIMEOUT", "message": "单轮执行超时"},
-                    provider_id=provider_id,
-                    model=model,
-                )
+                delegation_outcome["child_task_id"] = str(handoff.get("child_task_id") or "")
+            except DelegationError as exc:
+                delegation_outcome["error"] = exc
+            return
+        card = None
+        if request:
+            kind = request["kind"]; data=request["payload"]; request_id=request["request_id"]
+            if kind not in {"question","plan","permission"}: raise ValueError("Invalid interaction kind")
+            next_state["interaction"] = request
+            if kind == "question":
+                deadline = question_deadline(cfg).iso
+                card={"record_type":"question_request","data":{"request_id":request_id,"questions":data["questions"],"deadline_at":deadline}}
+            else:
+                deadline = plan_deadline(cfg,snapshot).iso if kind == "plan" else ""
+                annotations = data.get("annotations") if isinstance(data.get("annotations"), dict) else {}
+                destructive = kind != "plan" and annotations.get("destructiveHint") is True
+                tool_name = "ExitPlanMode" if kind == "plan" else data["tool_name"]
+                display_name = data.get("tool_title") or tool_name
+                card={"record_type":"permission_request","data":{"request_id":request_id,
+                    "tool_name":tool_name,
+                    "risk_level":"plan" if kind == "plan" else "high",
+                    "title":"请确认执行计划" if kind == "plan" else f"{display_name} 需要你确认",
+                    "summary":data.get("plan") or display_name,
+                    "payload_preview":data,"deadline_at":deadline,
+                    "destructive":destructive}}
+                if data.get("tool_call_id"): card["data"]["tool_call_id"]=str(data["tool_call_id"])
+                if data.get("tool_title"): card["data"]["tool_title"]=data["tool_title"]
+                if kind == "plan": next_state["plan_approved"]=False
+            next_state["interaction"]["deadline_at"] = deadline
+        commit_kwargs: dict[str, Any] = {
+            "task_id": params.task_id,
+            "checkpoint": checkpoint,
+            "expected_version": int((saved or {}).get("version", 0)),
+            "state": next_state,
+            "card": card,
+            "turn_index": writer.turn_index,
+            "allow_cancel_requested": allow_cancel_requested,
+        }
+        if consume_delegation_no is not None:
+            commit_kwargs["consume_delegation_no"] = consume_delegation_no
+        await asyncio.to_thread(store.commit_session_segment, **commit_kwargs)
+
+    async def operation_result(payload):
+        await asyncio.to_thread(store.save_confirmed_operation_result,topic_id=params.topic_id,task_id=params.task_id,
+            request_id=payload["request_id"],result=payload["result"])
+
+    async def cancelled():
+        if is_cancel_requested is None: return None
+        value=is_cancel_requested()
+        return await value if inspect.isawaitable(value) else value
+
+    live_events.open_channel(params.task_id,writer.open_blocks_snapshot)
+    try:
+        outcome = await execute_pi_run(ctx,writer=writer,cancel_reason=cancelled,segment_handler=commit,operation_handler=operation_result,lease_handler=lease_handler)
+    finally:
+        live_events.close_channel(params.task_id)
+    if delegation_outcome.get("error") is not None:
+        exc = delegation_outcome["error"]
+        total_usage = accumulate_usage(previous_usage.get("tokens"), outcome.usage) or None
+        if isinstance(exc, DelegationDeniedError):
             return TaskExecutionResult(
                 task_status="error",
-                content=str(exc),
+                content=NO_AVAILABLE_AGENT_MESSAGE,
                 usage=total_usage,
-                error={"code": "delegation_invalid", "message": str(exc)},
+                error={"code": "agent_access_denied", "message": NO_AVAILABLE_AGENT_MESSAGE},
                 provider_id=provider_id,
                 model=model,
             )
-        return TaskExecutionResult(task_status="parked" if outcome.terminal_status=="parked" else from_engine_outcome(outcome.terminal_status),
-            content=outcome.answer or outcome.error_message,usage=accumulate_usage(previous_usage.get("tokens"),outcome.usage) or None,
-            error={"code":outcome.error_code,"message":outcome.error_message} if outcome.error_code else None,
-            provider_id=provider_id,model=model,
-            delegated_child_task_id=delegation_outcome.get("child_task_id") or None)
-    finally:
-        shutil.rmtree(injection_dir, ignore_errors=True)
+        if isinstance(exc, DelegationBudgetExhaustedError):
+            return TaskExecutionResult(
+                task_status="error",
+                content="单轮执行超时",
+                usage=total_usage,
+                error={"code": "PI_RUN_TIMEOUT", "message": "单轮执行超时"},
+                provider_id=provider_id,
+                model=model,
+            )
+        return TaskExecutionResult(
+            task_status="error",
+            content=str(exc),
+            usage=total_usage,
+            error={"code": "delegation_invalid", "message": str(exc)},
+            provider_id=provider_id,
+            model=model,
+        )
+    return TaskExecutionResult(task_status="parked" if outcome.terminal_status=="parked" else from_engine_outcome(outcome.terminal_status),
+        content=outcome.answer or outcome.error_message,usage=accumulate_usage(previous_usage.get("tokens"),outcome.usage) or None,
+        error={"code":outcome.error_code,"message":outcome.error_message} if outcome.error_code else None,
+        provider_id=provider_id,model=model,
+        delegated_child_task_id=delegation_outcome.get("child_task_id") or None)
 
 
 async def execute_task_stream(params: TaskExecutionInput, *, is_cancel_requested=None) -> TaskExecutionResult:

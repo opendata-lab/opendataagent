@@ -12,10 +12,16 @@
  * an object containing one.
  */
 
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 
 /** Frames the control plane sends to this Cell. */
-export type InboundFrameType = "cell.init" | "run.cancel" | "cell.shutdown" | "operation.saved";
+export type InboundFrameType =
+  | "cell.init"
+  | "run.cancel"
+  | "cell.shutdown"
+  | "operation.saved"
+  | "sandbox.lease.granted"
+  | "sandbox.lease.confirmed";
 /** Frames this Cell sends to the control plane. */
 export type OutboundFrameType =
   | "cell.ready"
@@ -28,6 +34,8 @@ export type OutboundFrameType =
   | "session.entries"
   | "run.parked"
   | "operation.result"
+  | "sandbox.lease.request"
+  | "sandbox.lease.confirm"
   | "protocol.error";
 
 export interface ProtocolFrame<T = Record<string, unknown>> {
@@ -103,13 +111,13 @@ export interface GovernanceSettings {
 }
 
 export interface SandboxConfig {
+  provider?: "docker";
   runId: string;
-  containerName: string;
+  knownSandboxId?: string | null;
   image: string;
   cli: "docker";
   uid: number;
   gid: number;
-  lifetimeSeconds: number;
   memory: string;
   cpus: string;
   pidsLimit: number;
@@ -119,7 +127,8 @@ export interface SandboxConfig {
   networkMode?: "bridge" | "host";
   workspaceSource: string;
   resultsSource: string;
-  skills: Array<{ source: string; folder: string }>;
+  skillsSource: string;
+  hasSkills?: boolean;
   env?: Record<string, string>;
 }
 

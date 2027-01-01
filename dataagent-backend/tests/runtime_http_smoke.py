@@ -132,6 +132,13 @@ def assert_finished(task_id,text):
     print(f'PASS {text}: accepted, {observed}, persisted message, terminal SSE',flush=True)
 
 
+def topic_containers(topic_id):
+    ids=subprocess.check_output(['docker','ps','-aq','--filter','name=^/oda-sandbox-'],text=True).split()
+    if not ids: return []
+    inspected=json.loads(subprocess.check_output(['docker','inspect',*ids],text=True))
+    return [item['Name'].lstrip('/') for item in inspected if any(topic_id in m.get('Source','') for m in item.get('Mounts',[]))]
+
+
 def write_count(): return len(json.loads(STATE.read_text())) if STATE.exists() else 0
 
 
@@ -174,6 +181,7 @@ def main():
     finally:
         request('PATCH',AGENTS+f'/mcp/servers/{MCP}',json={'deferred':False})
     topic,task=submit('QUESTION');waiting,_=wait_task(task,{'waiting_input'})
+    q_containers=topic_containers(topic); assert len(q_containers)==1, q_containers
     parked_message=request('GET',API+f'/tasks/{task}/message')
     assert parked_message['status']=='running' and not parked_message['content'] and not parked_message['attachments'],parked_message
     question=card(task,'question_request');assert not (ROOT/topic/'workspace/after.txt').exists()
@@ -183,6 +191,7 @@ def main():
     assert request('POST',API+f'/tasks/{task}/question-answer',json=reply)['accepted']
     assert request('POST',API+f'/tasks/{task}/question-answer',json=reply)['accepted']
     assert_finished(task,'resumed-ok');assert not (ROOT/topic/'workspace/after.txt').exists()
+    assert topic_containers(topic)==q_containers, 'Question park and resume must reuse the same container'
     assistant=request('GET',API+f'/tasks/{task}/message')
     attached={a['rel_path'] for a in assistant['attachments']}
     assert {'output/before-card.txt','output/after-card.txt'} <= attached, attached
@@ -224,12 +233,43 @@ def main():
     print('PASS unknown external write is suspended without replay',flush=True)
     _,task=submit('CANCEL');wait_task(task,{'running'})
     request('POST',API+f'/tasks/{task}/cancel');result,_=wait_task(task);assert result['task_status']=='suspended',result
-    _,task=submit('BASH_TIMEOUT');result,_=wait_task(task);assert result['task_status']=='error',result
+    t_to,task=submit('BASH_TIMEOUT');result,_=wait_task(task);assert result['task_status']=='error',result
     assert 'SANDBOX_COMMAND_TIMEOUT' in str(result)
+    assert len(topic_containers(t_to))==1, 'Command timeout must keep container reusable'
     _,task=submit('IDLE');result,_=wait_task(task);assert result['task_status']=='error',result
     assert 'PI_RUN_IDLE_TIMEOUT' in str(result)
-    assert not subprocess.check_output(['docker','ps','-aq','--filter','name=^/oda-sandbox-']).strip()
-    print('PASS cancel, command timeout, idle timeout, sandbox cleanup',flush=True)
+    # PR1a: verify per-topic lifecycle (E1.2, E3.3, E3.4, E3.6, E4.1-E4.3, E5.1, E5.3) without global zero-container assertion.
+    t_sbx=request('POST',API+'/topics',json={'title':'SMOKE:SANDBOX_PR1A','agent_id':agent_id})['topic_id']
+    topics.append(t_sbx)
+    t_greet=request('POST',API+'/tasks/deliver-message',json={'topic_id':t_sbx,'content':'SMOKE:LIVENESS','provider_id':PROVIDER,'model':'smoke','agent_id':agent_id})['task_id']
+    assert_finished(t_greet,'smoke-ok')
+    assert topic_containers(t_sbx)==[], 'Plain greeting must create zero containers'
+    t_add=request('POST',API+'/tasks/deliver-message',json={'topic_id':t_sbx,'content':'SMOKE:CALC_ADD','provider_id':PROVIDER,'model':'smoke','agent_id':agent_id})['task_id']
+    assert_finished(t_add,'calc-add-ok')
+    c_first=topic_containers(t_sbx); assert len(c_first)==1, c_first
+    dl=client.get(API+f'/topics/{t_sbx}/files/output/a.txt')
+    assert dl.status_code==200 and dl.text.strip()=='2',(dl.status_code,dl.text)
+    up=client.post(API+f'/topics/{t_sbx}/files',files={'file':('in.csv',b'k,v\nx,1\n','text/csv')})
+    assert up.status_code==200, up.text
+    t_rw=request('POST',API+'/tasks/deliver-message',json={'topic_id':t_sbx,'content':'SMOKE:REUSE_WRITE','provider_id':PROVIDER,'model':'smoke','agent_id':agent_id})['task_id']
+    assert_finished(t_rw,'reuse-write-ok')
+    assert topic_containers(t_sbx)==c_first, 'Follow-up turn must reuse container'
+    listed={f['rel_path'] for f in request('GET',API+f'/topics/{t_sbx}/files')['files']}
+    assert {'output/a.csv','output/a.txt','uploads/in.csv'}<=listed, listed
+    t_rr=request('POST',API+'/tasks/deliver-message',json={'topic_id':t_sbx,'content':'SMOKE:REUSE_READ','provider_id':PROVIDER,'model':'smoke','agent_id':agent_id})['task_id']
+    assert_finished(t_rr,'reuse-read-ok')
+    assert topic_containers(t_sbx)==c_first
+    # External removal -> next turn rebuilds with a new container ID and still reads mounted files (E4.2).
+    subprocess.run(['docker','rm','-f',c_first[0]],check=True,stdout=subprocess.DEVNULL)
+    assert topic_containers(t_sbx)==[]
+    t_rb=request('POST',API+'/tasks/deliver-message',json={'topic_id':t_sbx,'content':'SMOKE:REUSE_READ','provider_id':PROVIDER,'model':'smoke','agent_id':agent_id})['task_id']
+    assert_finished(t_rb,'reuse-read-ok')
+    c_rebuilt=topic_containers(t_sbx); assert len(c_rebuilt)==1 and c_rebuilt!=c_first, (c_first,c_rebuilt)
+    # Deleting this topic cleans only this topic's container (E5.3).
+    request('DELETE',API+f'/topics/{t_sbx}'); topics.remove(t_sbx)
+    assert topic_containers(t_sbx)==[]
+    assert topic_containers(t_to), 'Deleting one topic must not affect another topic container'
+    print('PASS cancel, command timeout, idle timeout, per-topic sandbox reuse, external rebuild, and delete cleanup',flush=True)
 
     draft=request('PUT',AGENTS+f'/agents/{agent_id}',json={'expected_revision':draft['revision'],'sandbox_tools':['ls','grep']})
     assert draft['sandbox_tools']==['ls','grep']

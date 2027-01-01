@@ -1312,21 +1312,34 @@ class TopicTaskStore(SessionCheckpointStore, DelegationStore):
             conn.close()
         return self.get_topic(topic_id, context=context)
 
+    def get_sandbox_lease(self, topic_id: str, capability: str = "terminal") -> dict[str, Any] | None:
+        from core.sandbox_lease import get_sandbox_lease_store
+        return get_sandbox_lease_store().get_lease(topic_id, capability)
+
     def delete_topic(self, topic_id: str, context: dict[str, Any] | None = None):
         self._ensure_ready()
         if not self.get_topic(topic_id, context=context):
             return
+        from core.sandbox_lease import get_sandbox_lease_store
+        from core.sandbox_lifecycle import cleanup_marked_leases
+        marked_leases: list[dict[str, Any]] = []
         conn = self._connect(database=self._schema_name())
         try:
             with conn.cursor() as cur:
                 # Messages, tasks, queues and checkpoints cascade through their
                 # foreign keys; the event log has none, so it goes explicitly.
                 # Widget behaviour events are kept on purpose for analysis.
+                marked_leases = get_sandbox_lease_store().mark_topic_leases_deleting(cur, [topic_id])
                 cur.execute("DELETE FROM da_agent_sdk_record WHERE topic_id = %s", (topic_id,))
                 cur.execute("DELETE FROM da_agent_topic WHERE topic_id = %s", (topic_id,))
             conn.commit()
         finally:
             conn.close()
+        if marked_leases:
+            try:
+                cleanup_marked_leases(marked_leases)
+            except Exception as exc:
+                logger.warning("Failed to cleanup topic sandbox topic_id=%s error=%s", topic_id, exc)
         try:
             delete_topic_workspace(topic_id)
         except Exception as exc:

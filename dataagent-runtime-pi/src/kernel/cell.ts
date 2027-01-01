@@ -11,6 +11,7 @@ import type { AgentSession, SessionManager, ToolDefinition } from "@earendil-wor
 import { Type } from "typebox";
 import { createDataAgentSession } from "./sdk-session.js";
 import { DockerSandboxManager } from "../sandbox/docker-sandbox-manager.js";
+import type { SandboxLeaseClient, SandboxManager } from "../sandbox/sandbox-manager.js";
 import { createSandboxTools } from "../sandbox/sandbox-tools.js";
 import type { AgentEvent as PiAgentEvent, StreamFn } from "@earendil-works/pi-agent-core";
 import type { Api, Model, Usage } from "@earendil-works/pi-ai";
@@ -124,7 +125,8 @@ export class Cell {
     init: CellInitPayload,
     sink: EventSink,
     onHeartbeat: HeartbeatSink = () => {},
-    onOperationResult?: (requestId: string, result: unknown) => Promise<void>
+    onOperationResult?: (requestId: string, result: unknown) => Promise<void>,
+    leaseClient?: SandboxLeaseClient
   ): Promise<CellRunResult> {
     const heartbeat = onHeartbeat;
     const sm = new RunStateMachine(init.run_id, init.task_id, init.run_id);
@@ -157,7 +159,7 @@ export class Cell {
     let sdk: { session: AgentSession; manager: SessionManager } | undefined;
     let promptStartLeaf: string | null | undefined;
     let checkpoint: CellRunResult["checkpoint"];
-    let sandbox: DockerSandboxManager | undefined;
+    let sandbox: SandboxManager | undefined;
     let segmentError: string | undefined;
     const park = (kind: string, request_id: string, payload: Record<string, unknown>) => {
       if (parked) throw new Error("Interaction already pending");
@@ -183,11 +185,18 @@ export class Cell {
         // max_context_tokens, so SDK compaction triggers before overflow.
         init.model.context_window ?? init.governance_settings?.max_context_tokens
       );
-      if (!init.sandbox || !init.results_dir) throw new Error("Protocol v2 requires sandbox and results_dir");
-      sandbox = new DockerSandboxManager({ ...init.sandbox, env: { ...init.sandbox.env, DATAAGENT_PLAN_STATE: planApproved || !planMode ? "approved" : "pending" } });
+      if (!init.sandbox || !init.results_dir) throw new Error("Protocol v3 requires sandbox and results_dir");
+      const activeLeaseClient: SandboxLeaseClient = leaseClient ?? {
+        requestLease: async () => { throw new Error("SANDBOX_LEASE_UNAVAILABLE"); },
+        confirmSandbox: async () => { throw new Error("SANDBOX_LEASE_UNAVAILABLE"); },
+      };
+      sandbox = new DockerSandboxManager(
+        { ...init.sandbox, env: { ...init.sandbox.env, DATAAGENT_PLAN_STATE: planApproved || !planMode ? "approved" : "pending" } },
+        activeLeaseClient,
+      );
       const allowedSandboxTools = init.sandbox_tools?.length ? new Set(init.sandbox_tools) : undefined;
       // The resource loader advertises paths. The sandbox tool reads the actual files.
-      if (init.skills.length || init.sandbox.skills.length) allowedSandboxTools?.add("read");
+      if (init.skills.length || init.sandbox.hasSkills) allowedSandboxTools?.add("read");
       const baseTools = createSandboxTools(sandbox, { resultsDir: init.results_dir,
         allowedTools: allowedSandboxTools,
         timeoutMs: init.limits.bash_timeout_seconds * 1000,
@@ -635,7 +644,7 @@ export class Cell {
       try { await sdk?.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); }
       finally {
         sdk?.session.dispose();
-        await sandbox?.close();
+        await sandbox?.disconnect();
       }
       // Whatever was never consumed goes now, on every exit path — a run that
       // failed or was cancelled mid-tool would otherwise leave results behind.

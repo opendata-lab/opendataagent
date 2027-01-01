@@ -1,4 +1,5 @@
-import { sandboxFixture } from "./runtime-fixture.js";
+import { createMemoryLeaseClient, sandboxFixture } from "./runtime-fixture.js";
+import { execFileSync } from "node:child_process";
 /**
  * Cell run lifecycle: event shape, terminal guarantees, tool gating.
  *
@@ -128,9 +129,16 @@ async function runCell(
   factory: ReturnType<typeof textStreamFactory>
 ): Promise<{ events: NeutralAgentEvent[]; result: Awaited<ReturnType<Cell["run"]>> }> {
   const events: NeutralAgentEvent[] = [];
+  const lease = createMemoryLeaseClient();
   const cell = new Cell(factory as never);
-  const result = await cell.run(init, (event) => events.push(event));
-  return { events, result };
+  try {
+    const result = await cell.run(init, (event) => events.push(event), () => {}, undefined, lease);
+    return { events, result };
+  } finally {
+    if (lease.state.sandboxId) {
+      try { execFileSync("docker", ["rm", "-f", lease.state.sandboxId], { stdio: "ignore" }); } catch { /* ignore */ }
+    }
+  }
 }
 
 const defaultSandboxTools = ["bash", "read", "write", "edit", "ls", "find", "grep"];
@@ -913,6 +921,90 @@ test("a sandbox command timeout preserves the recorded tool result", async (t) =
   assert.ok(result.checkpoint?.leaf_id);
   const entries = result.checkpoint.entries as FileEntry[];
   assert.ok(entries.some(entry => entry.type === "message" && entry.message.role === "toolResult" && entry.message.isError));
+});
+
+test("no-tool segment and denied plan writes never request a sandbox lease", async () => {
+  const { createMemoryLeaseClient } = await import("./runtime-fixture.js");
+  const lease = createMemoryLeaseClient();
+  const cell1 = new Cell(textStreamFactory("just text") as never);
+  const res1 = await cell1.run(initPayload(workspace()), () => {}, () => {}, undefined, lease);
+  assert.equal(res1.terminal_status, "success");
+  assert.equal(lease.requests.length, 0);
+
+  // Plan mode denies write before sandbox lease acquisition.
+  let turn = 0;
+  const planWriteFactory = () => ({
+    model: resolveModel("faux", "faux-1", "/v1/messages"),
+    streamFn: (() => {
+      const stream = createAssistantMessageEventStream();
+      const first = turn++ === 0;
+      queueMicrotask(() => {
+        const message = {
+          role: "assistant" as const,
+          content: first
+            ? [{ type: "toolCall", id: "w-1", name: "write", arguments: { path: "a.txt", content: "x" } }]
+            : [{ type: "text", text: "blocked" }],
+          api: "faux", provider: "faux", model: "faux-1",
+          usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+          stopReason: first ? "toolUse" : "stop", timestamp: Date.now(),
+        };
+        stream.push({ type: "start", partial: message as never });
+        stream.push({ type: "done", reason: first ? "toolUse" : "stop", message: message as never });
+        stream.end();
+      });
+      return stream;
+    }) as never,
+  });
+  const events: NeutralAgentEvent[] = [];
+  const cell2 = new Cell(planWriteFactory as never);
+  const res2 = await cell2.run(initPayload(workspace(), { permission_mode: "plan", plan_approved: false }), e => events.push(e), () => {}, undefined, lease);
+  assert.equal(res2.terminal_status, "success");
+  assert.ok(events.some(e => e.type === "tool.denied"));
+  assert.equal(lease.requests.length, 0);
+});
+
+test("two stale cell.init snapshots share one sandbox id via the lease client", async (t) => {
+  const { createMemoryLeaseClient, dockerContainerName } = await import("./runtime-fixture.js");
+  const lease = createMemoryLeaseClient();
+  const created: string[] = [];
+  const internals = DockerSandboxManager.prototype as unknown as {
+    command: (args: string[], onData?: (b: Buffer, s: "stdout" | "stderr") => void) => Promise<number>;
+  };
+  t.mock.method(internals, "command", async (args: string[], onData?: (b: Buffer, s: "stdout" | "stderr") => void) => {
+    if (args[0] === "inspect") {
+      const name = args[args.length - 1];
+      if (created.includes(name)) { onData?.(Buffer.from("true\n"), "stdout"); return 0; }
+      onData?.(Buffer.from("Error: No such object"), "stderr");
+      return 1;
+    }
+    if (args[0] === "run") {
+      created.push(args[args.indexOf("--name") + 1]);
+      return 0;
+    }
+    onData?.(Buffer.from("ok\n"), "stdout");
+    return 0;
+  });
+
+  // Both segments start with a stale knownSandboxId: null snapshot.
+  const root = workspace();
+  const init1 = initPayload(root);
+  const init2 = initPayload(root);
+  assert.equal(init1.sandbox.knownSandboxId, null);
+  assert.equal(init2.sandbox.knownSandboxId, null);
+
+  const cell1 = new Cell(bashBatchFactory(["echo 1"]) as never);
+  const res1 = await cell1.run(init1, () => {}, () => {}, undefined, lease);
+  assert.equal(res1.terminal_status, "success");
+  const expectedId = dockerContainerName(lease.state.creationId);
+  assert.deepEqual(created, [expectedId]);
+  assert.equal(lease.confirms.length, 1);
+
+  const cell2 = new Cell(bashBatchFactory(["echo 2"]) as never);
+  const res2 = await cell2.run(init2, () => {}, () => {}, undefined, lease);
+  assert.equal(res2.terminal_status, "success");
+  // Second segment reconnected instead of creating a second container.
+  assert.deepEqual(created, [expectedId]);
+  assert.equal(lease.confirms.length, 1);
 });
 
 for (const timeout of [0.05, 2]) {

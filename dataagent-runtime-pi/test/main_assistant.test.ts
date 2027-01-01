@@ -6,7 +6,8 @@ import path from "node:path";
 import { createAssistantMessageEventStream, getCurrentTools, type AssistantMessage, type JsonObject } from "@earendil-works/pi-ai";
 import { Cell } from "../src/kernel/cell.js";
 import { resolveModel } from "../src/providers/stream-fn-resolver.js";
-import { sandboxFixture } from "./runtime-fixture.js";
+import { execFileSync } from "node:child_process";
+import { createMemoryLeaseClient, sandboxFixture } from "./runtime-fixture.js";
 import type { CellInitPayload, NeutralAgentEvent } from "../src/protocol/frames.js";
 
 type Call = { name: string; arguments: JsonObject };
@@ -91,7 +92,11 @@ lines.on("line", (line) => {
 
 test("default assistant handles general QA and own tools directly without specialists", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "oda-ma-direct-"));
-  t.after(() => { fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(root + "-results", { recursive: true, force: true }); });
+  const lease = createMemoryLeaseClient();
+  t.after(() => {
+    if (lease.state.sandboxId) try { execFileSync("docker", ["rm", "-f", lease.state.sandboxId], { stdio: "ignore" }); } catch { /* ignore */ }
+    fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(root + "-results", { recursive: true, force: true }); fs.rmSync(root + "-skills", { recursive: true, force: true });
+  });
   let declared: Array<{ name: string; description?: string; parameters?: Record<string, unknown> }> = [];
   const cell = new Cell(scripted([
     { calls: [{ name: "write", arguments: { path: "output/chart.json", content: "{\"kind\":\"chart_spec\"}" } }] },
@@ -99,7 +104,7 @@ test("default assistant handles general QA and own tools directly without specia
   ], (ctx) => { declared = getCurrentTools(ctx.messages as never) as Array<{ name: string; description?: string; parameters?: Record<string, unknown> }>; }));
   const result = await cell.run(makeInit(root, {
     delegation: { enabled: true, remaining: 3, candidates: [] },
-  }), () => {});
+  }), () => {}, () => {}, undefined, lease);
   assert.equal(result.terminal_status, "success", result.error);
   assert.equal(result.interaction, undefined);
   const delegateTool = declared.find((tool) => tool.name === "delegate_agent");
@@ -131,7 +136,11 @@ test("default assistant can use admin-configured data MCP tool directly without 
 test("delegate_agent parks in both interactive and non-interactive runs, blocks same-batch follow-up calls, and resumes with own tools", async (t) => {
   for (const interactive of [true, false]) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), `oda-ma-park-${interactive}-`));
-    t.after(() => { fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(root + "-results", { recursive: true, force: true }); });
+    const lease = createMemoryLeaseClient();
+    t.after(() => {
+      if (lease.state.sandboxId) try { execFileSync("docker", ["rm", "-f", lease.state.sandboxId], { stdio: "ignore" }); } catch { /* ignore */ }
+      fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(root + "-results", { recursive: true, force: true }); fs.rmSync(root + "-skills", { recursive: true, force: true });
+    });
     const events: NeutralAgentEvent[] = [];
     const first = new Cell(scripted([
       {
@@ -149,7 +158,7 @@ test("delegate_agent parks in both interactive and non-interactive runs, blocks 
         remaining: 3,
         candidates: [{ name: "销售问数", description: "销售与退货率" }],
       },
-    }), (e) => events.push(e));
+    }), (e) => events.push(e), () => {}, undefined, lease);
     assert.equal(parked.terminal_status, "parked", parked.error);
     assert.equal(parked.interaction?.kind, "delegate");
     assert.equal(parked.interaction?.payload.target, "销售问数");
@@ -172,7 +181,7 @@ test("delegate_agent parks in both interactive and non-interactive runs, blocks 
       session_checkpoint: parked.checkpoint,
       prompt: JSON.stringify({ delegation_no: 1, agent_name: "销售问数", status: "finished", summary: "3.2%", truncated: false }),
       delegation: { enabled: true, remaining: 2, candidates: [] },
-    }), () => {});
+    }), () => {}, () => {}, undefined, lease);
     assert.equal(resumed.terminal_status, "success", resumed.error);
     assert.equal(fs.readFileSync(path.join(root, "output/summary.txt"), "utf8"), "销售问数：3.2%");
   }

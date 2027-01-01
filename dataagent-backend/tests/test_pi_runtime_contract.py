@@ -85,7 +85,7 @@ def _stub_cell(body: str) -> list[str]:
 
         def send(frame_type, payload=None):
             sys.stdout.write(json.dumps(
-                {"protocol_version": 2, "type": frame_type, "payload": payload or {}}
+                {"protocol_version": 3, "type": frame_type, "payload": payload or {}}
             ) + "\\n")
             sys.stdout.flush()
 
@@ -651,21 +651,66 @@ def test_cell_command_uses_only_resolved_settings(monkeypatch, tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('terminal', ['run.completed','run.failed','run.cancelled','run.suspended','run.parked',None])
-async def test_backend_cleanup_only_when_cell_did_not_settle(tmp_path, monkeypatch, terminal):
-    from core import sandbox_config
-    calls = []
-    async def cleanup(config): calls.append(config)
-    monkeypatch.setattr(sandbox_config, 'remove_segment_sandbox', cleanup)
+async def test_backend_lease_release_tracks_cell_settled(tmp_path, terminal):
+    releases = []
+    class _Lease:
+        async def request(self, payload, **kw): return {"request_id": payload["request_id"], "ok": True, "action": "create", "creation_id": "c1", "sandbox_id": None}
+        async def confirm(self, payload): return {"request_id": payload["request_id"], "ok": True, "sandbox_id": payload["sandbox_id"]}
+        async def renew(self): return True
+        async def release(self, *, cell_settled): releases.append(cell_settled)
     script = 'read()\n'
     if terminal == 'run.parked':
         script += 'send("session.entries", {"header":{},"entries":[],"leaf_id":None})\nsend("run.parked", {})\n'
     elif terminal:
         script += f'event(1, {terminal!r})\n'
-    ctx = _context(tmp_path, sandbox={'cli': 'unavailable-daemon', 'runId': 'test'})
-    result = await execute_pi_run(ctx, writer=_RecordingWriter(), cell_command=_stub_cell(script))
-    assert len(calls) == (0 if terminal else 1)
+    ctx = _context(tmp_path, sandbox={'provider': 'docker', 'cli': 'docker', 'runId': 'test'})
+    result = await execute_pi_run(ctx, writer=_RecordingWriter(), cell_command=_stub_cell(script), lease_handler=_Lease())
+    assert releases == [bool(terminal)]
     if terminal == 'run.completed': assert result.terminal_status == 'success'
     if terminal == 'run.parked': assert result.terminal_status == 'parked'
+
+
+@pytest.mark.asyncio
+async def test_protocol_version_mismatch_fails_fast(tmp_path: Path):
+    writer = _RecordingWriter()
+    cell = _stub_cell("""
+        read()
+        sys.stdout.write(json.dumps({"protocol_version": 2, "type": "cell.ready", "payload": {}}) + "\\n")
+        sys.stdout.flush()
+    """)
+    outcome = await execute_pi_run(_context(tmp_path), writer=writer, cell_command=cell)
+    assert outcome.terminal_status == "failed"
+    assert outcome.error_code == "PI_PROTOCOL_VERSION_MISMATCH"
+
+
+@pytest.mark.asyncio
+async def test_sandbox_lease_request_and_confirm_round_trip(tmp_path: Path):
+    writer = _RecordingWriter()
+    calls = []
+    class _Lease:
+        async def request(self, payload, **kw):
+            calls.append(("request", payload))
+            return {"request_id": payload["request_id"], "capability": "terminal", "ok": True, "action": "create", "creation_id": "cid-1", "sandbox_id": None}
+        async def confirm(self, payload):
+            calls.append(("confirm", payload))
+            return {"request_id": payload["request_id"], "capability": "terminal", "ok": True, "sandbox_id": payload["sandbox_id"]}
+        async def renew(self): return True
+        async def release(self, *, cell_settled): calls.append(("release", cell_settled))
+    cell = _stub_cell("""
+        read()
+        send("sandbox.lease.request", {"request_id": "r1", "capability": "terminal", "action": "acquire"})
+        granted = read()
+        assert granted["type"] == "sandbox.lease.granted" and granted["payload"]["ok"] is True
+        assert granted["payload"]["creation_id"] == "cid-1"
+        send("sandbox.lease.confirm", {"request_id": "r2", "capability": "terminal", "creation_id": "cid-1", "sandbox_id": "oda-sandbox-0123456789abcdef01234567"})
+        confirmed = read()
+        assert confirmed["type"] == "sandbox.lease.confirmed" and confirmed["payload"]["ok"] is True
+        event(1, "run.completed", {"terminal_status": "success", "answer": "leased"})
+    """)
+    outcome = await execute_pi_run(_context(tmp_path), writer=writer, cell_command=cell, lease_handler=_Lease())
+    assert outcome.terminal_status == "success" and outcome.answer == "leased"
+    assert [c[0] for c in calls] == ["request", "confirm", "release"]
+    assert calls[-1] == ("release", True)
 
 
 @pytest.mark.asyncio

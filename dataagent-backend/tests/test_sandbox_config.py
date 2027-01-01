@@ -42,51 +42,27 @@ def test_host_mount_discovery_never_inspects_a_container(monkeypatch):
     assert sandbox.backend_mounts() == []
 
 
-@pytest.mark.asyncio
-async def test_cleanup_accepts_an_absent_docker_container_and_uses_the_init_frame_name(monkeypatch, tmp_path):
-    import asyncio
-    import hashlib
-    import re
+def test_sync_topic_skills_dir_updates_skills_and_experience_and_removes_stale(tmp_path):
+    skill_a = tmp_path / 'src' / 'skill-a'
+    skill_b = tmp_path / 'src' / 'skill-b'
+    skill_a.mkdir(parents=True)
+    skill_b.mkdir(parents=True)
+    (skill_a / 'SKILL.md').write_text('# skill A v1')
+    (skill_b / 'SKILL.md').write_text('# skill B')
+    skills_dir = tmp_path / 'topic' / 'skills'
 
-    commands = []
-    class Process:
-        def __init__(self, code): self.returncode = code
-        async def communicate(self): return b'', b''
-    async def spawn(*args, **kwargs):
-        commands.append(args)
-        return Process(1 if args[1] == 'rm' else 0)
-    monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn)
-    monkeypatch.setattr(sandbox.shutil, 'which', lambda _: '/usr/bin/docker')
-    monkeypatch.setattr(sandbox, '_running_in_container', lambda: False)
-    config, _ = sandbox.build_sandbox_config(
-        Settings(_env_file=None), run_id='review', workspace=tmp_path / 'workspace',
-        enabled_roots={}, lifetime=60, env={},
-    )
-    context = PiRunContext(
-        task_id='task', topic_id='topic', provider_id='test', api_format='/v1/messages',
-        model='fake', system_prompt='', messages=[], project_cwd=tmp_path,
-        total_timeout_seconds=60, idle_timeout_seconds=0, max_turns=1,
-        max_tool_calls=1, bash_timeout_seconds=1, sandbox=config,
-    )
-    await sandbox.remove_segment_sandbox(config)
-    pattern = commands[1][-1].removeprefix('name=')
-    name = commands[0][-1]
-    assert name == context.to_init_payload()['sandbox']['containerName']
-    assert name == 'oda-sandbox-' + hashlib.sha256(b'review').hexdigest()[:24]
-    assert re.fullmatch(pattern, '/' + name)
-    assert not re.fullmatch(pattern, '/' + name + '-other')
+    sandbox.sync_topic_skills_dir(skills_dir, {'skill-a': str(skill_a)}, {'exp1.md': '# exp1'})
+    assert (skills_dir / 'skill-a' / 'SKILL.md').read_text() == '# skill A v1'
+    assert (skills_dir / '_knowledge_memory' / 'exp1.md').read_text() == '# exp1'
 
+    # Switch skills and clear experience: old skill-a and _knowledge_memory are removed.
+    sandbox.sync_topic_skills_dir(skills_dir, {'skill-b': str(skill_b)}, {})
+    assert not (skills_dir / 'skill-a').exists()
+    assert not (skills_dir / '_knowledge_memory').exists()
+    assert (skills_dir / 'skill-b' / 'SKILL.md').read_text() == '# skill B'
 
-@pytest.mark.asyncio
-async def test_cleanup_reports_an_unavailable_daemon(monkeypatch):
-    import asyncio
-    class Process:
-        returncode = 1
-        async def communicate(self): return b'', b''
-    async def spawn(*args, **kwargs): return Process()
-    monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn)
-    with pytest.raises(RuntimeError, match='SANDBOX_CLEANUP_FAILED'):
-        await sandbox.remove_segment_sandbox({'cli': 'docker', 'runId': 'review'})
+    with pytest.raises(ValueError, match='Invalid skill folder name'):
+        sandbox.sync_topic_skills_dir(skills_dir, {'../bad': str(skill_b)}, {})
 
 
 @pytest.mark.parametrize("network_enabled", [False, True])
@@ -99,11 +75,16 @@ def test_sandbox_config_carries_resource_limits(monkeypatch, tmp_path, network_e
                           dataagent_sandbox_network_enabled=network_enabled,
                           dataagent_sandbox_network_mode=network_mode)
     config, _ = sandbox.build_sandbox_config(cfg, run_id='r', workspace=tmp_path / 'topic' / 'workspace',
-                                             enabled_roots={}, lifetime=60, env={})
-    assert (config['memory'], config['cpus'], config['pidsLimit'], config['networkEnabled'], config['networkMode']) == (
-        '1g', '1.5', 256, network_enabled, network_mode
+                                             known_sandbox_id='oda-sandbox-0123456789abcdef01234567',
+                                             has_skills=True, env={})
+    assert (config['provider'], config['memory'], config['cpus'], config['pidsLimit'], config['networkEnabled'], config['networkMode']) == (
+        'docker', '1g', '1.5', 256, network_enabled, network_mode
     )
+    assert config['knownSandboxId'] == 'oda-sandbox-0123456789abcdef01234567'
+    assert config['skillsSource'] == str((tmp_path / 'topic' / 'skills').resolve())
+    assert config['hasSkills'] is True
     assert 'network' not in config
+    assert 'containerName' not in config
 
 
 def test_in_container_path_without_host_mount_is_refused(monkeypatch, tmp_path):
@@ -115,8 +96,7 @@ def test_in_container_path_without_host_mount_is_refused(monkeypatch, tmp_path):
                           dataagent_sandbox_cpus='1', dataagent_sandbox_pids_limit=64,
                           dataagent_sandbox_network_enabled=False)
     with pytest.raises(ValueError, match='No daemon-visible mount source'):
-        sandbox.build_sandbox_config(cfg, run_id='r', workspace=tmp_path / 'workspace',
-                                     enabled_roots={}, lifetime=60, env={})
+        sandbox.build_sandbox_config(cfg, run_id='r', workspace=tmp_path / 'workspace', env={})
 
 
 def test_sandbox_gets_runtime_pip_index_only_when_set(monkeypatch, tmp_path):
@@ -126,12 +106,10 @@ def test_sandbox_gets_runtime_pip_index_only_when_set(monkeypatch, tmp_path):
                 dataagent_sandbox_pids_limit=64, dataagent_sandbox_network_enabled=True)
     mirror = SimpleNamespace(**base, dataagent_sandbox_pip_index_url='http://mirror.local/simple',
                              dataagent_sandbox_pip_trusted_host='mirror.local')
-    config, _ = sandbox.build_sandbox_config(mirror, run_id='r', workspace=tmp_path / 'a' / 'workspace',
-                                             enabled_roots={}, lifetime=60, env={'X': '1'})
+    config, _ = sandbox.build_sandbox_config(mirror, run_id='r', workspace=tmp_path / 'a' / 'workspace', env={'X': '1'})
     assert config['env'] == {'PIP_INDEX_URL': 'http://mirror.local/simple', 'PIP_TRUSTED_HOST': 'mirror.local', 'X': '1'}
     plain = SimpleNamespace(**base, dataagent_sandbox_pip_index_url='', dataagent_sandbox_pip_trusted_host='')
-    config, _ = sandbox.build_sandbox_config(plain, run_id='r', workspace=tmp_path / 'b' / 'workspace',
-                                             enabled_roots={}, lifetime=60, env={'X': '1'})
+    config, _ = sandbox.build_sandbox_config(plain, run_id='r', workspace=tmp_path / 'b' / 'workspace', env={'X': '1'})
     assert config['env'] == {'X': '1'}
 
 

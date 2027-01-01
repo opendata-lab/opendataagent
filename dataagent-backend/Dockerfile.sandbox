@@ -19,4 +19,4 @@ RUN pip install --no-cache-dir -r /tmp/requirements-sandbox.txt \
     && mkdir -p /mnt/workspace /mnt/results /opt/skills
 WORKDIR /mnt/workspace
 USER 1000:1000
-CMD ["sleep", "1800"]
+CMD ["sleep", "infinity"]

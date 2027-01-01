@@ -25,12 +25,13 @@ from config import get_settings
 
 logger = logging.getLogger(__name__)
 
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 
-# Grace period for the Cell to stop and return its checkpoint before termination.
-CANCEL_GRACE_SECONDS = 2.0
+# Grace period for the Cell to stop command process groups and flush its checkpoint.
+CANCEL_GRACE_SECONDS = 4.0
 # How often the cancel flag is polled while events stream.
 CANCEL_POLL_INTERVAL_SECONDS = 1.0
+LEASE_RENEW_INTERVAL_SECONDS = 15.0
 
 TERMINAL_EVENT_TYPES = frozenset({"run.completed", "run.failed", "run.cancelled", "run.suspended"})
 _RUN_TIMEOUT_CODES = frozenset({"PI_RUN_TIMEOUT", "PI_RUN_IDLE_TIMEOUT"})
@@ -402,6 +403,7 @@ async def execute_pi_run(
     child_env: dict[str, str] | None = None,
     segment_handler: Callable[..., Awaitable[None]] | None = None,
     operation_handler: Callable[..., Awaitable[None]] | None = None,
+    lease_handler: Any = None,
 ) -> PiRunOutcome:
     command = cell_command or resolve_cell_command()
     env = dict(child_env) if child_env is not None else dict(os.environ)
@@ -413,13 +415,14 @@ async def execute_pi_run(
         process = await asyncio.create_subprocess_exec(*command, stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             cwd=str(ctx.project_cwd), env=env, limit=_stdio_frame_limit())
-        return await _drive_cell(ctx, process, writer, cancel_reason, segment_handler, operation_handler)
+        return await _drive_cell(ctx, process, writer, cancel_reason, segment_handler, operation_handler, lease_handler)
 
 
 async def _drive_cell(ctx: PiRunContext, process: asyncio.subprocess.Process, writer: Any,
                       cancel_reason: Callable[[], Awaitable[Any]] | None,
                       segment_handler: Callable[..., Awaitable[None]] | None,
-                      operation_handler: Callable[..., Awaitable[None]] | None) -> PiRunOutcome:
+                      operation_handler: Callable[..., Awaitable[None]] | None,
+                      lease_handler: Any = None) -> PiRunOutcome:
     channel = _CellChannel(process, ctx.task_id)
     stderr_diagnostics = _StderrDiagnostics()
     stderr_task = asyncio.create_task(_drain_stderr(process, ctx.task_id, stderr_diagnostics))
@@ -428,6 +431,7 @@ async def _drive_cell(ctx: PiRunContext, process: asyncio.subprocess.Process, wr
     stop_reason = None
     stop_deadline = None
     next_cancel_check = started
+    next_lease_renew = started + LEASE_RENEW_INTERVAL_SECONDS
     snapshot = None
     highest_sequence = 0
     # (turn_id, text) so a retried model call can take back its partial text.
@@ -456,6 +460,9 @@ async def _drive_cell(ctx: PiRunContext, process: asyncio.subprocess.Process, wr
                     await channel.send("run.cancel", {"reason": stop_reason})
             elif now >= stop_deadline:
                 raise TimeoutError("PI_CANCEL_GRACE_EXPIRED")
+            if lease_handler is not None and now >= next_lease_renew:
+                next_lease_renew = now + LEASE_RENEW_INTERVAL_SECONDS
+                await lease_handler.renew()
             try:
                 frame = await asyncio.wait_for(channel.read_frame(), timeout=CANCEL_POLL_INTERVAL_SECONDS)
             except asyncio.TimeoutError:
@@ -505,6 +512,21 @@ async def _drive_cell(ctx: PiRunContext, process: asyncio.subprocess.Process, wr
                     raise ValueError("Operation persistence unavailable")
                 await operation_handler(payload)
                 await channel.send("operation.saved", {"request_id": payload["request_id"]})
+            elif ftype == "sandbox.lease.request":
+                req_id = str(payload.get("request_id") or "")
+                if lease_handler is None:
+                    resp = {"request_id": req_id, "ok": False, "error_code": "SANDBOX_LEASE_UNAVAILABLE", "error": "Sandbox lease handler unavailable"}
+                else:
+                    remaining = max(0.0, ctx.total_timeout_seconds - (time.monotonic() - started))
+                    resp = await lease_handler.request(payload, remaining_seconds=remaining, cancel_reason=cancel_reason)
+                await channel.send("sandbox.lease.granted", resp)
+            elif ftype == "sandbox.lease.confirm":
+                req_id = str(payload.get("request_id") or "")
+                if lease_handler is None:
+                    resp = {"request_id": req_id, "ok": False, "error_code": "SANDBOX_LEASE_UNAVAILABLE", "error": "Sandbox lease handler unavailable"}
+                else:
+                    resp = await lease_handler.confirm(payload)
+                await channel.send("sandbox.lease.confirmed", resp)
             elif ftype == "run.event":
                 event_data = payload.get("payload") or {}
                 highest_sequence = max(highest_sequence, int(payload.get("sequence") or 0))
@@ -589,9 +611,8 @@ async def _drive_cell(ctx: PiRunContext, process: asyncio.subprocess.Process, wr
             await stderr_task
         except (asyncio.CancelledError,Exception):
             pass
-        if ctx.sandbox and not cell_settled:
-            from core.sandbox_config import remove_segment_sandbox
-            await remove_segment_sandbox(ctx.sandbox)
+        if lease_handler is not None:
+            await lease_handler.release(cell_settled=cell_settled)
 
 
 def _outcome_from_terminal_event(
